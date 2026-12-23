@@ -61,8 +61,8 @@ impl ArchiveItem {
             Content::Symlink { .. } => 0o777,
         };
         let mode = header.mode().unwrap_or(default_mode);
-        let uid = header.uid().unwrap_or(1000);
-        let gid = header.gid().unwrap_or(1000);
+        let uid = header.uid().ok().and_then(|uid| uid.try_into().ok());
+        let gid = header.gid().ok().and_then(|gid| gid.try_into().ok());
 
         let mtime = header
             .mtime()
@@ -73,9 +73,9 @@ impl ArchiveItem {
         Ok(ArchiveItem {
             content,
             links: 0,
-            mode: mode.try_into().unwrap(),
-            uid: uid.try_into().unwrap(),
-            gid: gid.try_into().unwrap(),
+            mode: (mode & 0o777) as u16,
+            uid: uid.unwrap_or(1000),
+            gid: gid.unwrap_or(1000),
             atime: mtime, // use mtime for all timestamps since that's what we got
             mtime,
             ctime: mtime,
@@ -106,7 +106,7 @@ impl ArchiveItem {
             ctime: self.ctime,
             crtime: self.ctime,
             kind: self.file_type(),
-            perm: self.mode & 0o777,
+            perm: self.mode,
             nlink: self.links,
             uid: self.uid,
             gid: self.gid,

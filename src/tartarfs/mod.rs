@@ -269,4 +269,19 @@ mod tests {
         assert_eq!(two.nlink(), 2);
         Ok(())
     }
+
+    #[test]
+    fn test_owner_and_mode_that_are_too_large() -> std::io::Result<()> {
+        let mut header = tar::Header::new_gnu();
+        header.set_uid(1 << 32);
+        header.set_gid(1 << 32);
+        header.set_mode(0o1_000_640);
+        header.set_size(8);
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.append_data(&mut header, "note.txt", &b"readable"[..])?;
+        let mounted = TestSetup::from_archive(&builder.into_inner()?)?;
+
+        mounted.assert_is_file("note.txt", Some(0o640), Some("readable"));
+        Ok(())
+    }
 }

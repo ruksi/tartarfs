@@ -66,6 +66,15 @@ impl TestSetup {
         Self::mount(test_dir, &archive_path)
     }
 
+    /// Create a new test setup from the content of an archive.
+    pub fn from_archive(content: &[u8]) -> std::io::Result<Self> {
+        let test_dir = TempDir::new()?;
+        let archive_path = test_dir.path().join("test.tar");
+        fs::write(&archive_path, content)?;
+
+        Self::mount(test_dir, &archive_path)
+    }
+
     fn mount(test_dir: TempDir, archive_path: &Path) -> std::io::Result<Self> {
         let mount_path = test_dir.path().join("mount");
         fs::create_dir_all(&mount_path)?;
