@@ -64,7 +64,10 @@ impl Additions {
         let mut retry_at = None;
         loop {
             let round = wait_for_round(&requests, retry_at);
-            let result = self.save_round(&mut tail, &round);
+            let mut result = self.save_round(&mut tail, &round);
+            if round.is_last {
+                result = result.and_then(|()| self.move_misplaced(&mut tail));
+            }
             let error = result.as_ref().err().map(error_number);
             self.state_mut().save_error = error;
             for waiting in round.waiting {
@@ -88,11 +91,23 @@ impl Additions {
         let deleted = mem::take(&mut self.state_mut().deleted);
         tail.discard(deleted)?;
         self.save_changed_headers(tail, &mut batch)?;
+        self.append(tail, &batch)
+    }
 
+    fn move_misplaced(&self, tail: &mut Tail) -> io::Result<()> {
+        let state = self.state();
+        let items = state.misplaced_items().into_iter();
+        let batch = items.filter_map(|inode| self.unsaved(&state, inode));
+        let batch = batch.collect::<io::Result<Vec<_>>>()?;
+        drop(state);
+        self.append(tail, &batch)
+    }
+
+    fn append(&self, tail: &mut Tail, batch: &[Unsaved]) -> io::Result<()> {
         let mut entries = Vec::with_capacity(batch.len());
         if !batch.is_empty() {
             tail.append(|archive| {
-                for unsaved in &batch {
+                for unsaved in batch {
                     let start = archive.position();
                     archive.write_all(&unsaved.header)?;
                     if let Some(content) = &unsaved.content {
@@ -150,21 +165,25 @@ impl Additions {
         state
             .unsaved
             .iter()
-            .map(|inode| (*inode, &state.items[inode]))
-            .filter(|(inode, item)| item.writers == 0 || round.includes_open_file(*inode))
-            .filter_map(|(inode, item)| {
-                let path = self.path(&state, inode)?;
-                Some(
-                    encode_header(&path, &item.attributes).map(|header| Unsaved {
-                        inode,
-                        version: item.version,
-                        header,
-                        old_header: item.saved_header(),
-                        content: state.source(inode).ok(),
-                    }),
-                )
+            .filter(|inode| {
+                let is_open = state.items[inode].writers > 0;
+                !is_open || round.includes_open_file(**inode)
             })
+            .filter_map(|inode| self.unsaved(&state, *inode))
             .collect()
+    }
+
+    fn unsaved(&self, state: &State, inode: Inode) -> Option<io::Result<Unsaved>> {
+        let item = state.items.get(&inode)?;
+        let path = self.path(state, inode)?;
+        let header = encode_header(&path, &item.attributes);
+        Some(header.map(|header| Unsaved {
+            inode,
+            version: item.version,
+            header,
+            old_header: item.saved_header(),
+            content: state.source(inode).ok(),
+        }))
     }
 }
 

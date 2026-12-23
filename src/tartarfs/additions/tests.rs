@@ -260,6 +260,35 @@ fn test_change_attributes() -> io::Result<()> {
 }
 
 #[test]
+fn test_directories_that_are_filled_later() -> io::Result<()> {
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    for name in ["first", "first/nested", "second"] {
+        fs::create_dir(mounted.mount_path.join(name))?;
+    }
+
+    write_synced(mounted.mount_path.join("second/1.txt"), "1")?;
+    write_synced(mounted.mount_path.join("first/nested/2.txt"), "2")?;
+    write_synced(mounted.mount_path.join("second/3.txt"), "3")?;
+    symlink("../original", mounted.mount_path.join("first/link"))?;
+    for name in ["first/nested", "first", "second"] {
+        fs::File::open(mounted.mount_path.join(name))?.set_modified(time)?;
+    }
+
+    // GNU tar sets the time of a directory when it gets to something that isn't in it, but
+    // creates links to other directories at the end
+    let mounted = mounted.remount()?;
+    let extracted = mounted.extract()?;
+    for name in ["first/nested", "first", "second"] {
+        let metadata = fs::metadata(extracted.path().join(name))?;
+        assert_eq!(metadata.modified()?, time, "time of {name}");
+    }
+    let versions = saved_versions(&mounted.archive_path, "second/")?;
+    assert_eq!(versions.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn test_resize() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = mounted.mount_path.join("numbers.bin");

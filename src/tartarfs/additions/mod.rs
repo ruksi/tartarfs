@@ -1,5 +1,6 @@
 mod attributes;
 mod content;
+mod directories;
 mod entry;
 mod files;
 mod tail;
