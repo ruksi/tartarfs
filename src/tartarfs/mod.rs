@@ -3,8 +3,11 @@ mod item;
 mod operations;
 mod skipping_reader;
 
-use fuser::{Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, Request};
+use fuser::{
+    Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
+};
 use index::Index;
+use libc::ENOSYS;
 use std::fs::File;
 use std::io;
 use tracing::info;
@@ -38,6 +41,11 @@ impl Filesystem for TartarFS {
 
     fn readlink(&mut self, req: &Request, ino: u64, reply: ReplyData) {
         self.readlink_impl(req, ino, reply);
+    }
+
+    // the kernel takes this as a sign to never ask again, and to keep its cache between opens
+    fn open(&mut self, _req: &Request, _ino: u64, _flags: i32, reply: ReplyOpen) {
+        reply.error(ENOSYS);
     }
 
     #[rustfmt::skip]
