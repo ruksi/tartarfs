@@ -17,6 +17,10 @@ use tracing::info;
 /// How long the kernel can remember items, which don't change while the archive is mounted.
 const TIME_TO_LIVE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How many requests are answered at a time. More takes more processor time, but small files are
+/// not read any faster.
+const THREADS: usize = 4;
+
 pub struct TartarFS {
     archive_file: File,
     index: Index,
@@ -36,6 +40,7 @@ impl TartarFS {
     pub(crate) fn mount_config() -> Config {
         let mut config = Config::default();
         config.mount_options = vec![MountOption::FSName("tartarfs".into()), MountOption::RO];
+        config.n_threads = Some(THREADS);
         config
     }
 }
