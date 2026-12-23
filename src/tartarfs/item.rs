@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
-use tar::{Entry, EntryType};
+use tar::{Entry, EntryType, Header};
 
 pub type Children = IndexMap<OsString, Inode>;
 
@@ -13,6 +13,7 @@ pub enum Content {
     Directory(Children),
     File { size: u64, offset: u64 },
     Symlink { target: OsString },
+    Special { file_type: FileType, device: u32 },
 }
 
 pub struct ArchiveItem {
@@ -49,6 +50,18 @@ impl ArchiveItem {
             EntryType::Symlink => Content::Symlink {
                 target: link_target(entry)?.into_os_string(),
             },
+            EntryType::Fifo => Content::Special {
+                file_type: FileType::NamedPipe,
+                device: 0,
+            },
+            EntryType::Char => Content::Special {
+                file_type: FileType::CharDevice,
+                device: device_number(header)?,
+            },
+            EntryType::Block => Content::Special {
+                file_type: FileType::BlockDevice,
+                device: device_number(header)?,
+            },
             _ => Content::File {
                 size: entry.size(),
                 offset: entry.raw_file_position(),
@@ -57,7 +70,7 @@ impl ArchiveItem {
 
         let default_mode = match content {
             Content::Directory(_) => 0o755,
-            Content::File { .. } => 0o644,
+            Content::File { .. } | Content::Special { .. } => 0o644,
             Content::Symlink { .. } => 0o777,
         };
         let mode = header.mode().unwrap_or(default_mode);
@@ -87,14 +100,20 @@ impl ArchiveItem {
             Content::Directory(_) => FileType::Directory,
             Content::File { .. } => FileType::RegularFile,
             Content::Symlink { .. } => FileType::Symlink,
+            Content::Special { file_type, .. } => file_type,
         }
     }
 
     pub fn get_file_attributes(&self, inode: Inode) -> FileAttr {
         let size = match &self.content {
-            Content::Directory(_) => 0,
+            Content::Directory(_) | Content::Special { .. } => 0,
             Content::File { size, .. } => *size,
             Content::Symlink { target } => target.len() as u64,
+        };
+
+        let device = match self.content {
+            Content::Special { device, .. } => device,
+            _ => 0,
         };
 
         FileAttr {
@@ -110,7 +129,7 @@ impl ArchiveItem {
             nlink: self.links,
             uid: self.uid,
             gid: self.gid,
-            rdev: 0,
+            rdev: device,
             blksize: 512,
             flags: 0,
         }
@@ -125,4 +144,11 @@ pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {
             "a link has no target",
         )),
     }
+}
+
+fn device_number(header: &Header) -> io::Result<u32> {
+    let major = header.device_major()?.unwrap_or(0);
+    let minor = header.device_minor()?.unwrap_or(0);
+    // FUSE only has room for the lower half, which holds any number that Linux uses
+    Ok(libc::makedev(major, minor) as u32)
 }

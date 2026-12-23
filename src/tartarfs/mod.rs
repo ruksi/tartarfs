@@ -60,7 +60,8 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::process::Command;
     use tempfile::TempDir;
 
     #[test]
@@ -282,6 +283,24 @@ mod tests {
         let mounted = TestSetup::from_archive(&builder.into_inner()?)?;
 
         mounted.assert_is_file("note.txt", Some(0o640), Some("readable"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_pipe_and_device() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        let status = Command::new("mkfifo")
+            .arg(source_dir.path().join("pipe"))
+            .status()?;
+        assert!(status.success(), "Failed to create the pipe");
+        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &["pipe", "/dev/null"])?;
+
+        let pipe = fs::metadata(mounted.mount_path.join("pipe"))?;
+        let device = fs::metadata(mounted.mount_path.join("dev/null"))?;
+
+        assert!(pipe.file_type().is_fifo());
+        assert!(device.file_type().is_char_device());
+        assert_eq!(device.rdev(), fs::metadata("/dev/null")?.rdev());
         Ok(())
     }
 }
