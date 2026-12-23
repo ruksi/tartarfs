@@ -20,7 +20,10 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use tail::Tail;
-use writer::{Request, Waiting};
+use writer::{Request, Urgency, Waiting};
+
+/// About how much an entry takes in addition to its content.
+const ENTRY_SIZE: u64 = 1024;
 
 const NOT_POISONED: &str = "nothing panics while holding it";
 
@@ -42,7 +45,9 @@ struct State {
     children: HashMap<Inode, AddedChildren>,
     last_inode: Inode,
     unsaved: BTreeSet<Inode>,
-    is_save_requested: bool,
+    requested: Option<Urgency>,
+    written: u64, // since saving was last started, in bytes
+    save_error: Option<Errno>,
     is_finished: bool,
 }
 
@@ -80,7 +85,9 @@ impl Additions {
                 children: HashMap::new(),
                 last_inode: Inode(index.len() as u64),
                 unsaved: BTreeSet::new(),
-                is_save_requested: false,
+                requested: None,
+                written: 0,
+                save_error: None,
                 is_finished: false,
             }),
             index,
@@ -118,8 +125,16 @@ impl Additions {
         inode: Inode,
         reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
     ) {
+        self.reply_when_saved(Some(inode), reply);
+    }
+
+    fn reply_when_saved(
+        &self,
+        inode: Option<Inode>,
+        reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
+    ) {
         let reply = Box::new(reply);
-        let _ = self.requests.send(Request::Save(Waiting { inode, reply }));
+        let _ = self.requests.send(Request::Reply(Waiting { inode, reply }));
     }
 
     pub fn attributes(&self, inode: Inode) -> Option<FileAttr> {
@@ -200,14 +215,16 @@ impl Additions {
             },
         );
         state.link(parent, name, inode);
+        state.written += ENTRY_SIZE;
         state.mark_changed(inode);
         Ok(inode)
     }
 
     fn save_soon(&self, state: &mut State) {
-        if !state.is_save_requested {
-            state.is_save_requested = true;
-            let _ = self.requests.send(Request::SaveSoon);
+        let urgency = state.urgency();
+        if state.requested < Some(urgency) {
+            state.requested = Some(urgency);
+            let _ = self.requests.send(Request::Save(urgency));
         }
     }
 
@@ -231,9 +248,10 @@ impl Additions {
 
     fn changeable_state(&self) -> Result<RwLockWriteGuard<'_, State>, Errno> {
         let state = self.state_mut();
-        match state.is_finished {
-            true => Err(Errno::EROFS),
-            false => Ok(state),
+        match state.save_error {
+            _ if state.is_finished => Err(Errno::EROFS),
+            Some(error) => Err(error),
+            None => Ok(state),
         }
     }
 }

@@ -54,7 +54,23 @@ impl Additions {
         }
     }
 
-    pub fn write(&self, inode: Inode, offset: u64, data: &[u8]) -> Result<(), Errno> {
+    /// Write to a file, and reply once there's room for more.
+    pub fn write_and_reply(
+        &self,
+        inode: Inode,
+        offset: u64,
+        data: &[u8],
+        reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
+    ) {
+        let written = self.write(inode, offset, data);
+        if written.is_ok() && self.state().has_too_much_unsaved() {
+            self.reply_when_saved(None, reply);
+        } else {
+            reply(written);
+        }
+    }
+
+    fn write(&self, inode: Inode, offset: u64, data: &[u8]) -> Result<(), Errno> {
         let end = offset + data.len() as u64;
         loop {
             let mut state = self.changeable_state()?;
@@ -62,7 +78,7 @@ impl Additions {
                 && end <= MEMORY_LIMIT
             {
                 write_in_memory(Arc::make_mut(content), offset as usize, data);
-                state.mark_written(inode, end);
+                self.mark_written(&mut state, inode, offset..end);
                 return Ok(());
             }
             let source = state.source(inode)?;
@@ -79,12 +95,21 @@ impl Additions {
             let mut state = self.changeable_state()?;
             if state.has_source(inode, &source) {
                 if staged.is_none() {
-                    state.mark_written(inode, end);
+                    self.mark_written(&mut state, inode, offset..end);
                     return Ok(());
                 }
                 state.file_mut(inode)?.staged = staged;
             }
         }
+    }
+
+    fn mark_written(&self, state: &mut State, inode: Inode, range: Range<u64>) {
+        if let Some(item) = state.items.get_mut(&inode) {
+            item.attributes.mark_written(range.end);
+        }
+        state.written += range.end - range.start;
+        state.mark_changed(inode);
+        self.save_soon(state);
     }
 }
 
@@ -109,13 +134,6 @@ impl State {
     fn has_source(&self, inode: Inode, source: &Source) -> bool {
         self.source(inode)
             .is_ok_and(|current| current.is_same_as(source))
-    }
-
-    fn mark_written(&mut self, inode: Inode, end: u64) {
-        if let Some(item) = self.items.get_mut(&inode) {
-            item.attributes.mark_written(end);
-        }
-        self.mark_changed(inode);
     }
 }
 

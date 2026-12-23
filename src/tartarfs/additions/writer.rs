@@ -13,15 +13,27 @@ use tracing::{debug, error};
 /// How long new items can wait for others to be saved with, which is as long as ext4 waits.
 const SAVE_DELAY: Duration = Duration::from_secs(5);
 
+/// How much can be written before it's worth saving without a delay.
+const WORTH_SAVING: u64 = 8 * 1024 * 1024;
+
+/// How much can be written before programs have to wait for the disk.
+const MOST_UNSAVED: u64 = 64 * 1024 * 1024;
+
 pub enum Request {
-    SaveSoon,
-    Save(Waiting),
+    Save(Urgency),
+    Reply(Waiting),
     Finish,
 }
 
-/// A program that waits until the archive has everything it has added.
+#[derive(Copy, Clone, PartialEq, PartialOrd)]
+pub enum Urgency {
+    Soon,
+    Now,
+}
+
+/// A program that waits until the archive has what has been added.
 pub struct Waiting {
-    pub inode: Inode, // saved even if it's open for writing
+    pub inode: Option<Inode>, // saved even if it's open for writing
     pub reply: Box<dyn FnOnce(Result<(), Errno>) + Send>,
 }
 
@@ -50,8 +62,10 @@ impl Additions {
         loop {
             let round = wait_for_round(&requests, retry_at);
             let result = self.save_round(&mut tail, &round);
+            let error = result.as_ref().err().map(error_number);
+            self.state_mut().save_error = error;
             for waiting in round.waiting {
-                (waiting.reply)(result.as_ref().copied().map_err(error_number));
+                (waiting.reply)(error.map_or(Ok(()), Err));
             }
             if let Err(e) = &result {
                 error!("Failed to save to the archive: {}", e);
@@ -91,7 +105,8 @@ impl Additions {
 
     fn take_batch(&self, round: &Round) -> io::Result<Vec<Unsaved>> {
         let mut state = self.state_mut();
-        state.is_save_requested = false;
+        state.requested = None;
+        state.written = 0;
         state
             .unsaved
             .iter()
@@ -110,6 +125,17 @@ impl Additions {
 }
 
 impl State {
+    pub fn urgency(&self) -> Urgency {
+        match self.written < WORTH_SAVING {
+            true => Urgency::Soon,
+            false => Urgency::Now,
+        }
+    }
+
+    pub fn has_too_much_unsaved(&self) -> bool {
+        self.written >= MOST_UNSAVED
+    }
+
     /// Note where the archive has an item now, unless it has changed since.
     fn mark_saved(&mut self, saved: &Unsaved, new_offset: u64) {
         let item = self.items.get_mut(&saved.inode);
@@ -129,13 +155,17 @@ fn error_number(error: &io::Error) -> Errno {
 
 impl Round {
     fn includes_open_file(&self, inode: Inode) -> bool {
-        self.is_last || self.waiting.iter().any(|waiting| waiting.inode == inode)
+        self.is_last
+            || self
+                .waiting
+                .iter()
+                .any(|waiting| waiting.inode == Some(inode))
     }
 
     fn add(&mut self, request: Request) {
         match request {
-            Request::SaveSoon => {}
-            Request::Save(waiting) => self.waiting.push(waiting),
+            Request::Save(_) => {}
+            Request::Reply(waiting) => self.waiting.push(waiting),
             Request::Finish => self.is_last = true,
         }
     }
@@ -149,7 +179,7 @@ fn wait_for_round(requests: &Receiver<Request>, mut save_at: Option<Instant>) ->
             None => requests.recv().map_err(RecvTimeoutError::from),
         };
         match request {
-            Ok(Request::SaveSoon) => {
+            Ok(Request::Save(Urgency::Soon)) => {
                 save_at.get_or_insert_with(|| Instant::now() + SAVE_DELAY);
             }
             Ok(request) => {

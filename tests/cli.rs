@@ -1,6 +1,8 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -26,16 +28,24 @@ impl Cli {
     }
 
     fn start_with(options: &[&str], mount: &str, archive: Option<&[u8]>) -> io::Result<Self> {
+        Self::start_command(mount, archive, |command| command.args(options))
+    }
+
+    fn start_command(
+        mount: &str,
+        archive: Option<&[u8]>,
+        configure: impl FnOnce(&mut Command) -> &mut Command,
+    ) -> io::Result<Self> {
         let workspace = TempDir::new()?;
         if let Some(archive) = archive {
             fs::write(workspace.path().join(ARCHIVE), archive)?;
         }
-        let child = Command::new(env!("CARGO_BIN_EXE_tartarfs"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tartarfs"));
+        command
             .args([ARCHIVE, mount])
-            .args(options)
             .current_dir(&workspace)
-            .stdout(Stdio::piped())
-            .spawn()?;
+            .stdout(Stdio::piped());
+        let child = configure(&mut command).spawn()?;
         Ok(Self {
             child,
             mount_path: workspace.path().canonicalize()?.join(mount),
@@ -227,5 +237,41 @@ fn test_saves_open_files_when_interrupted() -> io::Result<()> {
 
     assert!(cli.child.wait()?.success());
     assert_eq!(cli.read_from_archive("new.txt")?, b"unfinished");
+    Ok(())
+}
+
+#[test]
+fn test_fails_when_additions_do_not_fit() -> io::Result<()> {
+    let archive = archive_with_file(b"hello")?;
+    let mut cli = Cli::start_command(MOUNT, Some(&archive), |command| {
+        // the archive can't grow over this, like when the disk is full
+        let limit = libc::rlimit {
+            rlim_cur: 50_000,
+            rlim_max: 50_000,
+        };
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            })
+        }
+        .arg("--write")
+    })?;
+    assert!(cli.wait_for_mount()?);
+
+    let file = File::create(cli.mount_path.join("large.bin"))?;
+    file.write_all_at(&[b'x'; 100_000], 0)?;
+    let synced = file.sync_all();
+    let written = file.write_all_at(b"more", 0);
+    cli.signal(libc::SIGINT)?;
+
+    assert_eq!(synced.unwrap_err().raw_os_error(), Some(libc::EFBIG));
+    assert_eq!(written.unwrap_err().raw_os_error(), Some(libc::EFBIG));
+    assert!(!cli.child.wait()?.success(), "the lost file was not noted");
+    let archive_after = fs::read(cli.workspace.path().join(ARCHIVE))?;
+    assert!(archive_after == archive, "the archive changed");
     Ok(())
 }
