@@ -1,6 +1,7 @@
 mod index;
 mod item;
 mod operations;
+mod skipping_reader;
 
 use fuser::{Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, Request};
 use index::Index;

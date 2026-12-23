@@ -1,8 +1,9 @@
 use super::item::{link_target, ArchiveItem, Children, Content};
+use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
 use std::path::{Component, Path};
 use tar::{Archive, Entry};
@@ -23,13 +24,22 @@ impl Index {
                 ..ArchiveItem::implied_directory()
             }],
         };
-        for entry in Archive::new(archive_file).entries()? {
+        let mut archive = Archive::new(SkippingReader::new(archive_file));
+        for entry in archive.entries_with_seek()? {
             let mut entry = entry?;
             let describes_archive = entry.header().entry_type().is_pax_global_extensions();
             if !describes_archive {
                 refuse_pax_sparse_file(&mut entry)?;
                 index.add_entry(&entry, archive_file)?;
             }
+        }
+
+        // skipping past the end isn't an error, so the last entry can be cut short
+        let mut reader = archive.into_inner();
+        let end_of_entries = reader.stream_position()?;
+        let end_of_file = reader.seek(SeekFrom::End(0))?;
+        if end_of_entries > end_of_file {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         Ok(index)
     }

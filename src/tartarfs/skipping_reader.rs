@@ -1,0 +1,40 @@
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+
+// small files are faster to read past than to seek over, and large ones the other way around
+const BUFFER_SIZE: usize = 64 * 1024;
+
+/// A `BufReader` that keeps its buffer when it seeks to a position inside it.
+pub struct SkippingReader<'a> {
+    reader: BufReader<&'a File>,
+    position: u64,
+}
+
+impl<'a> SkippingReader<'a> {
+    pub fn new(file: &'a File) -> Self {
+        SkippingReader {
+            reader: BufReader::with_capacity(BUFFER_SIZE, file),
+            position: 0,
+        }
+    }
+}
+
+impl Read for SkippingReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for SkippingReader<'_> {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        if let SeekFrom::Current(distance) = target {
+            self.reader.seek_relative(distance)?;
+            self.position = self.position.saturating_add_signed(distance);
+        } else {
+            self.position = self.reader.seek(target)?;
+        }
+        Ok(self.position)
+    }
+}
