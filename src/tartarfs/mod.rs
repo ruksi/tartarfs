@@ -40,12 +40,17 @@ impl TartarFS {
         Self::from_file(archive_file)
     }
 
-    /// Open an archive that programs can add items to.
+    /// Open an archive that programs can add items to, or create it if there isn't one.
     pub fn writable(archive_path: impl AsRef<Path>) -> io::Result<Self> {
+        let archive_file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&archive_path)?;
+        lock(archive_file.try_lock())?;
         let archive_path = archive_path.as_ref().canonicalize()?;
         let directory = archive_path.parent().unwrap_or(Path::new("/"));
-        let archive_file = File::options().read(true).write(true).open(&archive_path)?;
-        lock(archive_file.try_lock())?;
         let mut filesystem = Self::from_file(archive_file)?;
         filesystem.additions = Some(Additions::new(
             Arc::clone(&filesystem.archive_file),

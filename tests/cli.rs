@@ -275,3 +275,25 @@ fn test_fails_when_additions_do_not_fit() -> io::Result<()> {
     assert!(archive_after == archive, "the archive changed");
     Ok(())
 }
+
+#[test]
+fn test_creates_a_missing_archive() -> io::Result<()> {
+    for names in [&["new.txt"][..], &[]] {
+        let mut cli = Cli::start_with(&["--write"], MOUNT, None)?;
+        assert!(cli.wait_for_mount()?);
+        for name in names {
+            fs::write(cli.mount_path.join(name), "new")?;
+        }
+
+        cli.signal(libc::SIGINT)?;
+
+        assert!(cli.child.wait()?.success());
+        let archive = fs::read(cli.workspace.path().join(ARCHIVE))?;
+        assert_eq!(archive.len(), 1024 * (1 + names.len()));
+        assert_eq!(
+            tar::Archive::new(&archive[..]).entries()?.count(),
+            names.len()
+        );
+    }
+    Ok(())
+}

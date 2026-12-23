@@ -26,12 +26,17 @@ pub struct Tail {
 impl Tail {
     pub fn new(archive_file: Arc<File>, end: u64) -> io::Result<Self> {
         refuse_data_after_end(&archive_file, end)?;
-        Ok(Tail {
+        let is_new = archive_file.metadata()?.len() == 0;
+        let tail = Tail {
             archive_file,
             end,
             outdated: Ranges::new(),
             comments: Ranges::new(),
-        })
+        };
+        if is_new {
+            tail.cut(end)?;
+        }
+        Ok(tail)
     }
 
     /// Add entries, either all of them or none.
