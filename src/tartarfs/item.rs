@@ -1,5 +1,5 @@
 use crate::inode::Inode;
-use fuser::{FileAttr, FileType, INodeNo};
+use fuser::{FileAttr, FileType, INodeNo, Owner};
 use indexmap::IndexMap;
 use std::ffi::OsString;
 use std::fs::File;
@@ -47,6 +47,21 @@ impl ArchiveItem {
             mode: 0o755,
             uid: 1000,
             gid: 1000,
+            atime: now,
+            mtime: now,
+            ctime: now,
+        }
+    }
+
+    /// An item that a program adds, with what an archive can hold about it.
+    pub fn new(content: Content, mode: u32, owner: Owner) -> Self {
+        let now = in_whole_seconds(SystemTime::now());
+        ArchiveItem {
+            content,
+            links: 1,
+            mode: (mode & 0o777) as u16,
+            uid: owner.uid,
+            gid: owner.gid,
             atime: now,
             mtime: now,
             ctime: now,
@@ -109,6 +124,10 @@ impl ArchiveItem {
         })
     }
 
+    pub fn mtime_in_seconds(&self) -> u64 {
+        seconds_since_epoch(self.mtime)
+    }
+
     pub fn file_type(&self) -> FileType {
         match self.content {
             Content::Directory(_) => FileType::Directory,
@@ -148,6 +167,15 @@ impl ArchiveItem {
             flags: 0,
         }
     }
+}
+
+fn in_whole_seconds(time: SystemTime) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds_since_epoch(time))
+}
+
+fn seconds_since_epoch(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {

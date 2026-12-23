@@ -13,18 +13,12 @@ impl TartarFS {
         reply: ReplyEntry,
     ) {
         debug!("lookup(parent={}, name={:?})", parent_inode_number, name);
-        let Some(inode) = self.index.child(Inode(parent_inode_number), name) else {
-            return reply.error(Errno::ENOENT);
-        };
-
-        let Some(item) = self.index.get(inode) else {
-            return reply.error(Errno::ENOENT);
-        };
-
-        reply.entry(
-            &TIME_TO_LIVE,
-            &item.get_file_attributes(inode),
-            Generation(0),
-        );
+        let attributes = self
+            .child(Inode(parent_inode_number), name)
+            .and_then(|inode| self.attributes(inode));
+        match attributes {
+            Some(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),
+            None => reply.error(Errno::ENOENT),
+        }
     }
 }

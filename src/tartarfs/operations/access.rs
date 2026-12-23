@@ -12,7 +12,7 @@ impl TartarFS {
         reply: ReplyEmpty,
     ) {
         debug!("access(inode={})", inode_number);
-        if self.index.get(Inode(inode_number)).is_some() {
+        if self.attributes(Inode(inode_number)).is_some() {
             reply.ok();
         } else {
             reply.error(Errno::ENOENT);

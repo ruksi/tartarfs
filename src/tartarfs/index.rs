@@ -1,19 +1,22 @@
 use super::item::{link_target, ArchiveItem, Children, Content};
 use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use tar::{Archive, Entry};
 use tracing::debug;
 
 const ROOT: Inode = Inode(1);
+const BLOCK_SIZE: u64 = 512;
 
 /// The items of an archive as a tree, where an inode is a position in the list, counted from 1.
 pub struct Index {
     items: Vec<ArchiveItem>,
+    end: u64,
 }
 
 impl Index {
@@ -23,6 +26,7 @@ impl Index {
                 links: 1,
                 ..ArchiveItem::implied_directory()
             }],
+            end: 0,
         };
         let mut archive = Archive::new(SkippingReader::new(archive_file));
         for entry in archive.entries_with_seek()? {
@@ -36,12 +40,22 @@ impl Index {
 
         // skipping past the end isn't an error, so the last entry can be cut short
         let mut reader = archive.into_inner();
+        let ends_with_marker = !reader.is_at_end();
         let end_of_entries = reader.stream_position()?;
         let end_of_file = reader.seek(SeekFrom::End(0))?;
         if end_of_entries > end_of_file {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        index.end = match ends_with_marker {
+            true => end_of_entries - BLOCK_SIZE, // the first empty block has been read
+            false => end_of_entries,
+        };
         Ok(index)
+    }
+
+    /// Where the next entry would be in the archive.
+    pub fn end(&self) -> u64 {
+        self.end
     }
 
     pub fn len(&self) -> usize {
@@ -61,6 +75,20 @@ impl Index {
 
     pub fn child(&self, parent: Inode, name: &OsStr) -> Option<Inode> {
         self.children(parent)?.get(name).copied()
+    }
+
+    pub fn directory_paths(&self) -> HashMap<Inode, PathBuf> {
+        let mut paths = HashMap::new();
+        let mut found = vec![(ROOT, PathBuf::new())];
+        while let Some((inode, path)) = found.pop() {
+            for (name, child) in self.children(inode).into_iter().flatten() {
+                if self.children(*child).is_some() {
+                    found.push((*child, path.join(name)));
+                }
+            }
+            paths.insert(inode, path);
+        }
+        paths
     }
 
     fn add_entry(&mut self, entry: &Entry<impl Read>, archive_file: &File) -> io::Result<()> {

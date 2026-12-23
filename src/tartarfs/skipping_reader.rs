@@ -8,6 +8,7 @@ const BUFFER_SIZE: usize = 64 * 1024;
 pub struct SkippingReader<'a> {
     reader: BufReader<&'a File>,
     position: u64,
+    is_at_end: bool,
 }
 
 impl<'a> SkippingReader<'a> {
@@ -15,7 +16,13 @@ impl<'a> SkippingReader<'a> {
         SkippingReader {
             reader: BufReader::with_capacity(BUFFER_SIZE, file),
             position: 0,
+            is_at_end: false,
         }
+    }
+
+    /// Whether the last read found nothing more.
+    pub fn is_at_end(&self) -> bool {
+        self.is_at_end
     }
 }
 
@@ -23,6 +30,7 @@ impl Read for SkippingReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.reader.read(buffer)?;
         self.position += count as u64;
+        self.is_at_end = count == 0;
         Ok(count)
     }
 }

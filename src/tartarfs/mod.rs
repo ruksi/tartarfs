@@ -1,20 +1,26 @@
+mod additions;
 mod index;
 mod item;
 mod operations;
 mod skipping_reader;
 
+use crate::inode::Inode;
+use additions::Additions;
 use fuser::{
-    AccessFlags, Config, Errno, FileHandle, Filesystem, INodeNo, LockOwner, MountOption, OpenFlags,
-    ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
+    AccessFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, LockOwner, MountOption,
+    OpenFlags, Owner, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
+    Request,
 };
 use index::Index;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
-/// How long the kernel can remember items, which don't change while the archive is mounted.
+/// How long the kernel can remember items, as it takes part in every change to them.
 const TIME_TO_LIVE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How many requests are answered at a time. More takes more processor time, but small files are
@@ -22,24 +28,74 @@ const TIME_TO_LIVE: Duration = Duration::from_secs(24 * 60 * 60);
 const THREADS: usize = 4;
 
 pub struct TartarFS {
-    archive_file: File,
-    index: Index,
+    archive_file: Arc<File>,
+    index: Arc<Index>,
+    additions: Option<Arc<Additions>>,
 }
 
 impl TartarFS {
-    pub fn new(archive_path: String) -> io::Result<Self> {
+    pub fn new(archive_path: impl AsRef<Path>) -> io::Result<Self> {
         let archive_file = File::open(archive_path)?;
+        lock(archive_file.try_lock_shared())?;
+        Self::from_file(archive_file)
+    }
+
+    /// Open an archive that programs can add items to.
+    pub fn writable(archive_path: impl AsRef<Path>) -> io::Result<Self> {
+        let archive_file = File::options().read(true).write(true).open(archive_path)?;
+        lock(archive_file.try_lock())?;
+        let mut filesystem = Self::from_file(archive_file)?;
+        filesystem.additions = Some(Additions::new(
+            Arc::clone(&filesystem.archive_file),
+            Arc::clone(&filesystem.index),
+        )?);
+        Ok(filesystem)
+    }
+
+    fn from_file(archive_file: File) -> io::Result<Self> {
         let index = Index::from_archive(&archive_file)?;
         info!("Initialized filesystem with {} items", index.len());
         Ok(TartarFS {
-            archive_file,
-            index,
+            archive_file: Arc::new(archive_file),
+            index: Arc::new(index),
+            additions: None,
         })
     }
 
-    pub(crate) fn mount_config() -> Config {
+    /// Get what saves the additions, which has to be finished after unmounting.
+    pub(crate) fn saver(&self) -> impl Fn() -> io::Result<()> + Send + Sync + 'static {
+        let additions = self.additions.clone();
+        move || {
+            additions
+                .as_ref()
+                .map_or(Ok(()), |additions| additions.finish())
+        }
+    }
+
+    fn additions(&self) -> Result<&Additions, Errno> {
+        self.additions.as_deref().ok_or(Errno::EROFS)
+    }
+
+    fn child(&self, parent: Inode, name: &OsStr) -> Option<Inode> {
+        self.index
+            .child(parent, name)
+            .or_else(|| self.additions.as_ref()?.child(parent, name))
+    }
+
+    fn attributes(&self, inode: Inode) -> Option<FileAttr> {
+        let added = self.additions.as_ref().and_then(|a| a.attributes(inode));
+        added.or_else(|| Some(self.index.get(inode)?.get_file_attributes(inode)))
+    }
+
+    pub(crate) fn mount_config(&self) -> Config {
         let mut config = Config::default();
-        config.mount_options = vec![MountOption::FSName("tartarfs".into()), MountOption::RO];
+        config.mount_options = vec![
+            MountOption::FSName("tartarfs".into()),
+            match self.additions {
+                Some(_) => MountOption::RW,
+                None => MountOption::RO,
+            },
+        ];
         config.n_threads = Some(THREADS);
         config
     }
@@ -56,6 +112,11 @@ impl Filesystem for TartarFS {
 
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
         self.readlink_impl(req, ino.0, reply);
+    }
+
+    #[rustfmt::skip]
+    fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, owner: Owner, reply: ReplyEntry) {
+        self.mkdir_impl(req, parent.0, name, mode, owner, reply);
     }
 
     // the kernel takes this as a sign to never ask again, and to keep its cache between opens
@@ -76,6 +137,18 @@ impl Filesystem for TartarFS {
 
     fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
         self.access_impl(req, ino.0, mask, reply);
+    }
+}
+
+/// Refuse to use an archive that another mount is writing to, or to write to one that is in use.
+fn lock(result: Result<(), TryLockError>) -> io::Result<()> {
+    match result {
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the archive is in use by another mount",
+        )),
+        // not every filesystem has locks
+        Ok(()) | Err(TryLockError::Error(_)) => Ok(()),
     }
 }
 

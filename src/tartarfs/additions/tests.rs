@@ -1,0 +1,119 @@
+use crate::test_utils::TestSetup;
+use crate::TartarFS;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, ErrorKind};
+use tar::{Builder, EntryType, Header};
+
+/// An archive like the ones from GNU tar, with empty blocks after its end marker.
+fn padded_archive() -> io::Result<Vec<u8>> {
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_mode(0o755);
+    header.set_entry_type(EntryType::Directory);
+    header.set_size(0);
+    builder.append_data(&mut header, "original/", io::empty())?;
+    let mut header = Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(5);
+    builder.append_data(&mut header, "original/note.txt", &b"hello"[..])?;
+    let mut archive = builder.into_inner()?;
+    archive.resize(10_240, 0);
+    Ok(archive)
+}
+
+#[test]
+fn test_add_directories() -> io::Result<()> {
+    let long_name = "long".repeat(50);
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+
+    fs::create_dir_all(mounted.mount_path.join("new/nested"))?;
+    fs::create_dir(mounted.mount_path.join("original").join(&long_name))?;
+    let duplicate = fs::create_dir(mounted.mount_path.join("new"));
+
+    assert_eq!(duplicate.unwrap_err().kind(), ErrorKind::AlreadyExists);
+    let mounted_again = |mounted: &TestSetup| {
+        assert_eq!(mounted.list(""), ["new", "original"]);
+        assert_eq!(mounted.list("new"), ["nested"]);
+        assert_eq!(mounted.list("original"), [&long_name, "note.txt"]);
+        assert!(mounted.list("new/nested").is_empty());
+        mounted.assert_is_file("original/note.txt", None, Some("hello"));
+    };
+    mounted_again(&mounted);
+    let mounted = mounted.remount()?;
+    mounted_again(&mounted);
+    let extracted = mounted.extract()?;
+    assert!(extracted.path().join("new/nested").is_dir());
+    assert!(extracted.path().join("original").join(long_name).is_dir());
+    Ok(())
+}
+
+#[test]
+fn test_listing_more_than_fits_at_once() -> io::Result<()> {
+    let names: Vec<_> = (0..3_000)
+        .map(|n| OsString::from(format!("directory-{n:04}")))
+        .collect();
+    let mounted = TestSetup::writable(&[0; 1024])?;
+
+    for name in &names {
+        fs::create_dir(mounted.mount_path.join(name))?;
+    }
+
+    assert_eq!(mounted.list(""), names);
+    assert_eq!(mounted.remount()?.list(""), names);
+    Ok(())
+}
+
+#[test]
+fn test_archive_that_ends_without_a_marker() -> io::Result<()> {
+    let mut archive = padded_archive()?;
+    archive.truncate(1536);
+    let mounted = TestSetup::writable(&archive)?;
+
+    fs::create_dir(mounted.mount_path.join("new"))?;
+
+    let mounted = mounted.remount()?;
+    assert_eq!(mounted.list(""), ["new", "original"]);
+    mounted.extract()?;
+    Ok(())
+}
+
+#[test]
+fn test_unfinished_entries_are_replaced() -> io::Result<()> {
+    let mut archive = padded_archive()?;
+    archive.truncate(1536);
+    archive.extend([0; 512]); // where the first of the entries would start
+    archive.extend([b'x'; 5_000]);
+    let mounted = TestSetup::writable(&archive)?;
+
+    fs::create_dir(mounted.mount_path.join("new"))?;
+
+    let mounted = mounted.remount()?;
+    assert_eq!(mounted.list(""), ["new", "original"]);
+    mounted.extract()?;
+    Ok(())
+}
+
+#[test]
+fn test_two_archives_in_one_file_are_refused() -> io::Result<()> {
+    let mut archive = padded_archive()?;
+    archive.extend(padded_archive()?);
+
+    let mounted = TestSetup::writable(&archive);
+
+    assert!(mounted.is_err(), "the second archive would be lost");
+    Ok(())
+}
+
+#[test]
+fn test_written_by_one_mount_at_a_time() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+
+    assert!(TartarFS::writable(&mounted.archive_path).is_err());
+    assert!(TartarFS::new(&mounted.archive_path).is_err());
+
+    let mounted = mounted.remount()?;
+    assert!(TartarFS::writable(&mounted.archive_path).is_err());
+    assert!(TartarFS::new(&mounted.archive_path).is_ok());
+    Ok(())
+}

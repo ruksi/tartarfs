@@ -11,8 +11,9 @@ use walkdir::WalkDir;
 pub struct TestSetup {
     pub(crate) archive_path: PathBuf, // the path to the tar archive to test
     pub(crate) mount_path: PathBuf,   // the path to the mount point to test
-    _session: BackgroundSession,      // unmounts on drop, so must drop before the workspace
-    _test_dir: TempDir,               // the test workspace with the archive and mount point
+    session: BackgroundSession,       // unmounts on drop, so must drop before the workspace
+    save: Box<dyn Fn() -> std::io::Result<()>>,
+    test_dir: TempDir, // the test workspace with the archive and mount point
 }
 
 impl TestSetup {
@@ -76,18 +77,60 @@ impl TestSetup {
         Self::mount(test_dir, archive_path)
     }
 
+    /// Create a new test setup that can be written to, from the content of an archive.
+    pub fn writable(content: &[u8]) -> std::io::Result<Self> {
+        let test_dir = TempDir::new()?;
+        let archive_path = test_dir.path().join("test.tar");
+        fs::write(&archive_path, content)?;
+
+        let filesystem = TartarFS::writable(&archive_path)?;
+        Self::mount_filesystem(test_dir, archive_path, filesystem)
+    }
+
+    /// Unmount, which saves what has been added, and mount the archive again for reading.
+    pub fn remount(self) -> std::io::Result<Self> {
+        self.session.umount_and_join()?;
+        (self.save)()?;
+        Self::mount(self.test_dir, self.archive_path)
+    }
+
+    /// Extract the archive with GNU tar, which must have nothing to complain about.
+    pub fn extract(&self) -> std::io::Result<TempDir> {
+        let target_dir = TempDir::new()?;
+        let output = Command::new("tar")
+            .arg("--extract")
+            .arg("--file")
+            .arg(&self.archive_path)
+            .current_dir(&target_dir)
+            .output()?;
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        assert!(output.status.success(), "Failed to extract the archive");
+        Ok(target_dir)
+    }
+
     fn mount(test_dir: TempDir, archive_path: PathBuf) -> std::io::Result<Self> {
+        let filesystem = TartarFS::new(&archive_path)?;
+        Self::mount_filesystem(test_dir, archive_path, filesystem)
+    }
+
+    fn mount_filesystem(
+        test_dir: TempDir,
+        archive_path: PathBuf,
+        filesystem: TartarFS,
+    ) -> std::io::Result<Self> {
         let mount_path = test_dir.path().join("mount");
         fs::create_dir_all(&mount_path)?;
 
-        let filesystem = TartarFS::new(archive_path.to_string_lossy().to_string())?;
-        let session = fuser::spawn_mount(filesystem, &mount_path, &TartarFS::mount_config())?;
+        let save = Box::new(filesystem.saver());
+        let config = filesystem.mount_config();
+        let session = fuser::spawn_mount(filesystem, &mount_path, &config)?;
 
         Ok(Self {
             archive_path,
             mount_path,
-            _session: session,
-            _test_dir: test_dir,
+            session,
+            save,
+            test_dir,
         })
     }
 

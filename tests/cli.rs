@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -13,7 +13,7 @@ const MOUNT: &str = "out";
 struct Cli {
     child: Child,
     mount_path: PathBuf,
-    _workspace: TempDir,
+    workspace: TempDir,
 }
 
 impl Cli {
@@ -22,19 +22,24 @@ impl Cli {
     }
 
     fn start_at(mount: &str, archive: Option<&[u8]>) -> io::Result<Self> {
+        Self::start_with(&[], mount, archive)
+    }
+
+    fn start_with(options: &[&str], mount: &str, archive: Option<&[u8]>) -> io::Result<Self> {
         let workspace = TempDir::new()?;
         if let Some(archive) = archive {
             fs::write(workspace.path().join(ARCHIVE), archive)?;
         }
         let child = Command::new(env!("CARGO_BIN_EXE_tartarfs"))
             .args([ARCHIVE, mount])
+            .args(options)
             .current_dir(&workspace)
             .stdout(Stdio::piped())
             .spawn()?;
         Ok(Self {
             child,
             mount_path: workspace.path().canonicalize()?.join(mount),
-            _workspace: workspace,
+            workspace,
         })
     }
 
@@ -81,6 +86,16 @@ impl Cli {
         }
     }
 
+    /// Unmount lazily, as a desktop can be looking at a new mount.
+    fn unmount(&self) -> io::Result<()> {
+        let status = Command::new("fusermount")
+            .arg("-uz")
+            .arg(&self.mount_path)
+            .status()?;
+        assert!(status.success(), "failed to unmount");
+        Ok(())
+    }
+
     fn signal(&self, signal: i32) -> io::Result<()> {
         match unsafe { libc::kill(self.child.id() as i32, signal) } {
             0 => Ok(()),
@@ -94,10 +109,7 @@ impl Drop for Cli {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if self.is_mounted().unwrap_or(true) {
-            let _ = Command::new("fusermount")
-                .arg("-uz")
-                .arg(&self.mount_path)
-                .status();
+            let _ = self.unmount();
         }
     }
 }
@@ -156,13 +168,8 @@ fn test_exits_when_unmounted() -> io::Result<()> {
     let mut cli = Cli::start(Some(&archive_with_file(b"hello")?))?;
     assert!(cli.wait_for_mount()?);
 
-    // lazily, as a desktop can be looking at the new mount
-    let status = Command::new("fusermount")
-        .arg("-uz")
-        .arg(&cli.mount_path)
-        .status()?;
+    cli.unmount()?;
 
-    assert!(status.success());
     assert!(cli.child.wait()?.success());
     Ok(())
 }
@@ -177,6 +184,30 @@ fn test_unmounts_when_terminated() -> io::Result<()> {
 
         assert!(cli.child.wait()?.success(), "failed on signal {signal}");
         assert!(!cli.is_mounted()?, "signal {signal} left it mounted");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_saves_additions_before_exiting() -> io::Result<()> {
+    let stops: [(&str, fn(&Cli) -> io::Result<()>); 2] = [
+        ("interrupted", |cli| cli.signal(libc::SIGINT)),
+        ("unmounted", Cli::unmount),
+    ];
+    for (case, stop) in stops {
+        let mut cli = Cli::start_with(&["--write"], MOUNT, Some(&archive_with_file(b"hello")?))?;
+        assert!(cli.wait_for_mount()?);
+        fs::create_dir(cli.mount_path.join("new"))?;
+
+        stop(&cli)?;
+
+        assert!(cli.child.wait()?.success(), "failed when {case}");
+        let archive = File::open(cli.workspace.path().join(ARCHIVE))?;
+        let paths: Vec<_> = tar::Archive::new(archive)
+            .entries()?
+            .map(|entry| Ok(entry?.path()?.into_owned()))
+            .collect::<io::Result<_>>()?;
+        assert_eq!(paths, [Path::new("greeting.txt"), Path::new("new/")]);
     }
     Ok(())
 }

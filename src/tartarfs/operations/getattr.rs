@@ -13,13 +13,10 @@ impl TartarFS {
         reply: ReplyAttr,
     ) {
         debug!("getattr(inode={})", inode_number);
-        let Some(item) = self.index.get(Inode(inode_number)) else {
+        let Some(attributes) = self.attributes(Inode(inode_number)) else {
             return reply.error(Errno::ENOENT);
         };
 
-        reply.attr(
-            &TIME_TO_LIVE,
-            &item.get_file_attributes(Inode(inode_number)),
-        );
+        reply.attr(&TIME_TO_LIVE, &attributes);
     }
 }

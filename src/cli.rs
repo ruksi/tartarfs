@@ -3,7 +3,7 @@ use clap::Parser;
 use fuser::Session;
 use std::path::Path;
 use std::sync::mpsc;
-use std::{io, process, thread};
+use std::{io, thread};
 use tracing::{debug, info};
 
 #[derive(Parser, Debug)]
@@ -11,21 +11,39 @@ use tracing::{debug, info};
 pub struct Args {
     pub archive_path: String,
     pub mount_path: String,
+
+    /// Allow adding files, which are saved to the archive
+    #[arg(long)]
+    pub write: bool,
+}
+
+enum Stop {
+    Interrupted,
+    Unmounted(io::Result<()>),
 }
 
 pub fn run(args: Args) -> io::Result<()> {
-    let filesystem = TartarFS::new(args.archive_path.clone())
-        .map_err(|e| describe(readable(e), format!("cannot read {}", args.archive_path)))?;
+    let (opened, action) = match args.write {
+        true => (TartarFS::writable(&args.archive_path), "write to"),
+        false => (TartarFS::new(&args.archive_path), "read"),
+    };
+    let filesystem = opened.map_err(|e| {
+        describe(
+            readable(e),
+            format!("cannot {action} {}", args.archive_path),
+        )
+    })?;
 
     let mount_path = Path::new(&args.mount_path);
     std::fs::create_dir_all(mount_path)
         .map_err(|e| describe(e, format!("cannot mount at {}", args.mount_path)))?;
 
     // listen before mounting, as a signal that nobody handles would leave the mount behind
-    let (interrupt, interrupted) = mpsc::channel();
+    let (interrupt, stopped) = mpsc::channel();
+    let unmount = interrupt.clone();
     let hangup_action = unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
     ctrlc::set_handler(move || {
-        let _ = interrupt.send(());
+        let _ = interrupt.send(Stop::Interrupted);
     })
     .expect("Error setting interrupt handler");
     if hangup_action == libc::SIG_IGN {
@@ -33,21 +51,25 @@ pub fn run(args: Args) -> io::Result<()> {
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     }
 
-    let mut session = Session::new(filesystem, mount_path, &TartarFS::mount_config())
+    let save = filesystem.saver();
+    let config = filesystem.mount_config();
+    let mut session = Session::new(filesystem, mount_path, &config)
         .map_err(|e| describe(e, format!("cannot mount at {}", args.mount_path)))?;
     let mut unmounter = session.unmount_callable();
-    thread::spawn(move || {
-        if interrupted.recv().is_ok() {
+    thread::spawn(move || unmount.send(Stop::Unmounted(session.run())));
+
+    // when interrupted, the session goes on for as long as a program has a file open
+    let result = match stopped.recv().expect("the session always sends") {
+        Stop::Interrupted => {
             info!("Interrupt received, unmounting...");
             let _ = unmounter.unmount();
-            // the session would go on for as long as a program has a file open
-            process::exit(0);
+            Ok(())
         }
-    });
-
-    session.run()?;
+        Stop::Unmounted(result) => result,
+    };
+    save().map_err(|e| describe(e, format!("cannot save to {}", args.archive_path)))?;
     info!("Unmounted");
-    Ok(())
+    result
 }
 
 /// Errors on the content of an archive quote its bytes, which can be anything.
