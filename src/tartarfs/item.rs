@@ -133,7 +133,7 @@ impl ArchiveItem {
         FileAttr {
             ino: inode.0,
             size,
-            blocks: 1,
+            blocks: size.div_ceil(512),
             atime: self.atime,
             mtime: self.mtime,
             ctime: self.ctime,

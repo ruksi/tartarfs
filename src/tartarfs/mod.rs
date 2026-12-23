@@ -121,9 +121,11 @@ mod tests {
         fs::write(source_dir.path().join("numbers.bin"), &content)?;
         let mounted = TestSetup::from_dir(source_dir.path())?;
 
-        let mounted_content = fs::read(mounted.mount_path.join("numbers.bin"))?;
+        let mounted_path = mounted.mount_path.join("numbers.bin");
+        let mounted_content = fs::read(&mounted_path)?;
 
         assert!(mounted_content == content, "content should be preserved");
+        assert_eq!(fs::metadata(&mounted_path)?.blocks(), 1954);
         Ok(())
     }
 
