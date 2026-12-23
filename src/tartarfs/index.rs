@@ -1,4 +1,4 @@
-use super::item::{ArchiveItem, Children, Content};
+use super::item::{link_target, ArchiveItem, Children, Content};
 use crate::inode::Inode;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -18,7 +18,10 @@ pub struct Index {
 impl Index {
     pub fn from_archive(archive_file: File) -> io::Result<Self> {
         let mut index = Index {
-            items: vec![ArchiveItem::implied_directory()],
+            items: vec![ArchiveItem {
+                links: 1,
+                ..ArchiveItem::implied_directory()
+            }],
         };
         for entry in Archive::new(archive_file).entries()? {
             index.add_entry(&entry?)?;
@@ -49,18 +52,35 @@ impl Index {
         let path = entry.path()?;
         debug!("Found archive item: {}", path.display());
 
-        let item = ArchiveItem::from_entry(entry)?;
         let names = names_inside_archive(&path);
-        if let Some((name, ancestors)) = names.split_last() {
-            let mut parent = ROOT;
-            for ancestor in ancestors {
-                parent = self.directory(parent, ancestor);
-            }
-            self.insert(parent, name, item);
+        let Some((name, ancestors)) = names.split_last() else {
+            self.update_directory(ROOT, ArchiveItem::from_entry(entry)?);
+            return Ok(());
+        };
+
+        let mut parent = ROOT;
+        for ancestor in ancestors {
+            parent = self.directory(parent, ancestor);
+        }
+        if entry.header().entry_type().is_hard_link() {
+            let inode = self.find(&link_target(entry)?)?;
+            self.link(parent, name, inode);
         } else {
-            self.update_directory(ROOT, item);
+            self.insert(parent, name, ArchiveItem::from_entry(entry)?);
         }
         Ok(())
+    }
+
+    fn find(&self, path: &Path) -> io::Result<Inode> {
+        names_inside_archive(path)
+            .into_iter()
+            .try_fold(ROOT, |parent, name| self.child(parent, name))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("a hard link points to missing {}", path.display()),
+                )
+            })
     }
 
     /// Find a directory, or add it if the archive hasn't had an entry for it.
@@ -83,18 +103,29 @@ impl Index {
 
         self.items.push(item);
         let inode = Inode(self.items.len() as u64);
+        self.link(parent, name, inode);
+        inode
+    }
+
+    fn link(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
         let Content::Directory(children) = &mut self.get_mut(parent).content else {
             unreachable!("a parent is always a directory");
         };
-        children.insert(name.to_owned(), inode);
-        inode
+        let replaced = children.insert(name.to_owned(), inode);
+        self.get_mut(inode).links += 1;
+        if let Some(replaced) = replaced {
+            self.get_mut(replaced).links -= 1;
+        }
     }
 
     /// Replace everything about a directory except its children.
     fn update_directory(&mut self, inode: Inode, item: ArchiveItem) {
         let directory = self.get_mut(inode);
-        let content = mem::replace(&mut directory.content, Content::Directory(Children::new()));
-        *directory = ArchiveItem { content, ..item };
+        *directory = ArchiveItem {
+            content: mem::replace(&mut directory.content, Content::Directory(Children::new())),
+            links: directory.links,
+            ..item
+        };
     }
 
     fn get_mut(&mut self, inode: Inode) -> &mut ArchiveItem {

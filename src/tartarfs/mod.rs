@@ -251,4 +251,22 @@ mod tests {
         mounted.assert_is_file("latest.txt", None, Some("second"));
         Ok(())
     }
+
+    #[test]
+    fn test_hard_link() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        fs::write(source_dir.path().join("one.txt"), "shared")?;
+        fs::hard_link(
+            source_dir.path().join("one.txt"),
+            source_dir.path().join("two.txt"),
+        )?;
+        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &["./one.txt", "./two.txt"])?;
+
+        mounted.assert_is_file("two.txt", None, Some("shared"));
+        let one = fs::metadata(mounted.mount_path.join("one.txt"))?;
+        let two = fs::metadata(mounted.mount_path.join("two.txt"))?;
+        assert_eq!(one.ino(), two.ino());
+        assert_eq!(two.nlink(), 2);
+        Ok(())
+    }
 }

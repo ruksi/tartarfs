@@ -17,6 +17,7 @@ pub enum Content {
 
 pub struct ArchiveItem {
     pub content: Content,
+    pub links: u32, // how many names it has
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
@@ -31,6 +32,7 @@ impl ArchiveItem {
         let now = SystemTime::now();
         ArchiveItem {
             content: Content::Directory(Children::new()),
+            links: 0,
             mode: 0o755,
             uid: 1000,
             gid: 1000,
@@ -70,6 +72,7 @@ impl ArchiveItem {
 
         Ok(ArchiveItem {
             content,
+            links: 0,
             mode: mode.try_into().unwrap(),
             uid: uid.try_into().unwrap(),
             gid: gid.try_into().unwrap(),
@@ -104,7 +107,7 @@ impl ArchiveItem {
             crtime: self.ctime,
             kind: self.file_type(),
             perm: self.mode & 0o777,
-            nlink: 1,
+            nlink: self.links,
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
@@ -114,7 +117,7 @@ impl ArchiveItem {
     }
 }
 
-fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {
+pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {
     match entry.link_name()? {
         Some(target) => Ok(target.into_owned()),
         None => Err(io::Error::new(
