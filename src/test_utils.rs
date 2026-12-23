@@ -1,19 +1,15 @@
 use super::*;
-use fuser::MountOption;
+use fuser::{BackgroundSession, MountOption};
+use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::thread::{sleep, spawn, JoinHandle};
-use std::time::Duration;
-use std::{fs, mem};
 use tempfile::TempDir;
 use walkdir::WalkDir;
 
-#[allow(dead_code)]
 pub struct TestSetup {
-    test_dir: TempDir,     // the test workspace with the archive and mount point
-    archive_path: PathBuf, // the path to the tar archive to test
     pub(crate) mount_path: PathBuf, // the path to the mount point to test
-    mount_handle: JoinHandle<()>, // the handle to wait for the unmounting
+    _session: BackgroundSession,    // unmounts on drop, so must drop before the workspace
+    _test_dir: TempDir,             // the test workspace with the archive and mount point
 }
 
 impl TestSetup {
@@ -51,24 +47,16 @@ impl TestSetup {
         fs::create_dir_all(&mount_path)?;
 
         let filesystem = TartarFS::new(archive_path.to_string_lossy().to_string());
-        let mount_path_clone = mount_path.clone();
-        let mount_handle = spawn(move || {
-            fuser::mount2(
-                filesystem,
-                &mount_path_clone,
-                &[MountOption::RO, MountOption::FSName("tartarfs".to_string())],
-            )
-            .unwrap();
-        });
-
-        // give the mount time to start
-        sleep(Duration::from_millis(100));
+        let session = fuser::spawn_mount2(
+            filesystem,
+            &mount_path,
+            &[MountOption::RO, MountOption::FSName("tartarfs".to_string())],
+        )?;
 
         Ok(Self {
-            test_dir,
-            archive_path,
             mount_path,
-            mount_handle,
+            _session: session,
+            _test_dir: test_dir,
         })
     }
 
@@ -127,22 +115,5 @@ impl TestSetup {
                 path, expected_mode, mode
             );
         }
-    }
-}
-
-impl Drop for TestSetup {
-    fn drop(&mut self) {
-        let status = std::process::Command::new("fusermount")
-            .arg("-u")
-            .arg(&self.mount_path)
-            .status()
-            .expect("Failed to unmount filesystem");
-        assert!(status.success(), "Failed to unmount filesystem");
-
-        // yoink the real handle and replace with a placeholder
-        // so we can do a `join` (which wants ownership); we are in drop
-        // so it's not like the struct needs the field anymore
-        let mount_handle = mem::replace(&mut self.mount_handle, spawn(|| {}));
-        mount_handle.join().unwrap();
     }
 }
