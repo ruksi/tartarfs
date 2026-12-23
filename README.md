@@ -11,6 +11,8 @@ Dependencies:
 sudo apt install fuse3
 ```
 
+Ubuntu 26.04 and later only allow mounting inside your home directory, `/mnt`, `/media`, `/tmp` or `/run/user`.
+
 Usage:
 
 ```bash
