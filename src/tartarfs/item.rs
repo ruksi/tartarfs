@@ -2,15 +2,17 @@ use crate::inode::Inode;
 use fuser::{FileAttr, FileType};
 use indexmap::IndexMap;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
-use tar::Entry;
+use tar::{Entry, EntryType};
 
 pub type Children = IndexMap<OsString, Inode>;
 
 pub enum Content {
     Directory(Children),
     File { size: u64, offset: u64 },
+    Symlink { target: OsString },
 }
 
 pub struct ArchiveItem {
@@ -38,19 +40,25 @@ impl ArchiveItem {
         }
     }
 
-    pub fn from_entry(entry: &Entry<impl Read>) -> Self {
+    pub fn from_entry(entry: &Entry<impl Read>) -> io::Result<Self> {
         let header = entry.header();
-        let is_dir = header.entry_type().is_dir();
-        let content = if is_dir {
-            Content::Directory(Children::new())
-        } else {
-            Content::File {
+        let content = match header.entry_type() {
+            EntryType::Directory => Content::Directory(Children::new()),
+            EntryType::Symlink => Content::Symlink {
+                target: link_target(entry)?.into_os_string(),
+            },
+            _ => Content::File {
                 size: entry.size(),
                 offset: entry.raw_file_position(),
-            }
+            },
         };
 
-        let mode = header.mode().unwrap_or(if is_dir { 0o755 } else { 0o644 });
+        let default_mode = match content {
+            Content::Directory(_) => 0o755,
+            Content::File { .. } => 0o644,
+            Content::Symlink { .. } => 0o777,
+        };
+        let mode = header.mode().unwrap_or(default_mode);
         let uid = header.uid().unwrap_or(1000);
         let gid = header.gid().unwrap_or(1000);
 
@@ -60,7 +68,7 @@ impl ArchiveItem {
             .and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t)))
             .unwrap_or_else(SystemTime::now);
 
-        ArchiveItem {
+        Ok(ArchiveItem {
             content,
             mode: mode.try_into().unwrap(),
             uid: uid.try_into().unwrap(),
@@ -68,20 +76,22 @@ impl ArchiveItem {
             atime: mtime, // use mtime for all timestamps since that's what we got
             mtime,
             ctime: mtime,
-        }
+        })
     }
 
     pub fn file_type(&self) -> FileType {
         match self.content {
             Content::Directory(_) => FileType::Directory,
             Content::File { .. } => FileType::RegularFile,
+            Content::Symlink { .. } => FileType::Symlink,
         }
     }
 
     pub fn get_file_attributes(&self, inode: Inode) -> FileAttr {
-        let size = match self.content {
+        let size = match &self.content {
             Content::Directory(_) => 0,
-            Content::File { size, .. } => size,
+            Content::File { size, .. } => *size,
+            Content::Symlink { target } => target.len() as u64,
         };
 
         FileAttr {
@@ -101,5 +111,15 @@ impl ArchiveItem {
             blksize: 512,
             flags: 0,
         }
+    }
+}
+
+fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {
+    match entry.link_name()? {
+        Some(target) => Ok(target.into_owned()),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a link has no target",
+        )),
     }
 }

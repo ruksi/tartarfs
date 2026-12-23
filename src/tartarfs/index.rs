@@ -49,7 +49,7 @@ impl Index {
         let path = entry.path()?;
         debug!("Found archive item: {}", path.display());
 
-        let item = ArchiveItem::from_entry(entry);
+        let item = ArchiveItem::from_entry(entry)?;
         let names = names_inside_archive(&path);
         if let Some((name, ancestors)) = names.split_last() {
             let mut parent = ROOT;

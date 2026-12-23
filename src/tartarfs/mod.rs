@@ -35,6 +35,10 @@ impl Filesystem for TartarFS {
         self.getattr_impl(req, ino, fh, reply);
     }
 
+    fn readlink(&mut self, req: &Request, ino: u64, reply: ReplyData) {
+        self.readlink_impl(req, ino, reply);
+    }
+
     #[rustfmt::skip]
     fn read(&mut self, req: &Request, ino: u64, fh: u64, offset: i64, size: u32, flags: i32, lock: Option<u64>, reply: ReplyData) {
         self.read_impl(req, ino, fh, offset, size, flags, lock, reply);
@@ -56,7 +60,7 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use tempfile::TempDir;
 
     #[test]
@@ -230,6 +234,21 @@ mod tests {
         mounted.assert_is_file("relative.txt", None, Some("above"));
         let inside_mount = absolute_path.trim_start_matches('/');
         mounted.assert_is_file(inside_mount, None, Some("anywhere"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_symlink() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        fs::create_dir(source_dir.path().join("versions"))?;
+        fs::write(source_dir.path().join("versions/2.txt"), "second")?;
+        symlink("versions/2.txt", source_dir.path().join("latest.txt"))?;
+        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &["latest.txt", "versions"])?;
+
+        let target = fs::read_link(mounted.mount_path.join("latest.txt"))?;
+
+        assert_eq!(target.to_str(), Some("versions/2.txt"));
+        mounted.assert_is_file("latest.txt", None, Some("second"));
         Ok(())
     }
 }
