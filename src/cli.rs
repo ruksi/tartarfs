@@ -68,7 +68,7 @@ pub fn run(args: Args) -> io::Result<()> {
 
 /// Errors on the content of an archive quote its bytes, which can be anything.
 fn readable(error: io::Error) -> io::Error {
-    if error.raw_os_error().is_some() {
+    if error.raw_os_error().is_some() || error.kind() == io::ErrorKind::Unsupported {
         return error;
     }
     debug!("Invalid archive: {:?}", error);

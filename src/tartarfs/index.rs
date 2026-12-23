@@ -23,11 +23,12 @@ impl Index {
                 ..ArchiveItem::implied_directory()
             }],
         };
-        for entry in Archive::new(archive_file).entries()? {
-            let entry = entry?;
+        for entry in Archive::new(&archive_file).entries()? {
+            let mut entry = entry?;
             let describes_archive = entry.header().entry_type().is_pax_global_extensions();
             if !describes_archive {
-                index.add_entry(&entry)?;
+                refuse_pax_sparse_file(&mut entry)?;
+                index.add_entry(&entry, &archive_file)?;
             }
         }
         Ok(index)
@@ -52,13 +53,13 @@ impl Index {
         self.children(parent)?.get(name).copied()
     }
 
-    fn add_entry(&mut self, entry: &Entry<impl Read>) -> io::Result<()> {
+    fn add_entry(&mut self, entry: &Entry<impl Read>, archive_file: &File) -> io::Result<()> {
         let path = entry.path()?;
         debug!("Found archive item: {}", path.display());
 
         let names = names_inside_archive(&path);
         let Some((name, ancestors)) = names.split_last() else {
-            self.update_directory(ROOT, ArchiveItem::from_entry(entry)?);
+            self.update_directory(ROOT, ArchiveItem::from_entry(entry, archive_file)?);
             return Ok(());
         };
 
@@ -70,7 +71,7 @@ impl Index {
             let inode = self.find(&link_target(entry)?)?;
             self.link(parent, name, inode);
         } else {
-            self.insert(parent, name, ArchiveItem::from_entry(entry)?);
+            self.insert(parent, name, ArchiveItem::from_entry(entry, archive_file)?);
         }
         Ok(())
     }
@@ -135,6 +136,22 @@ impl Index {
     fn get_mut(&mut self, inode: Inode) -> &mut ArchiveItem {
         &mut self.items[inode.0 as usize - 1]
     }
+}
+
+/// The tar crate reads these as regular files, with their list of pieces as a part of the content.
+fn refuse_pax_sparse_file(entry: &mut Entry<impl Read>) -> io::Result<()> {
+    let is_sparse = entry.pax_extensions()?.is_some_and(|extensions| {
+        extensions
+            .flatten()
+            .any(|extension| extension.key_bytes().starts_with(b"GNU.sparse."))
+    });
+    if is_sparse {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "sparse files in the pax format are not supported",
+        ));
+    }
+    Ok(())
 }
 
 /// The names to look a path up by, without what GNU tar leaves out of names unless told not to:

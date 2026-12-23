@@ -2,18 +2,28 @@ use crate::inode::Inode;
 use fuser::{FileAttr, FileType};
 use indexmap::IndexMap;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
-use tar::{Entry, EntryType, Header};
+use tar::{Entry, EntryType, GnuExtSparseHeader, GnuSparseHeader, Header};
 
 pub type Children = IndexMap<OsString, Inode>;
 
 pub enum Content {
     Directory(Children),
     File { size: u64, offset: u64 },
+    SparseFile { size: u64, pieces: Vec<Piece> },
     Symlink { target: OsString },
     Special { file_type: FileType, device: u32 },
+}
+
+/// A part of a file that the archive has data for.
+pub struct Piece {
+    pub start: u64, // in the file
+    pub length: u64,
+    pub offset: u64, // in the archive
 }
 
 pub struct ArchiveItem {
@@ -43,7 +53,7 @@ impl ArchiveItem {
         }
     }
 
-    pub fn from_entry(entry: &Entry<impl Read>) -> io::Result<Self> {
+    pub fn from_entry(entry: &Entry<impl Read>, archive_file: &File) -> io::Result<Self> {
         let header = entry.header();
         let content = match header.entry_type() {
             EntryType::Directory => Content::Directory(Children::new()),
@@ -62,6 +72,10 @@ impl ArchiveItem {
                 file_type: FileType::BlockDevice,
                 device: device_number(header)?,
             },
+            EntryType::GNUSparse => Content::SparseFile {
+                size: entry.size(),
+                pieces: sparse_pieces(entry, archive_file)?,
+            },
             _ => Content::File {
                 size: entry.size(),
                 offset: entry.raw_file_position(),
@@ -70,7 +84,7 @@ impl ArchiveItem {
 
         let default_mode = match content {
             Content::Directory(_) => 0o755,
-            Content::File { .. } | Content::Special { .. } => 0o644,
+            Content::File { .. } | Content::SparseFile { .. } | Content::Special { .. } => 0o644,
             Content::Symlink { .. } => 0o777,
         };
         let mode = header.mode().unwrap_or(default_mode);
@@ -98,7 +112,7 @@ impl ArchiveItem {
     pub fn file_type(&self) -> FileType {
         match self.content {
             Content::Directory(_) => FileType::Directory,
-            Content::File { .. } => FileType::RegularFile,
+            Content::File { .. } | Content::SparseFile { .. } => FileType::RegularFile,
             Content::Symlink { .. } => FileType::Symlink,
             Content::Special { file_type, .. } => file_type,
         }
@@ -107,7 +121,7 @@ impl ArchiveItem {
     pub fn get_file_attributes(&self, inode: Inode) -> FileAttr {
         let size = match &self.content {
             Content::Directory(_) | Content::Special { .. } => 0,
-            Content::File { size, .. } => *size,
+            Content::File { size, .. } | Content::SparseFile { size, .. } => *size,
             Content::Symlink { target } => target.len() as u64,
         };
 
@@ -144,6 +158,43 @@ pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {
             "a link has no target",
         )),
     }
+}
+
+fn sparse_pieces(entry: &Entry<impl Read>, archive_file: &File) -> io::Result<Vec<Piece>> {
+    let Some(header) = entry.header().as_gnu() else {
+        return Ok(Vec::new());
+    };
+
+    let mut blocks = Vec::new();
+    let mut add_blocks = |headers: &[GnuSparseHeader]| -> io::Result<()> {
+        for header in headers.iter().filter(|header| !header.is_empty()) {
+            blocks.push((header.offset()?, header.length()?));
+        }
+        Ok(())
+    };
+
+    // the headers that didn't fit in the first one are before the data
+    let mut offset = entry.raw_file_position();
+    let mut is_extended = header.is_extended();
+    add_blocks(&header.sparse)?;
+    while is_extended {
+        let mut extension = GnuExtSparseHeader::new();
+        archive_file.read_exact_at(extension.as_mut_bytes(), offset)?;
+        offset += extension.as_bytes().len() as u64;
+        is_extended = extension.is_extended();
+        add_blocks(extension.sparse())?;
+    }
+
+    let mut pieces = Vec::with_capacity(blocks.len());
+    for (start, length) in blocks {
+        pieces.push(Piece {
+            start,
+            length,
+            offset,
+        });
+        offset += length;
+    }
+    Ok(pieces)
 }
 
 fn device_number(header: &Header) -> io::Result<u32> {

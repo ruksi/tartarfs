@@ -60,7 +60,8 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{symlink, FileExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::Path;
     use std::process::Command;
     use tempfile::TempDir;
 
@@ -315,6 +316,44 @@ mod tests {
         )?;
 
         assert_eq!(mounted.list(""), ["note.txt"]);
+        Ok(())
+    }
+
+    /// A file with holes, in more pieces than fit in the first header of an archive.
+    fn write_sparse_file(path: &Path) -> std::io::Result<()> {
+        let file = fs::File::create(path)?;
+        file.set_len(4_000_000)?;
+        for piece in 1..=30 {
+            file.write_all_at(&[piece as u8; 5_000], piece * 131_072)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sparse_file() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        let source_path = source_dir.path().join("disk.img");
+        write_sparse_file(&source_path)?;
+        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &["--sparse", "disk.img"])?;
+
+        let content = fs::read(mounted.mount_path.join("disk.img"))?;
+
+        assert!(
+            content == fs::read(&source_path)?,
+            "content should be preserved"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_sparse_file_in_pax_format() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        write_sparse_file(&source_dir.path().join("disk.img"))?;
+
+        let mounted =
+            TestSetup::from_gnu_tar(source_dir.path(), &["--format=pax", "--sparse", "disk.img"]);
+
+        assert!(mounted.is_err(), "unsupported file should be refused");
         Ok(())
     }
 }
