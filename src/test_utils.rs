@@ -46,7 +46,7 @@ impl TestSetup {
         let mount_path = test_dir.path().join("mount");
         fs::create_dir_all(&mount_path)?;
 
-        let filesystem = TartarFS::new(archive_path.to_string_lossy().to_string());
+        let filesystem = TartarFS::new(archive_path.to_string_lossy().to_string())?;
         let session = fuser::spawn_mount2(
             filesystem,
             &mount_path,

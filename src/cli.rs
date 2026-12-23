@@ -2,10 +2,11 @@ use crate::TartarFS;
 use clap::Parser;
 use fuser::MountOption;
 use std::fs::metadata;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tracing::info;
+use tracing::{debug, info};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -14,18 +15,21 @@ pub struct Args {
     pub mount_path: String,
 }
 
-pub fn run(args: Args) -> std::io::Result<()> {
-    let filesystem = TartarFS::new(args.archive_path);
+pub fn run(args: Args) -> io::Result<()> {
+    let filesystem = TartarFS::new(args.archive_path.clone())
+        .map_err(|e| describe(readable(e), format!("cannot read {}", args.archive_path)))?;
 
     let mount_path = Path::new(&args.mount_path);
     if !mount_path.exists() {
-        std::fs::create_dir_all(mount_path)?;
+        std::fs::create_dir_all(mount_path)
+            .map_err(|e| describe(e, format!("cannot create {}", args.mount_path)))?;
     }
 
     let options = vec![MountOption::FSName("tartarfs".into()), MountOption::RO];
 
     // the mount will be unmounted when the session is dropped
-    let session = fuser::spawn_mount2(filesystem, &mount_path, &options)?;
+    let session = fuser::spawn_mount2(filesystem, &mount_path, &options)
+        .map_err(|e| describe(e, format!("cannot mount at {}", args.mount_path)))?;
     let session = Arc::new(Mutex::new(Some(session)));
     let session_for_handler = Arc::clone(&session);
 
@@ -60,6 +64,22 @@ pub fn run(args: Args) -> std::io::Result<()> {
             }
         }
     }
+}
+
+/// Errors on the content of an archive quote its bytes, which can be anything.
+fn readable(error: io::Error) -> io::Error {
+    if error.raw_os_error().is_some() {
+        return error;
+    }
+    debug!("Invalid archive: {:?}", error);
+    io::Error::new(
+        error.kind(),
+        "the file is damaged or not an uncompressed tar archive",
+    )
+}
+
+fn describe(error: io::Error, action: String) -> io::Error {
+    io::Error::new(error.kind(), format!("{action}: {error}"))
 }
 
 fn is_mounted(path: &Path) -> bool {

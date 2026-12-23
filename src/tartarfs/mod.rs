@@ -6,10 +6,11 @@ use fuser::{Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyE
 use item::ArchiveItem;
 use std::collections::HashMap;
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tar::Archive;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 pub struct TartarFS {
     archive_path: PathBuf,
@@ -19,7 +20,7 @@ pub struct TartarFS {
 }
 
 impl TartarFS {
-    pub fn new(archive_path: String) -> Self {
+    pub fn new(archive_path: String) -> io::Result<Self> {
         let root_inode = Inode(1);
         let mut fs = TartarFS {
             archive_path: PathBuf::from(&archive_path),
@@ -44,90 +45,77 @@ impl TartarFS {
         fs.inode_to_item.insert(root_inode, root_item);
         fs.path_to_inode.insert("".into(), root_inode);
 
-        if let Ok(archive_file) = File::open(&archive_path) {
-            let mut archive = Archive::new(archive_file);
-            if let Ok(entries) = archive.entries() {
-                for entry_result in entries {
-                    if let Ok(entry) = entry_result {
-                        if let Ok(path) = entry.path() {
-                            let entry_path_text = path.to_string_lossy().to_string();
-                            debug!("Found archive item: {}", entry_path_text);
+        let mut archive = Archive::new(File::open(&archive_path)?);
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let entry_path_text = entry.path()?.to_string_lossy().to_string();
+            debug!("Found archive item: {}", entry_path_text);
 
-                            let inode = fs.next_inode;
-                            fs.next_inode += 1;
+            let inode = fs.next_inode;
+            fs.next_inode += 1;
 
-                            let header = entry.header();
-                            let size = header.size().unwrap_or(0);
-                            let is_dir = header.entry_type().is_dir();
-                            let offset = entry.raw_file_position();
-                            let mode = header.mode().unwrap_or(if is_dir { 0o755 } else { 0o644 });
-                            let uid = header.uid().unwrap_or(1000);
-                            let gid = header.gid().unwrap_or(1000);
+            let header = entry.header();
+            let size = header.size().unwrap_or(0);
+            let is_dir = header.entry_type().is_dir();
+            let offset = entry.raw_file_position();
+            let mode = header.mode().unwrap_or(if is_dir { 0o755 } else { 0o644 });
+            let uid = header.uid().unwrap_or(1000);
+            let gid = header.gid().unwrap_or(1000);
 
-                            let mtime = header
-                                .mtime()
-                                .ok()
-                                .and_then(|t| {
-                                    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t))
-                                })
-                                .unwrap_or_else(SystemTime::now);
+            let mtime = header
+                .mtime()
+                .ok()
+                .and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t)))
+                .unwrap_or_else(SystemTime::now);
 
-                            let item = ArchiveItem {
-                                name: entry_path_text.clone(),
-                                is_dir,
-                                size,
-                                offset,
-                                mode: mode.try_into().unwrap(),
-                                uid: uid.try_into().unwrap(),
-                                gid: gid.try_into().unwrap(),
-                                atime: mtime, // use mtime for all timestamps since that's what we got
-                                mtime,
-                                ctime: mtime,
-                            };
+            let item = ArchiveItem {
+                name: entry_path_text.clone(),
+                is_dir,
+                size,
+                offset,
+                mode: mode.try_into().unwrap(),
+                uid: uid.try_into().unwrap(),
+                gid: gid.try_into().unwrap(),
+                atime: mtime, // use mtime for all timestamps since that's what we got
+                mtime,
+                ctime: mtime,
+            };
 
-                            fs.inode_to_item.insert(inode, item);
-                            fs.path_to_inode.insert(entry_path_text.clone(), inode);
+            fs.inode_to_item.insert(inode, item);
+            fs.path_to_inode.insert(entry_path_text.clone(), inode);
 
-                            let entry_path = Path::new(&entry_path_text);
-                            for ancestor in entry_path.ancestors().skip(1) {
-                                let ancestor_text = ancestor.to_string_lossy().to_string();
-                                if !fs.path_to_inode.contains_key(&ancestor_text)
-                                    && !ancestor_text.is_empty()
-                                {
-                                    let parent_ino = fs.next_inode;
-                                    fs.next_inode += 1;
+            let entry_path = Path::new(&entry_path_text);
+            for ancestor in entry_path.ancestors().skip(1) {
+                let ancestor_text = ancestor.to_string_lossy().to_string();
+                if !fs.path_to_inode.contains_key(&ancestor_text) && !ancestor_text.is_empty() {
+                    let parent_ino = fs.next_inode;
+                    fs.next_inode += 1;
 
-                                    let now = SystemTime::now();
-                                    let parent_item = ArchiveItem {
-                                        name: ancestor_text.clone(),
-                                        is_dir: true,
-                                        size: 0,
-                                        offset: 0,
-                                        mode: 0o755,
-                                        uid: 1000,
-                                        gid: 1000,
-                                        atime: now,
-                                        mtime: now,
-                                        ctime: now,
-                                    };
+                    let now = SystemTime::now();
+                    let parent_item = ArchiveItem {
+                        name: ancestor_text.clone(),
+                        is_dir: true,
+                        size: 0,
+                        offset: 0,
+                        mode: 0o755,
+                        uid: 1000,
+                        gid: 1000,
+                        atime: now,
+                        mtime: now,
+                        ctime: now,
+                    };
 
-                                    fs.inode_to_item.insert(parent_ino, parent_item);
-                                    fs.path_to_inode.insert(ancestor_text, parent_ino);
-                                }
-                            }
-                        }
-                    }
+                    fs.inode_to_item.insert(parent_ino, parent_item);
+                    fs.path_to_inode.insert(ancestor_text, parent_ino);
                 }
             }
-        } else {
-            error!("Failed to open archive: {}", archive_path);
         }
 
         info!(
             "Initialized filesystem with {} items",
             fs.inode_to_item.len()
         );
-        fs
+        Ok(fs)
     }
 }
 

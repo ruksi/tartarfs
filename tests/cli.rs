@@ -1,0 +1,104 @@
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use tempfile::TempDir;
+
+const ARCHIVE: &str = "files.tar";
+const MOUNT: &str = "out";
+
+/// The program running in a workspace of its own, using relative paths.
+struct Cli {
+    child: Child,
+    mount_path: PathBuf,
+    _workspace: TempDir,
+}
+
+impl Cli {
+    fn start(archive: Option<&[u8]>) -> io::Result<Self> {
+        let workspace = TempDir::new()?;
+        if let Some(archive) = archive {
+            fs::write(workspace.path().join(ARCHIVE), archive)?;
+        }
+        let child = Command::new(env!("CARGO_BIN_EXE_tartarfs"))
+            .args([ARCHIVE, MOUNT])
+            .current_dir(&workspace)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        Ok(Self {
+            child,
+            mount_path: workspace.path().canonicalize()?.join(MOUNT),
+            _workspace: workspace,
+        })
+    }
+
+    fn is_mounted(&self) -> io::Result<bool> {
+        let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+        Ok(mounts
+            .lines()
+            .any(|line| line.split(' ').nth(4) == self.mount_path.to_str()))
+    }
+
+    /// Wait until the archive is mounted, or return false if the program exits instead.
+    fn wait_for_mount(&self) -> io::Result<bool> {
+        let mounts = File::open("/proc/self/mountinfo")?;
+        let stdout = self.child.stdout.as_ref().expect("stdout is piped");
+        while !self.is_mounted()? {
+            // the kernel reports changed mounts as POLLPRI, and an exit closes stdout
+            let mut events = [(mounts.as_raw_fd(), libc::POLLPRI), (stdout.as_raw_fd(), 0)].map(
+                |(fd, events)| libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                },
+            );
+            if unsafe { libc::poll(events.as_mut_ptr(), 2, -1) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if events[1].revents != 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for Cli {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if self.is_mounted().unwrap_or(true) {
+            let _ = Command::new("fusermount")
+                .arg("-uz")
+                .arg(&self.mount_path)
+                .status();
+        }
+    }
+}
+
+fn archive_with_file(content: &[u8]) -> io::Result<Vec<u8>> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o644);
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.append_data(&mut header, "greeting.txt", content)?;
+    builder.into_inner()
+}
+
+#[test]
+fn test_unreadable_archives_are_refused() -> io::Result<()> {
+    let archive = archive_with_file(&[b'x'; 10_000])?;
+    for (case, archive) in [
+        ("missing", None),
+        ("truncated", Some(&archive[..5_000])),
+        ("not a tar", Some(&[b'x'; 1024][..])),
+    ] {
+        let mut cli = Cli::start(archive)?;
+
+        assert!(!cli.wait_for_mount()?, "{case} archive was mounted");
+        assert!(!cli.child.wait()?.success(), "{case} archive succeeded");
+        assert!(!cli.mount_path.exists(), "{case} archive left a directory");
+    }
+    Ok(())
+}
