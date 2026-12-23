@@ -199,4 +199,37 @@ mod tests {
         assert_eq!(fs::read(mounted.mount_path.join(name))?, b"latin-1");
         Ok(())
     }
+
+    #[test]
+    fn test_archive_of_the_current_directory() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        fs::create_dir(source_dir.path().join("sub"))?;
+        fs::write(source_dir.path().join("sub/note.txt"), "nested")?;
+        fs::set_permissions(source_dir.path(), fs::Permissions::from_mode(0o750))?;
+        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &["."])?;
+
+        assert_eq!(mounted.list(""), ["sub"]);
+        mounted.assert_is_dir("", Some(0o750));
+        mounted.assert_is_file("sub/note.txt", None, Some("nested"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_paths_outside_of_the_archive() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        fs::create_dir(source_dir.path().join("sub"))?;
+        fs::write(source_dir.path().join("relative.txt"), "above")?;
+        fs::write(source_dir.path().join("absolute.txt"), "anywhere")?;
+        let absolute_path = source_dir.path().join("absolute.txt");
+        let absolute_path = absolute_path.to_str().unwrap();
+        let mounted = TestSetup::from_gnu_tar(
+            source_dir.path().join("sub"),
+            &["-P", "../relative.txt", absolute_path],
+        )?;
+
+        mounted.assert_is_file("relative.txt", None, Some("above"));
+        let inside_mount = absolute_path.trim_start_matches('/');
+        mounted.assert_is_file(inside_mount, None, Some("anywhere"));
+        Ok(())
+    }
 }

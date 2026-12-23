@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
 use std::mem;
+use std::path::{Component, Path};
 use tar::{Archive, Entry};
 use tracing::debug;
 
@@ -48,13 +49,16 @@ impl Index {
         let path = entry.path()?;
         debug!("Found archive item: {}", path.display());
 
-        let names: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+        let item = ArchiveItem::from_entry(entry);
+        let names = names_inside_archive(&path);
         if let Some((name, ancestors)) = names.split_last() {
             let mut parent = ROOT;
             for ancestor in ancestors {
                 parent = self.directory(parent, ancestor);
             }
-            self.insert(parent, name, ArchiveItem::from_entry(entry));
+            self.insert(parent, name, item);
+        } else {
+            self.update_directory(ROOT, item);
         }
         Ok(())
     }
@@ -68,13 +72,12 @@ impl Index {
     }
 
     /// Add an item in place of any older one with the same name, like extracting them in order.
-    fn insert(&mut self, parent: Inode, name: &OsStr, mut item: ArchiveItem) -> Inode {
-        if let Content::Directory(children) = &mut item.content
+    fn insert(&mut self, parent: Inode, name: &OsStr, item: ArchiveItem) -> Inode {
+        if let Content::Directory(_) = item.content
             && let Some(inode) = self.child(parent, name)
-            && let Content::Directory(existing_children) = &mut self.get_mut(inode).content
+            && self.children(inode).is_some()
         {
-            *children = mem::take(existing_children);
-            *self.get_mut(inode) = item;
+            self.update_directory(inode, item);
             return inode;
         }
 
@@ -87,7 +90,28 @@ impl Index {
         inode
     }
 
+    /// Replace everything about a directory except its children.
+    fn update_directory(&mut self, inode: Inode, item: ArchiveItem) {
+        let directory = self.get_mut(inode);
+        let content = mem::replace(&mut directory.content, Content::Directory(Children::new()));
+        *directory = ArchiveItem { content, ..item };
+    }
+
     fn get_mut(&mut self, inode: Inode) -> &mut ArchiveItem {
         &mut self.items[inode.0 as usize - 1]
     }
+}
+
+/// The names to look a path up by, without what GNU tar leaves out of names unless told not to:
+/// a leading `/` and everything up to the last `..`.
+fn names_inside_archive(path: &Path) -> Vec<&OsStr> {
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => names.push(name),
+            Component::ParentDir => names.clear(),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    names
 }
