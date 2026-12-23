@@ -24,7 +24,11 @@ impl Index {
             }],
         };
         for entry in Archive::new(archive_file).entries()? {
-            index.add_entry(&entry?)?;
+            let entry = entry?;
+            let describes_archive = entry.header().entry_type().is_pax_global_extensions();
+            if !describes_archive {
+                index.add_entry(&entry)?;
+            }
         }
         Ok(index)
     }

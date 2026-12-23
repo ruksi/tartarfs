@@ -303,4 +303,18 @@ mod tests {
         assert_eq!(device.rdev(), fs::metadata("/dev/null")?.rdev());
         Ok(())
     }
+
+    #[test]
+    fn test_header_for_the_whole_archive() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        fs::write(source_dir.path().join("note.txt"), "")?;
+        // `git archive` stores its commit in a header like this
+        let mounted = TestSetup::from_gnu_tar(
+            source_dir.path(),
+            &["--format=pax", "--pax-option=comment=8dc9531", "note.txt"],
+        )?;
+
+        assert_eq!(mounted.list(""), ["note.txt"]);
+        Ok(())
+    }
 }
