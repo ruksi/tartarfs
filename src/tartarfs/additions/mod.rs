@@ -18,7 +18,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
 use tail::Tail;
-use writer::Request;
+use writer::{Request, Waiting};
 
 const NOT_POISONED: &str = "nothing panics while holding it";
 
@@ -101,6 +101,16 @@ impl Additions {
             Ok(()) => Ok(()),
             Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
         }
+    }
+
+    /// Save everything that isn't open for writing, and the inode even if it is.
+    pub fn save_and_reply(
+        &self,
+        inode: Inode,
+        reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
+    ) {
+        let reply = Box::new(reply);
+        let _ = self.requests.send(Request::Save(Waiting { inode, reply }));
     }
 
     pub fn attributes(&self, inode: Inode) -> Option<FileAttr> {

@@ -1,5 +1,6 @@
 mod access;
 mod create;
+mod fsync;
 mod getattr;
 mod lookup;
 mod mkdir;

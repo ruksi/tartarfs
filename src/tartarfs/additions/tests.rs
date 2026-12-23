@@ -2,11 +2,11 @@ use crate::test_utils::TestSetup;
 use crate::TartarFS;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::thread;
-use tar::{Builder, EntryType, Header};
+use tar::{Archive, Builder, EntryType, Header};
 
 /// An archive like the ones from GNU tar, with empty blocks after its end marker.
 fn padded_archive() -> io::Result<Vec<u8>> {
@@ -23,6 +23,18 @@ fn padded_archive() -> io::Result<Vec<u8>> {
     let mut archive = builder.into_inner()?;
     archive.resize(10_240, 0);
     Ok(archive)
+}
+
+/// The newest content of a file in an archive.
+fn saved_content(archive_path: &Path, path: &str) -> io::Result<Option<String>> {
+    let mut newest = None;
+    for entry in Archive::new(fs::File::open(archive_path)?).entries()? {
+        let mut entry = entry?;
+        if entry.path()? == Path::new(path) {
+            newest = Some(io::read_to_string(&mut entry)?);
+        }
+    }
+    Ok(newest)
 }
 
 #[test]
@@ -106,6 +118,32 @@ fn test_write_in_any_order() -> io::Result<()> {
     assert_eq!(fs::metadata(&path)?.len(), 11);
     let mounted = mounted.remount()?;
     assert_eq!(fs::read(mounted.mount_path.join("note.txt"))?, while_open);
+    Ok(())
+}
+
+#[test]
+fn test_change_a_saved_file() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("note.txt");
+    let mut file = fs::File::create(&path)?;
+
+    file.write_all(b"first")?;
+    file.sync_all()?;
+    let synced = saved_content(&mounted.archive_path, "note.txt")?;
+    assert_eq!(fs::read(&path)?, b"first");
+    file.write_all(b" second")?;
+    drop(file);
+    assert_eq!(fs::read(&path)?, b"first second");
+    fs::File::open(&mounted.mount_path)?.sync_all()?;
+    assert_eq!(fs::read(&path)?, b"first second");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b" third")?;
+
+    assert_eq!(synced.as_deref(), Some("first"));
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("note.txt", None, Some("first second third"));
     Ok(())
 }
 

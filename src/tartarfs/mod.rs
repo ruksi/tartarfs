@@ -134,6 +134,16 @@ impl Filesystem for TartarFS {
         self.release_impl(req, ino.0, flags, reply);
     }
 
+    #[rustfmt::skip]
+    fn fsync(&self, req: &Request, ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
+        self.fsync_impl(req, ino.0, reply);
+    }
+
+    #[rustfmt::skip]
+    fn fsyncdir(&self, req: &Request, ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
+        self.fsync_impl(req, ino.0, reply);
+    }
+
     // answering makes every close wait, and there is nothing to do
     fn flush(
         &self,

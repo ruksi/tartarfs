@@ -3,6 +3,7 @@ use super::tail::Tail;
 use super::{Additions, State};
 use crate::inode::Inode;
 use crate::tartarfs::item::Content;
+use fuser::Errno;
 use std::io::{self, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -14,7 +15,21 @@ const SAVE_DELAY: Duration = Duration::from_secs(5);
 
 pub enum Request {
     SaveSoon,
+    Save(Waiting),
     Finish,
+}
+
+/// A program that waits until the archive has everything it has added.
+pub struct Waiting {
+    pub inode: Inode, // saved even if it's open for writing
+    pub reply: Box<dyn FnOnce(Result<(), Errno>) + Send>,
+}
+
+/// What is saved at a time.
+#[derive(Default)]
+struct Round {
+    waiting: Vec<Waiting>,
+    is_last: bool,
 }
 
 /// An item as it was when saving it started.
@@ -33,12 +48,15 @@ impl Additions {
     ) -> io::Result<()> {
         let mut retry_at = None;
         loop {
-            let is_last = wait_until_saving(&requests, retry_at);
-            let result = self.save(&mut tail, is_last);
+            let round = wait_for_round(&requests, retry_at);
+            let result = self.save_round(&mut tail, &round);
+            for waiting in round.waiting {
+                (waiting.reply)(result.as_ref().copied().map_err(error_number));
+            }
             if let Err(e) = &result {
                 error!("Failed to save to the archive: {}", e);
             }
-            if is_last {
+            if round.is_last {
                 tail.unlock();
                 return result;
             }
@@ -46,8 +64,8 @@ impl Additions {
         }
     }
 
-    fn save(&self, tail: &mut Tail, is_last: bool) -> io::Result<()> {
-        let batch = self.take_batch(is_last)?;
+    fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
+        let batch = self.take_batch(round)?;
         if batch.is_empty() {
             return Ok(());
         }
@@ -72,14 +90,14 @@ impl Additions {
         Ok(())
     }
 
-    fn take_batch(&self, is_last: bool) -> io::Result<Vec<Unsaved>> {
+    fn take_batch(&self, round: &Round) -> io::Result<Vec<Unsaved>> {
         let mut state = self.state_mut();
         state.is_save_requested = false;
         state
             .unsaved
             .iter()
             .map(|inode| (*inode, &state.items[inode]))
-            .filter(|(_, item)| item.writers == 0 || is_last)
+            .filter(|(inode, item)| item.writers == 0 || round.includes_open_file(*inode))
             .map(|(inode, item)| {
                 Ok(Unsaved {
                     inode,
@@ -106,8 +124,26 @@ impl State {
     }
 }
 
-/// Wait until it's time to save, and return whether it's for the last time.
-fn wait_until_saving(requests: &Receiver<Request>, mut save_at: Option<Instant>) -> bool {
+fn error_number(error: &io::Error) -> Errno {
+    error.raw_os_error().map_or(Errno::EIO, Errno::from_i32)
+}
+
+impl Round {
+    fn includes_open_file(&self, inode: Inode) -> bool {
+        self.is_last || self.waiting.iter().any(|waiting| waiting.inode == inode)
+    }
+
+    fn add(&mut self, request: Request) {
+        match request {
+            Request::SaveSoon => {}
+            Request::Save(waiting) => self.waiting.push(waiting),
+            Request::Finish => self.is_last = true,
+        }
+    }
+}
+
+fn wait_for_round(requests: &Receiver<Request>, mut save_at: Option<Instant>) -> Round {
+    let mut round = Round::default();
     loop {
         let request = match save_at {
             Some(time) => requests.recv_timeout(time.saturating_duration_since(Instant::now())),
@@ -117,8 +153,18 @@ fn wait_until_saving(requests: &Receiver<Request>, mut save_at: Option<Instant>)
             Ok(Request::SaveSoon) => {
                 save_at.get_or_insert_with(|| Instant::now() + SAVE_DELAY);
             }
-            Ok(Request::Finish) | Err(RecvTimeoutError::Disconnected) => return true,
-            Err(RecvTimeoutError::Timeout) => return false,
+            Ok(request) => {
+                round.add(request);
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                round.is_last = true;
+                break;
+            }
         }
     }
+    // everyone who already waits can wait for the same round
+    requests.try_iter().for_each(|request| round.add(request));
+    round
 }
