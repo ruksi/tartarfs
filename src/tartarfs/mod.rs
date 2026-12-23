@@ -1,121 +1,27 @@
+mod index;
 mod item;
 mod operations;
 
-use crate::inode::Inode;
 use fuser::{Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, Request};
-use item::ArchiveItem;
-use std::collections::HashMap;
+use index::Index;
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
-use tar::Archive;
-use tracing::{debug, info};
+use std::path::PathBuf;
+use tracing::info;
 
 pub struct TartarFS {
     archive_path: PathBuf,
-    path_to_inode: HashMap<String, Inode>,
-    inode_to_item: HashMap<Inode, ArchiveItem>,
-    next_inode: Inode,
+    index: Index,
 }
 
 impl TartarFS {
     pub fn new(archive_path: String) -> io::Result<Self> {
-        let root_inode = Inode(1);
-        let mut fs = TartarFS {
-            archive_path: PathBuf::from(&archive_path),
-            path_to_inode: HashMap::new(),
-            inode_to_item: HashMap::new(),
-            next_inode: root_inode + 1,
-        };
-
-        let now = SystemTime::now();
-        let root_item = ArchiveItem {
-            name: "".into(),
-            is_dir: true,
-            size: 0,
-            offset: 0,
-            mode: 0o755,
-            uid: 1000,
-            gid: 1000,
-            atime: now,
-            mtime: now,
-            ctime: now,
-        };
-        fs.inode_to_item.insert(root_inode, root_item);
-        fs.path_to_inode.insert("".into(), root_inode);
-
-        let mut archive = Archive::new(File::open(&archive_path)?);
-        for entry in archive.entries()? {
-            let entry = entry?;
-            let entry_path_text = entry.path()?.to_string_lossy().to_string();
-            debug!("Found archive item: {}", entry_path_text);
-
-            let inode = fs.next_inode;
-            fs.next_inode += 1;
-
-            let header = entry.header();
-            let size = header.size().unwrap_or(0);
-            let is_dir = header.entry_type().is_dir();
-            let offset = entry.raw_file_position();
-            let mode = header.mode().unwrap_or(if is_dir { 0o755 } else { 0o644 });
-            let uid = header.uid().unwrap_or(1000);
-            let gid = header.gid().unwrap_or(1000);
-
-            let mtime = header
-                .mtime()
-                .ok()
-                .and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t)))
-                .unwrap_or_else(SystemTime::now);
-
-            let item = ArchiveItem {
-                name: entry_path_text.clone(),
-                is_dir,
-                size,
-                offset,
-                mode: mode.try_into().unwrap(),
-                uid: uid.try_into().unwrap(),
-                gid: gid.try_into().unwrap(),
-                atime: mtime, // use mtime for all timestamps since that's what we got
-                mtime,
-                ctime: mtime,
-            };
-
-            fs.inode_to_item.insert(inode, item);
-            fs.path_to_inode.insert(entry_path_text.clone(), inode);
-
-            let entry_path = Path::new(&entry_path_text);
-            for ancestor in entry_path.ancestors().skip(1) {
-                let ancestor_text = ancestor.to_string_lossy().to_string();
-                if !fs.path_to_inode.contains_key(&ancestor_text) && !ancestor_text.is_empty() {
-                    let parent_ino = fs.next_inode;
-                    fs.next_inode += 1;
-
-                    let now = SystemTime::now();
-                    let parent_item = ArchiveItem {
-                        name: ancestor_text.clone(),
-                        is_dir: true,
-                        size: 0,
-                        offset: 0,
-                        mode: 0o755,
-                        uid: 1000,
-                        gid: 1000,
-                        atime: now,
-                        mtime: now,
-                        ctime: now,
-                    };
-
-                    fs.inode_to_item.insert(parent_ino, parent_item);
-                    fs.path_to_inode.insert(ancestor_text, parent_ino);
-                }
-            }
-        }
-
-        info!(
-            "Initialized filesystem with {} items",
-            fs.inode_to_item.len()
-        );
-        Ok(fs)
+        let index = Index::from_archive(File::open(&archive_path)?)?;
+        info!("Initialized filesystem with {} items", index.len());
+        Ok(TartarFS {
+            archive_path: PathBuf::from(archive_path),
+            index,
+        })
     }
 }
 
@@ -147,8 +53,9 @@ impl Filesystem for TartarFS {
 #[cfg(test)]
 mod tests {
     use crate::test_utils::TestSetup;
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tempfile::TempDir;
 
@@ -226,6 +133,70 @@ mod tests {
         let mounted = TestSetup::from_dir(source_dir.path())?;
 
         assert_eq!(mounted.list(""), names);
+        Ok(())
+    }
+
+    #[test]
+    fn test_siblings_with_a_shared_prefix() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        fs::create_dir(source_dir.path().join("a"))?;
+        fs::create_dir(source_dir.path().join("ab"))?;
+        fs::write(source_dir.path().join("a/one.txt"), "")?;
+        fs::write(source_dir.path().join("ab/two.txt"), "")?;
+        fs::write(source_dir.path().join("abc.txt"), "")?;
+        let mounted = TestSetup::from_dir(source_dir.path())?;
+
+        assert_eq!(mounted.list(""), ["a", "ab", "abc.txt"]);
+        assert_eq!(mounted.list("a"), ["one.txt"]);
+        assert_eq!(mounted.list("ab"), ["two.txt"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_directories_from_gnu_tar() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        fs::create_dir(source_dir.path().join("empty"))?;
+        fs::create_dir(source_dir.path().join("private"))?;
+        fs::write(source_dir.path().join("private/key.txt"), "secret")?;
+        fs::set_permissions(
+            source_dir.path().join("private"),
+            fs::Permissions::from_mode(0o700),
+        )?;
+        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &["empty", "private"])?;
+
+        assert_eq!(mounted.list(""), ["empty", "private"]);
+        assert!(mounted.list("empty").is_empty());
+        mounted.assert_is_dir("private", Some(0o700));
+        mounted.assert_is_file("private/key.txt", None, Some("secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_newest_version_of_a_file() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        for version in ["old", "new"] {
+            fs::create_dir(source_dir.path().join(version))?;
+            fs::write(source_dir.path().join(version).join("note.txt"), version)?;
+        }
+        let mounted = TestSetup::from_gnu_tar(
+            source_dir.path(),
+            &["-C", "old", "note.txt", "-C", "../new", "note.txt"],
+        )?;
+
+        assert_eq!(mounted.list(""), ["note.txt"]);
+        mounted.assert_is_file("note.txt", None, Some("new"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_name_that_is_not_utf8() -> std::io::Result<()> {
+        let name = OsStr::from_bytes(b"caf\xe9.txt");
+        let source_dir = TempDir::new()?;
+        fs::write(source_dir.path().join(name), "latin-1")?;
+        let mounted = TestSetup::from_dir(source_dir.path())?;
+
+        assert_eq!(mounted.list(""), [name]);
+        assert_eq!(fs::read(mounted.mount_path.join(name))?, b"latin-1");
         Ok(())
     }
 }

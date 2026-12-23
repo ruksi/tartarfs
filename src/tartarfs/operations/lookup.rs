@@ -14,21 +14,11 @@ impl TartarFS {
         reply: ReplyEntry,
     ) {
         debug!("lookup(parent={}, name={:?})", parent_inode_number, name);
-        let Some(parent_item) = self.inode_to_item.get(&Inode(parent_inode_number)) else {
+        let Some(inode) = self.index.child(Inode(parent_inode_number), name) else {
             return reply.error(ENOENT);
         };
 
-        let parent_path = &parent_item.name;
-        let lookup_path = match parent_path {
-            path if path.is_empty() => name.to_string_lossy().into_owned(),
-            path => format!("{path}/{}", name.to_string_lossy()),
-        };
-
-        let Some(&inode) = self.path_to_inode.get(&lookup_path) else {
-            return reply.error(ENOENT);
-        };
-
-        let Some(item) = self.inode_to_item.get(&inode) else {
+        let Some(item) = self.index.get(inode) else {
             return reply.error(ENOENT);
         };
 

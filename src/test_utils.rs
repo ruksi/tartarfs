@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use tempfile::TempDir;
 use walkdir::WalkDir;
 
@@ -44,6 +45,28 @@ impl TestSetup {
         }
         builder.finish()?;
 
+        Self::mount(test_dir, &archive_path)
+    }
+
+    /// Create a new test setup from an archive that GNU tar creates
+    /// when run in the directory with the arguments.
+    pub fn from_gnu_tar<P: AsRef<Path>>(source_dir: P, args: &[&str]) -> std::io::Result<Self> {
+        let test_dir = TempDir::new()?;
+        let archive_path = test_dir.path().join("test.tar");
+
+        let status = Command::new("tar")
+            .arg("--create")
+            .arg("--file")
+            .arg(&archive_path)
+            .args(args)
+            .current_dir(source_dir)
+            .status()?;
+        assert!(status.success(), "Failed to create the archive");
+
+        Self::mount(test_dir, &archive_path)
+    }
+
+    fn mount(test_dir: TempDir, archive_path: &Path) -> std::io::Result<Self> {
         let mount_path = test_dir.path().join("mount");
         fs::create_dir_all(&mount_path)?;
 

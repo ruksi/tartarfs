@@ -1,7 +1,8 @@
 use crate::inode::Inode;
+use crate::tartarfs::item::Content;
 use crate::TartarFS;
 use fuser::{ReplyData, Request};
-use libc::{EIO, ENOENT};
+use libc::{EIO, EISDIR, ENOENT};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use tracing::error;
@@ -18,13 +19,20 @@ impl TartarFS {
         _lock: Option<u64>,
         reply: ReplyData,
     ) {
-        let Some(item) = self.inode_to_item.get(&Inode(inode_number)) else {
+        let Some(item) = self.index.get(Inode(inode_number)) else {
             return reply.error(ENOENT);
         };
+        let Content::File {
+            size: file_size,
+            offset: file_offset,
+        } = item.content
+        else {
+            return reply.error(EISDIR);
+        };
 
-        let start = (offset as u64).min(item.size);
-        let length = (item.size - start).min(size.into());
-        let position = item.offset + start;
+        let start = (offset as u64).min(file_size);
+        let length = (file_size - start).min(size.into());
+        let position = file_offset + start;
         let mut buffer = vec![0; length as usize];
 
         let result = File::open(&self.archive_path)

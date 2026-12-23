@@ -14,7 +14,7 @@ impl TartarFS {
         reply: ReplyAttr,
     ) {
         debug!("getattr(inode={})", inode_number);
-        let Some(item) = self.inode_to_item.get(&Inode(inode_number)) else {
+        let Some(item) = self.index.get(Inode(inode_number)) else {
             return reply.error(ENOENT);
         };
 
