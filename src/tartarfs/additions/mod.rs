@@ -1,4 +1,5 @@
 mod entry;
+mod files;
 mod tail;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,7 @@ const NOT_POISONED: &str = "nothing panics while holding it";
 /// Items added while mounted. They are kept apart from the index, which never changes, and saved
 /// to the archive by a thread of their own.
 pub struct Additions {
+    archive_file: Arc<File>,
     index: Arc<Index>,
     directory_paths: HashMap<Inode, PathBuf>,
     state: RwLock<State>,
@@ -45,6 +47,9 @@ struct Item {
     parent: Inode,
     name: OsString,
     attributes: ArchiveItem,
+    staged: Option<Arc<Vec<u8>>>, // the content of a file until the archive has it
+    writers: u32,                 // how many times a file is open for writing
+    version: u64,
 }
 
 /// What has been added to a directory. Listing goes by inode, as those never change.
@@ -56,9 +61,10 @@ struct AddedChildren {
 
 impl Additions {
     pub fn new(archive_file: Arc<File>, index: Arc<Index>) -> io::Result<Arc<Self>> {
-        let tail = Tail::new(archive_file, index.end())?;
+        let tail = Tail::new(Arc::clone(&archive_file), index.end())?;
         let (requests, received) = mpsc::channel();
         let additions = Arc::new(Additions {
+            archive_file,
             directory_paths: index.directory_paths(),
             state: RwLock::new(State {
                 items: HashMap::new(),
@@ -142,6 +148,18 @@ impl Additions {
         attributes: ArchiveItem,
     ) -> Result<FileAttr, Errno> {
         let mut state = self.changeable_state()?;
+        let inode = self.insert(&mut state, parent, name, attributes)?;
+        self.save_soon(&mut state);
+        Ok(state.items[&inode].attributes.get_file_attributes(inode))
+    }
+
+    fn insert(
+        &self,
+        state: &mut State,
+        parent: Inode,
+        name: &OsStr,
+        attributes: ArchiveItem,
+    ) -> Result<Inode, Errno> {
         if self.index.children(parent).is_none() && !state.is_directory(parent) {
             return Err(Errno::ENOENT);
         }
@@ -151,22 +169,23 @@ impl Additions {
 
         let inode = Inode(state.last_inode.0 + 1);
         state.last_inode = inode;
-        let file_attributes = attributes.get_file_attributes(inode);
         state.items.insert(
             inode,
             Item {
                 parent,
                 name: name.to_owned(),
                 attributes,
+                staged: None,
+                writers: 0,
+                version: 0,
             },
         );
         state.link(parent, name, inode);
-        self.save_later(&mut state, inode);
-        Ok(file_attributes)
+        state.mark_changed(inode);
+        Ok(inode)
     }
 
-    fn save_later(&self, state: &mut State, inode: Inode) {
-        state.unsaved.insert(inode);
+    fn save_soon(&self, state: &mut State) {
         if !state.is_save_requested {
             state.is_save_requested = true;
             let _ = self.requests.send(Request::SaveSoon);
@@ -209,6 +228,13 @@ impl State {
         self.items
             .get(&inode)
             .is_some_and(|item| matches!(item.attributes.content, Content::Directory(_)))
+    }
+
+    fn mark_changed(&mut self, inode: Inode) {
+        self.unsaved.insert(inode);
+        if let Some(item) = self.items.get_mut(&inode) {
+            item.version += 1;
+        }
     }
 
     fn link(&mut self, parent: Inode, name: &OsStr, inode: Inode) {

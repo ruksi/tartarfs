@@ -1,4 +1,4 @@
-use crate::tartarfs::item::ArchiveItem;
+use crate::tartarfs::item::{ArchiveItem, Content};
 use std::io;
 use std::path::Path;
 use tar::{Builder, EntryType, Header};
@@ -11,11 +11,20 @@ pub fn encode_header(path: &Path, item: &ArchiveItem) -> io::Result<Vec<u8>> {
     header.set_uid(item.uid.into());
     header.set_gid(item.gid.into());
     header.set_mtime(item.mtime_in_seconds());
-    header.set_entry_type(EntryType::Directory);
-    header.set_size(0);
 
     let mut archive = Builder::new(Vec::new());
-    // directories end with a slash
-    archive.append_data(&mut header, path.join(""), io::empty())?;
+    match item.content {
+        Content::Directory(_) => {
+            header.set_entry_type(EntryType::Directory);
+            header.set_size(0);
+            let path = path.join(""); // ends with a slash
+            archive.append_data(&mut header, path, io::empty())?;
+        }
+        Content::File { size, .. } => {
+            header.set_size(size);
+            archive.append_data(&mut header, path, io::empty())?;
+        }
+        _ => unreachable!("nothing else can be added"),
+    }
     Ok(archive.get_ref().clone())
 }

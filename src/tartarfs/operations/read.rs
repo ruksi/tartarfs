@@ -20,8 +20,15 @@ impl TartarFS {
         _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let range = offset..offset + u64::from(size);
         let Some(item) = self.index.get(Inode(inode_number)) else {
-            return reply.error(Errno::ENOENT);
+            let added = self
+                .additions()
+                .and_then(|additions| additions.read(Inode(inode_number), range));
+            return match added {
+                Ok(data) => reply.data(&data),
+                Err(e) => reply.error(e),
+            };
         };
         let whole_file;
         let (file_size, pieces) = match &item.content {
@@ -37,8 +44,7 @@ impl TartarFS {
             _ => return reply.error(Errno::EISDIR),
         };
 
-        let start = offset.min(file_size);
-        let end = file_size.min(start + u64::from(size));
+        let (start, end) = (range.start.min(file_size), range.end.min(file_size));
         match read_pieces(&self.archive_file, pieces, start..end) {
             Ok(data) => reply.data(&data),
             Err(e) => {

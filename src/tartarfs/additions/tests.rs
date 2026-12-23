@@ -3,6 +3,9 @@ use crate::TartarFS;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::Path;
+use std::thread;
 use tar::{Builder, EntryType, Header};
 
 /// An archive like the ones from GNU tar, with empty blocks after its end marker.
@@ -45,6 +48,109 @@ fn test_add_directories() -> io::Result<()> {
     let extracted = mounted.extract()?;
     assert!(extracted.path().join("new/nested").is_dir());
     assert!(extracted.path().join("original").join(long_name).is_dir());
+    Ok(())
+}
+
+#[test]
+fn test_add_files() -> io::Result<()> {
+    let long_name = "long".repeat(50);
+    let files = [
+        ("empty.txt", Vec::new()),
+        ("original/new.txt", b"new".to_vec()),
+        (&long_name, vec![b'x'; 512]),
+        (
+            "numbers.bin",
+            (0..100_000u32).flat_map(u32::to_le_bytes).collect(),
+        ),
+    ];
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+
+    for (path, content) in &files {
+        fs::write(mounted.mount_path.join(path), content)?;
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o750)
+        .open(mounted.mount_path.join("script.sh"))?;
+
+    let assert_same = |directory: &Path, when: &str| -> io::Result<()> {
+        for (path, content) in &files {
+            let is_same = &fs::read(directory.join(path))? == content;
+            assert!(is_same, "{path} is different {when}");
+        }
+        Ok(())
+    };
+    assert_same(&mounted.mount_path, "before saving")?;
+    let mounted = mounted.remount()?;
+    assert_same(&mounted.mount_path, "after saving")?;
+    assert_same(mounted.extract()?.path(), "when extracted")?;
+    mounted.assert_is_file("script.sh", Some(0o750), Some(""));
+    mounted.assert_is_file("original/note.txt", None, Some("hello"));
+    Ok(())
+}
+
+#[test]
+fn test_write_in_any_order() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("note.txt");
+
+    let file = fs::File::create(&path)?;
+    file.write_all_at(b"end", 5)?;
+    file.write_all_at(b"start", 0)?;
+    file.write_all_at(b"!", 10)?;
+    let while_open = fs::read(&path)?;
+    drop(file);
+
+    assert_eq!(while_open, b"startend\0\0!");
+    assert_eq!(fs::metadata(&path)?.len(), 11);
+    let mounted = mounted.remount()?;
+    assert_eq!(fs::read(mounted.mount_path.join("note.txt"))?, while_open);
+    Ok(())
+}
+
+#[test]
+fn test_write_in_parallel() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let shared = fs::File::create(mounted.mount_path.join("shared.bin"))?;
+
+    thread::scope(|scope| {
+        let write = |writer: u8| -> io::Result<()> {
+            for number in 0..100u8 {
+                let path = mounted.mount_path.join(format!("{writer}-{number}.bin"));
+                fs::write(path, [writer, number])?;
+                shared.write_all_at(&[writer], u64::from(number) * 8 + u64::from(writer))?;
+            }
+            Ok(())
+        };
+        let threads: Vec<_> = (0..8)
+            .map(|writer| scope.spawn(move || write(writer)))
+            .collect();
+        threads
+            .into_iter()
+            .try_for_each(|thread| thread.join().expect("a writer panicked"))
+    })?;
+    drop(shared);
+
+    let mounted = mounted.remount()?;
+    for (writer, number) in (0..8u8).flat_map(|w| (0..100u8).map(move |n| (w, n))) {
+        let path = mounted.mount_path.join(format!("{writer}-{number}.bin"));
+        assert_eq!(fs::read(path)?, [writer, number]);
+    }
+    let shared = fs::read(mounted.mount_path.join("shared.bin"))?;
+    assert_eq!(shared, [0, 1, 2, 3, 4, 5, 6, 7].repeat(100));
+    Ok(())
+}
+
+#[test]
+fn test_original_files_never_change() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("original/note.txt");
+
+    let opened = fs::OpenOptions::new().append(true).open(&path);
+
+    assert_eq!(opened.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    mounted.assert_is_file("original/note.txt", None, Some("hello"));
     Ok(())
 }
 

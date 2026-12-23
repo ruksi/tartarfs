@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-pub const BLOCK_SIZE: usize = 512;
+const BLOCK_SIZE: usize = 512;
 const BUFFER_SIZE: usize = 1024 * 1024;
 
 /// Two empty blocks, which mark the end of an archive.
@@ -86,6 +86,18 @@ impl<'a> TailWriter<'a> {
             buffer: Vec::new(),
             position,
         }
+    }
+}
+
+impl TailWriter<'_> {
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Fill the last block, as every entry starts with a new one.
+    pub fn finish_block(&mut self) -> io::Result<()> {
+        let missing = self.position.next_multiple_of(BLOCK_SIZE as u64) - self.position;
+        self.write_all(&[0; BLOCK_SIZE][..missing as usize])
     }
 }
 

@@ -1,7 +1,7 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -41,6 +41,15 @@ impl Cli {
             mount_path: workspace.path().canonicalize()?.join(mount),
             workspace,
         })
+    }
+
+    fn read_from_archive(&self, path: &str) -> io::Result<Vec<u8>> {
+        let output = Command::new("tar")
+            .args(["--extract", "--to-stdout", "--file", ARCHIVE, path])
+            .current_dir(&self.workspace)
+            .output()?;
+        assert!(output.status.success(), "{path} is not in the archive");
+        Ok(output.stdout)
     }
 
     fn is_mounted(&self) -> io::Result<bool> {
@@ -197,17 +206,26 @@ fn test_saves_additions_before_exiting() -> io::Result<()> {
     for (case, stop) in stops {
         let mut cli = Cli::start_with(&["--write"], MOUNT, Some(&archive_with_file(b"hello")?))?;
         assert!(cli.wait_for_mount()?);
-        fs::create_dir(cli.mount_path.join("new"))?;
+        fs::write(cli.mount_path.join("new.txt"), "new")?;
 
         stop(&cli)?;
 
         assert!(cli.child.wait()?.success(), "failed when {case}");
-        let archive = File::open(cli.workspace.path().join(ARCHIVE))?;
-        let paths: Vec<_> = tar::Archive::new(archive)
-            .entries()?
-            .map(|entry| Ok(entry?.path()?.into_owned()))
-            .collect::<io::Result<_>>()?;
-        assert_eq!(paths, [Path::new("greeting.txt"), Path::new("new/")]);
+        assert_eq!(cli.read_from_archive("new.txt")?, b"new");
     }
+    Ok(())
+}
+
+#[test]
+fn test_saves_open_files_when_interrupted() -> io::Result<()> {
+    let mut cli = Cli::start_with(&["--write"], MOUNT, Some(&archive_with_file(b"hello")?))?;
+    assert!(cli.wait_for_mount()?);
+    let mut file = File::create(cli.mount_path.join("new.txt"))?;
+    file.write_all(b"unfinished")?;
+
+    cli.signal(libc::SIGINT)?;
+
+    assert!(cli.child.wait()?.success());
+    assert_eq!(cli.read_from_archive("new.txt")?, b"unfinished");
     Ok(())
 }

@@ -1,9 +1,11 @@
 use super::entry::encode_header;
 use super::tail::Tail;
-use super::Additions;
+use super::{Additions, State};
 use crate::inode::Inode;
+use crate::tartarfs::item::Content;
 use std::io::{self, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, error};
 
@@ -18,7 +20,9 @@ pub enum Request {
 /// An item as it was when saving it started.
 struct Unsaved {
     inode: Inode,
+    version: u64,
     header: Vec<u8>,
+    content: Option<Arc<Vec<u8>>>,
 }
 
 impl Additions {
@@ -30,7 +34,7 @@ impl Additions {
         let mut retry_at = None;
         loop {
             let is_last = wait_until_saving(&requests, retry_at);
-            let result = self.save(&mut tail);
+            let result = self.save(&mut tail, is_last);
             if let Err(e) = &result {
                 error!("Failed to save to the archive: {}", e);
             }
@@ -42,39 +46,63 @@ impl Additions {
         }
     }
 
-    fn save(&self, tail: &mut Tail) -> io::Result<()> {
-        let batch = self.take_batch()?;
+    fn save(&self, tail: &mut Tail, is_last: bool) -> io::Result<()> {
+        let batch = self.take_batch(is_last)?;
         if batch.is_empty() {
             return Ok(());
         }
         debug!("Saving {} items", batch.len());
+        let mut offsets = Vec::with_capacity(batch.len());
         tail.append(|archive| {
-            batch
-                .iter()
-                .try_for_each(|unsaved| archive.write_all(&unsaved.header))
+            for unsaved in &batch {
+                archive.write_all(&unsaved.header)?;
+                offsets.push(archive.position());
+                if let Some(content) = &unsaved.content {
+                    archive.write_all(content)?;
+                    archive.finish_block()?;
+                }
+            }
+            Ok(())
         })?;
 
         let mut state = self.state_mut();
-        for unsaved in batch {
-            state.unsaved.remove(&unsaved.inode);
+        for (unsaved, offset) in batch.iter().zip(offsets) {
+            state.mark_saved(unsaved, offset);
         }
         Ok(())
     }
 
-    fn take_batch(&self) -> io::Result<Vec<Unsaved>> {
+    fn take_batch(&self, is_last: bool) -> io::Result<Vec<Unsaved>> {
         let mut state = self.state_mut();
         state.is_save_requested = false;
         state
             .unsaved
             .iter()
-            .map(|inode| {
-                let path = self.path(&state, *inode);
+            .map(|inode| (*inode, &state.items[inode]))
+            .filter(|(_, item)| item.writers == 0 || is_last)
+            .map(|(inode, item)| {
                 Ok(Unsaved {
-                    inode: *inode,
-                    header: encode_header(&path, &state.items[inode].attributes)?,
+                    inode,
+                    version: item.version,
+                    header: encode_header(&self.path(&state, inode), &item.attributes)?,
+                    content: item.staged.clone(),
                 })
             })
             .collect()
+    }
+}
+
+impl State {
+    /// Note where the archive has an item now, unless it has changed since.
+    fn mark_saved(&mut self, saved: &Unsaved, new_offset: u64) {
+        let item = self.items.get_mut(&saved.inode);
+        if let Some(item) = item.filter(|item| item.version == saved.version) {
+            if let Content::File { offset, .. } = &mut item.attributes.content {
+                *offset = new_offset;
+            }
+            item.staged = None;
+            self.unsaved.remove(&saved.inode);
+        }
     }
 }
 

@@ -8,8 +8,8 @@ use crate::inode::Inode;
 use additions::Additions;
 use fuser::{
     AccessFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, LockOwner, MountOption,
-    OpenFlags, Owner, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
-    Request,
+    OpenFlags, Owner, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
+    ReplyOpen, ReplyWrite, Request, WriteFlags,
 };
 use index::Index;
 use std::ffi::OsStr;
@@ -119,15 +119,41 @@ impl Filesystem for TartarFS {
         self.mkdir_impl(req, parent.0, name, mode, owner, reply);
     }
 
-    // the kernel takes this as a sign to never ask again, and to keep its cache between opens
     #[rustfmt::skip]
-    fn open(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
+    fn create(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _flags: i32, _kill_suid_gid: bool, owner: Owner, reply: ReplyCreate) {
+        self.create_impl(req, parent.0, name, mode, owner, reply);
+    }
+
+    #[rustfmt::skip]
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
+        self.open_impl(req, ino.0, flags, reply);
+    }
+
+    #[rustfmt::skip]
+    fn release(&self, req: &Request, ino: INodeNo, _fh: FileHandle, flags: OpenFlags, _lock: Option<LockOwner>, _flush: bool, reply: ReplyEmpty) {
+        self.release_impl(req, ino.0, flags, reply);
+    }
+
+    // answering makes every close wait, and there is nothing to do
+    fn flush(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock: LockOwner,
+        reply: ReplyEmpty,
+    ) {
         reply.error(Errno::ENOSYS);
     }
 
     #[rustfmt::skip]
     fn read(&self, req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, size: u32, flags: OpenFlags, lock: Option<LockOwner>, reply: ReplyData) {
         self.read_impl(req, ino.0, fh, offset, size, flags, lock, reply);
+    }
+
+    #[rustfmt::skip]
+    fn write(&self, req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, data: &[u8], _write_flags: WriteFlags, _flags: OpenFlags, _lock: Option<LockOwner>, reply: ReplyWrite) {
+        self.write_impl(req, ino.0, offset, data, reply);
     }
 
     #[rustfmt::skip]
