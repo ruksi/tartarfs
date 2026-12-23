@@ -10,6 +10,7 @@ mod readdir;
 mod readlink;
 mod rename;
 mod setattr;
+mod statfs;
 mod symlink;
 mod unlink;
 mod write;

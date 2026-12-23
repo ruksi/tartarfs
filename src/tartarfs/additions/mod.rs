@@ -29,6 +29,9 @@ use writer::{Request, Urgency, Waiting};
 /// About how much an entry takes in addition to its content.
 const ENTRY_SIZE: u64 = 1024;
 
+/// Other filesystems couldn't extract a file with a longer name.
+pub const LONGEST_NAME: usize = 255;
+
 const NOT_POISONED: &str = "nothing panics while holding it";
 
 /// Items added while mounted. They are kept apart from the index, which never changes, and saved
@@ -229,6 +232,9 @@ impl Additions {
         (new_parent, new_name): (Inode, &OsStr),
         is_replacing: bool,
     ) -> Result<(), Errno> {
+        if new_name.len() > LONGEST_NAME {
+            return Err(Errno::ENAMETOOLONG);
+        }
         let mut state = self.changeable_state()?;
         let replaced = state.child(new_parent, new_name);
         let is_original = self.index.child(new_parent, new_name).is_some();
@@ -260,6 +266,9 @@ impl Additions {
         name: &OsStr,
         attributes: ArchiveItem,
     ) -> Result<Inode, Errno> {
+        if name.len() > LONGEST_NAME {
+            return Err(Errno::ENAMETOOLONG);
+        }
         if self.index.children(parent).is_none() && !state.is_directory(parent) {
             return Err(Errno::ENOENT);
         }
