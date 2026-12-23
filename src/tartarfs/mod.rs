@@ -8,8 +8,8 @@ use crate::inode::Inode;
 use additions::{Additions, Changes};
 use fuser::{
     AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, LockOwner,
-    MountOption, OpenFlags, Owner, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use index::Index;
 use std::ffi::OsStr;
@@ -142,6 +142,11 @@ impl Filesystem for TartarFS {
 
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         self.unlink_impl(req, parent.0, name, reply);
+    }
+
+    #[rustfmt::skip]
+    fn rename(&self, req: &Request, parent: INodeNo, name: &OsStr, new_parent: INodeNo, new_name: &OsStr, flags: RenameFlags, _owner: Option<Owner>, reply: ReplyEmpty) {
+        self.rename_impl(req, parent.0, name, new_parent.0, new_name, flags, reply);
     }
 
     #[rustfmt::skip]

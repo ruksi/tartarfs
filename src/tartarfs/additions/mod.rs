@@ -49,7 +49,7 @@ struct State {
     children: HashMap<Inode, AddedChildren>,
     last_inode: Inode,
     unsaved: BTreeSet<Inode>,
-    outdated: Vec<Range<u64>>, // entries to discard from the archive
+    deleted: Vec<Range<u64>>, // entries that the archive still has
     requested: Option<Urgency>,
     written: u64, // since saving was last started, in bytes
     save_error: Option<Errno>,
@@ -61,6 +61,7 @@ struct Item {
     attributes: ArchiveItem,
     staged: Option<Staged>,
     entry: Option<Range<u64>>, // the newest version in the archive
+    replaced: Vec<Range<u64>>, // deleted items that stay in the archive until it has this one
     handles: u32,              // how many times a file is open
     writers: u32,              // how many of them are for writing
     version: u64,
@@ -97,7 +98,7 @@ impl Additions {
                 children: HashMap::new(),
                 last_inode: Inode(index.len() as u64),
                 unsaved: BTreeSet::new(),
-                outdated: index.half_erased().to_vec(),
+                deleted: index.half_erased().to_vec(),
                 requested: None,
                 written: 0,
                 save_error: None,
@@ -213,12 +214,41 @@ impl Additions {
             return Err(Errno::EPERM);
         }
         let inode = state.child(parent, name).ok_or(Errno::ENOENT)?;
-        let children = state.children.get(&inode);
-        if children.is_some_and(|children| !children.names.is_empty()) {
+        if state.has_children(inode) {
             return Err(Errno::ENOTEMPTY);
         }
 
+        state.delete(inode);
+        self.save_soon(&mut state);
+        Ok(())
+    }
+
+    pub fn rename(
+        &self,
+        (parent, name): (Inode, &OsStr),
+        (new_parent, new_name): (Inode, &OsStr),
+        is_replacing: bool,
+    ) -> Result<(), Errno> {
+        let mut state = self.changeable_state()?;
+        let replaced = state.child(new_parent, new_name);
+        let is_original = self.index.child(new_parent, new_name).is_some();
+        if !is_replacing && (replaced.is_some() || is_original) {
+            return Err(Errno::EEXIST);
+        }
+        if is_original || self.index.child(parent, name).is_some() {
+            return Err(Errno::EPERM);
+        }
+        let inode = state.child(parent, name).ok_or(Errno::ENOENT)?;
+        if replaced.is_some_and(|replaced| state.has_children(replaced)) {
+            return Err(Errno::ENOTEMPTY);
+        }
+
+        if let Some(replaced) = replaced {
+            state.replace(replaced, inode);
+        }
         state.unlink(inode);
+        state.link(new_parent, new_name, inode);
+        state.mark_moved(inode);
         self.save_soon(&mut state);
         Ok(())
     }
@@ -239,11 +269,9 @@ impl Additions {
 
         let inode = Inode(state.last_inode.0 + 1);
         state.last_inode = inode;
-        let place = Place::Added {
-            parent,
-            name: name.to_owned(),
-        };
-        state.items.insert(inode, Item::new(place, attributes));
+        state
+            .items
+            .insert(inode, Item::new(Place::Deleted, attributes));
         state.link(parent, name, inode);
         state.written += ENTRY_SIZE;
         state.mark_changed(inode);
@@ -313,10 +341,30 @@ impl State {
         }
     }
 
+    /// Note that the path of an item is different, and of everything that is in it.
+    fn mark_moved(&mut self, inode: Inode) {
+        let mut moved = vec![inode];
+        while let Some(inode) = moved.pop() {
+            self.mark_changed(inode);
+            if let Some(children) = self.children.get(&inode) {
+                moved.extend(children.names.keys());
+            }
+        }
+    }
+
+    fn has_children(&self, inode: Inode) -> bool {
+        let children = self.children.get(&inode);
+        children.is_some_and(|children| !children.names.is_empty())
+    }
+
     fn link(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
         let children = self.children.entry(parent).or_default();
         children.inodes.insert(name.to_owned(), inode);
         children.names.insert(inode, name.to_owned());
+        if let Some(item) = self.items.get_mut(&inode) {
+            let name = name.to_owned();
+            item.place = Place::Added { parent, name };
+        }
     }
 
     fn unlink(&mut self, inode: Inode) {
@@ -330,18 +378,38 @@ impl State {
             siblings.inodes.remove(&name);
             siblings.names.remove(&inode);
         }
-        item.attributes.links = 0;
-        item.version += 1;
+    }
+
+    fn delete(&mut self, inode: Inode) {
+        self.unlink(inode);
         self.unsaved.remove(&inode);
         self.children.remove(&inode);
-        if self.items[&inode].is_forgotten() {
-            self.forget(inode);
+        if let Some(item) = self.items.get_mut(&inode) {
+            item.attributes.links = 0;
+            item.version += 1;
+            if item.is_forgotten() {
+                self.forget(inode);
+            }
         }
     }
 
+    /// Delete an item, but let the archive have it for as long as it doesn't have the new one.
+    fn replace(&mut self, inode: Inode, new_inode: Inode) {
+        if let [Some(new), Some(old)] = self.items.get_disjoint_mut([&new_inode, &inode])
+            && new.saved_header().is_none()
+            && old.handles == 0
+        {
+            new.replaced.extend(old.entry.take());
+            new.replaced.append(&mut old.replaced);
+        }
+        self.delete(inode);
+    }
+
     fn forget(&mut self, inode: Inode) {
-        let entry = self.items.remove(&inode).and_then(|item| item.entry);
-        self.outdated.extend(entry);
+        if let Some(item) = self.items.remove(&inode) {
+            self.deleted.extend(item.entry);
+            self.deleted.extend(item.replaced);
+        }
     }
 }
 
@@ -352,6 +420,7 @@ impl Item {
             attributes,
             staged: None,
             entry: None,
+            replaced: Vec::new(),
             handles: 0,
             writers: 0,
             version: 0,

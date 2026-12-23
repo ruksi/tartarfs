@@ -53,7 +53,7 @@ impl Additions {
         if item.is_forgotten() {
             state.forget(inode);
         }
-        if !state.unsaved.is_empty() || !state.outdated.is_empty() {
+        if !state.unsaved.is_empty() || !state.deleted.is_empty() {
             self.save_soon(&mut state);
         }
     }

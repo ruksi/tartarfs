@@ -285,6 +285,86 @@ fn test_resize() -> io::Result<()> {
 }
 
 #[test]
+fn test_rename() -> io::Result<()> {
+    let long_name = "long".repeat(50);
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    fs::create_dir_all(path("directory/nested"))?;
+    for name in ["directory/nested/1", "2", "3", "4", "5", "6", "7", "8"] {
+        write_synced(path(name), name)?;
+    }
+    fs::write(path("new"), "new")?;
+    fs::File::create(path("empty"))?;
+
+    fs::rename(path("directory"), path("moved"))?;
+    fs::rename(path("2"), path("original/2"))?;
+    fs::rename(path("3"), path(&long_name))?;
+    fs::rename(path("4"), path("5"))?; // both saved
+    fs::rename(path("new"), path("6"))?; // only the target saved
+    fs::rename(path("empty"), path("7"))?;
+    fs::rename(path("8"), path("9"))?;
+    fs::write(path("8"), "another")?;
+    let not_empty = fs::rename(path("original/2"), path("moved")).is_err();
+    let from_original = fs::rename(path("original/note.txt"), path("note.txt"));
+    let to_original = fs::rename(path("5"), path("original/note.txt"));
+
+    assert!(not_empty);
+    let from_original = from_original.unwrap_err().kind();
+    assert_eq!(from_original, ErrorKind::PermissionDenied);
+    let to_original = to_original.unwrap_err().kind();
+    assert_eq!(to_original, ErrorKind::PermissionDenied);
+    let assert_moved = |directory: &Path| -> io::Result<()> {
+        let mut names: Vec<_> = fs::read_dir(directory)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<io::Result<_>>()?;
+        names.sort();
+        assert_eq!(
+            names,
+            ["5", "6", "7", "8", "9", &long_name, "moved", "original"]
+        );
+        for (name, content) in [
+            ("moved/nested/1", "directory/nested/1"),
+            ("original/2", "2"),
+            (&long_name, "3"),
+            ("5", "4"),
+            ("6", "new"),
+            ("7", ""),
+            ("8", "another"),
+            ("9", "8"),
+            ("original/note.txt", "hello"),
+        ] {
+            assert_eq!(fs::read_to_string(directory.join(name))?, content, "{name}");
+        }
+        Ok(())
+    };
+    assert_moved(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert_moved(&mounted.mount_path)?;
+    assert_moved(mounted.extract()?.path())
+}
+
+#[test]
+fn test_replace_an_open_file() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("note.txt");
+    write_synced(&path, "old")?;
+    let old = fs::File::open(&path)?;
+    fs::write(mounted.mount_path.join("new.txt"), "new")?;
+
+    fs::rename(mounted.mount_path.join("new.txt"), &path)?;
+    fs::File::open(&path)?.sync_all()?;
+
+    let mut content = [0; 3];
+    old.read_exact_at(&mut content, 0)?;
+    assert_eq!(&content, b"old");
+    drop(old);
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("note.txt", None, Some("new"));
+    assert_eq!(saved_versions(&mounted.archive_path, "note.txt")?, ["new"]);
+    Ok(())
+}
+
+#[test]
 fn test_delete() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     fs::create_dir(mounted.mount_path.join("directory"))?;
