@@ -59,7 +59,7 @@ impl ArchiveItem {
         ArchiveItem {
             content,
             links: 1,
-            mode: (mode & 0o777) as u16,
+            mode: (mode & 0o7777) as u16,
             uid: owner.uid,
             gid: owner.gid,
             atime: now,
@@ -115,7 +115,7 @@ impl ArchiveItem {
         Ok(ArchiveItem {
             content,
             links: 0,
-            mode: (mode & 0o777) as u16,
+            mode: (mode & 0o7777) as u16,
             uid: uid.unwrap_or(1000),
             gid: gid.unwrap_or(1000),
             atime: mtime, // use mtime for all timestamps since that's what we got

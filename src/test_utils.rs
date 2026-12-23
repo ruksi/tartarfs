@@ -161,7 +161,7 @@ impl TestSetup {
         if let Some(expected_mode) = expected_mode {
             let metadata = fs::metadata(&full_path)
                 .unwrap_or_else(|e| panic!("Failed to get metadata for {}: {}", path, e));
-            let mode = metadata.mode() & 0o777;
+            let mode = metadata.mode() & 0o7777;
             assert_eq!(
                 mode, expected_mode,
                 "File {} mode mismatch.\nExpected: {:o}\nActual: {:o}",
@@ -182,7 +182,7 @@ impl TestSetup {
         if let Some(expected_mode) = expected_mode {
             let metadata = fs::metadata(&full_path)
                 .unwrap_or_else(|e| panic!("Failed to get metadata for {}: {}", path, e));
-            let mode = metadata.mode() & 0o777;
+            let mode = metadata.mode() & 0o7777;
             assert_eq!(
                 mode, expected_mode,
                 "Directory {} mode mismatch.\nExpected: {:o}\nActual: {:o}",
