@@ -18,10 +18,8 @@ pub fn run(args: Args) -> io::Result<()> {
         .map_err(|e| describe(readable(e), format!("cannot read {}", args.archive_path)))?;
 
     let mount_path = Path::new(&args.mount_path);
-    if !mount_path.exists() {
-        std::fs::create_dir_all(mount_path)
-            .map_err(|e| describe(e, format!("cannot create {}", args.mount_path)))?;
-    }
+    std::fs::create_dir_all(mount_path)
+        .map_err(|e| describe(e, format!("cannot mount at {}", args.mount_path)))?;
 
     let options = vec![MountOption::FSName("tartarfs".into()), MountOption::RO];
 

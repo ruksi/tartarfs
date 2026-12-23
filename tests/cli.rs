@@ -18,18 +18,22 @@ struct Cli {
 
 impl Cli {
     fn start(archive: Option<&[u8]>) -> io::Result<Self> {
+        Self::start_at(MOUNT, archive)
+    }
+
+    fn start_at(mount: &str, archive: Option<&[u8]>) -> io::Result<Self> {
         let workspace = TempDir::new()?;
         if let Some(archive) = archive {
             fs::write(workspace.path().join(ARCHIVE), archive)?;
         }
         let child = Command::new(env!("CARGO_BIN_EXE_tartarfs"))
-            .args([ARCHIVE, MOUNT])
+            .args([ARCHIVE, mount])
             .current_dir(&workspace)
             .stdout(Stdio::piped())
             .spawn()?;
         Ok(Self {
             child,
-            mount_path: workspace.path().canonicalize()?.join(MOUNT),
+            mount_path: workspace.path().canonicalize()?.join(mount),
             _workspace: workspace,
         })
     }
@@ -121,6 +125,15 @@ fn test_unreadable_archives_are_refused() -> io::Result<()> {
         assert!(!cli.child.wait()?.success(), "{case} archive succeeded");
         assert!(!cli.mount_path.exists(), "{case} archive left a directory");
     }
+    Ok(())
+}
+
+#[test]
+fn test_mounting_over_a_file_is_refused() -> io::Result<()> {
+    let mut cli = Cli::start_at(ARCHIVE, Some(&archive_with_file(b"hello")?))?;
+
+    assert!(!cli.wait_for_mount()?, "mounted over a file");
+    assert!(!cli.child.wait()?.success());
     Ok(())
 }
 
