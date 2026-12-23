@@ -147,6 +147,7 @@ impl Filesystem for TartarFS {
 #[cfg(test)]
 mod tests {
     use crate::test_utils::TestSetup;
+    use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tempfile::TempDir;
@@ -210,6 +211,21 @@ mod tests {
         let mounted_content = fs::read(mounted.mount_path.join("numbers.bin"))?;
 
         assert!(mounted_content == content, "content should be preserved");
+        Ok(())
+    }
+
+    #[test]
+    fn test_directory_larger_than_one_listing() -> std::io::Result<()> {
+        let names: Vec<_> = (0..3_000)
+            .map(|n| OsString::from(format!("file-{n:04}.txt")))
+            .collect();
+        let source_dir = TempDir::new()?;
+        for name in &names {
+            fs::write(source_dir.path().join(name), "")?;
+        }
+        let mounted = TestSetup::from_dir(source_dir.path())?;
+
+        assert_eq!(mounted.list(""), names);
         Ok(())
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use fuser::{BackgroundSession, MountOption};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -115,5 +116,14 @@ impl TestSetup {
                 path, expected_mode, mode
             );
         }
+    }
+
+    /// List the names in a directory of the mounted filesystem in alphabetical order.
+    pub fn list(&self, path: &str) -> Vec<OsString> {
+        let mut names: Vec<_> = fs::read_dir(self.mount_path.join(path))
+            .and_then(|entries| entries.map(|entry| Ok(entry?.file_name())).collect())
+            .unwrap_or_else(|e| panic!("Failed to list {}: {}", path, e));
+        names.sort();
+        names
     }
 }

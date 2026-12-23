@@ -16,40 +16,42 @@ impl TartarFS {
     ) {
         debug!("readdir(inode={}, offset={})", inode_number, offset);
         if let Some(dir_entry) = self.inode_to_item.get(&Inode(inode_number)) {
-            if offset == 0 {
-                let mut entries = vec![
-                    (inode_number, FileType::Directory, ".".into()),
-                    (inode_number, FileType::Directory, "..".into()),
-                ];
+            let mut entries = vec![
+                (inode_number, FileType::Directory, ".".into()),
+                (inode_number, FileType::Directory, "..".into()),
+            ];
 
-                let dir_path_text = &dir_entry.name;
-                for (child_inode_number, entry) in &self.inode_to_item {
-                    if entry.name.starts_with(dir_path_text) {
-                        let remaining = if dir_path_text.is_empty() {
-                            &entry.name
-                        } else {
-                            entry
-                                .name
-                                .strip_prefix(&format!("{}/", dir_path_text))
-                                .unwrap_or(&entry.name)
-                        };
+            let dir_path_text = &dir_entry.name;
+            for (child_inode_number, entry) in &self.inode_to_item {
+                if entry.name.starts_with(dir_path_text) {
+                    let remaining = if dir_path_text.is_empty() {
+                        &entry.name
+                    } else {
+                        entry
+                            .name
+                            .strip_prefix(&format!("{}/", dir_path_text))
+                            .unwrap_or(&entry.name)
+                    };
 
-                        if !remaining.is_empty() && !remaining.contains('/') {
-                            entries.push((
-                                child_inode_number.0,
-                                if entry.is_dir {
-                                    FileType::Directory
-                                } else {
-                                    FileType::RegularFile
-                                },
-                                OsString::from(remaining),
-                            ));
-                        }
+                    if !remaining.is_empty() && !remaining.contains('/') {
+                        entries.push((
+                            child_inode_number.0,
+                            if entry.is_dir {
+                                FileType::Directory
+                            } else {
+                                FileType::RegularFile
+                            },
+                            OsString::from(remaining),
+                        ));
                     }
                 }
+            }
 
-                for (i, (cur_ino, kind, name)) in entries.into_iter().enumerate() {
-                    let _ = reply.add(cur_ino, (i + 1) as i64, kind, name);
+            let remaining = entries.into_iter().enumerate().skip(offset as usize);
+            for (i, (cur_ino, kind, name)) in remaining {
+                let full = reply.add(cur_ino, (i + 1) as i64, kind, name);
+                if full {
+                    break;
                 }
             }
             reply.ok();
