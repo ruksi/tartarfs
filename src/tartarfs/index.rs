@@ -16,19 +16,19 @@ pub struct Index {
 }
 
 impl Index {
-    pub fn from_archive(archive_file: File) -> io::Result<Self> {
+    pub fn from_archive(archive_file: &File) -> io::Result<Self> {
         let mut index = Index {
             items: vec![ArchiveItem {
                 links: 1,
                 ..ArchiveItem::implied_directory()
             }],
         };
-        for entry in Archive::new(&archive_file).entries()? {
+        for entry in Archive::new(archive_file).entries()? {
             let mut entry = entry?;
             let describes_archive = entry.header().entry_type().is_pax_global_extensions();
             if !describes_archive {
                 refuse_pax_sparse_file(&mut entry)?;
-                index.add_entry(&entry, &archive_file)?;
+                index.add_entry(&entry, archive_file)?;
             }
         }
         Ok(index)

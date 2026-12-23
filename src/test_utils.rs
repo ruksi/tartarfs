@@ -9,9 +9,10 @@ use tempfile::TempDir;
 use walkdir::WalkDir;
 
 pub struct TestSetup {
-    pub(crate) mount_path: PathBuf, // the path to the mount point to test
-    _session: BackgroundSession,    // unmounts on drop, so must drop before the workspace
-    _test_dir: TempDir,             // the test workspace with the archive and mount point
+    pub(crate) archive_path: PathBuf, // the path to the tar archive to test
+    pub(crate) mount_path: PathBuf,   // the path to the mount point to test
+    _session: BackgroundSession,      // unmounts on drop, so must drop before the workspace
+    _test_dir: TempDir,               // the test workspace with the archive and mount point
 }
 
 impl TestSetup {
@@ -45,7 +46,7 @@ impl TestSetup {
         }
         builder.finish()?;
 
-        Self::mount(test_dir, &archive_path)
+        Self::mount(test_dir, archive_path)
     }
 
     /// Create a new test setup from an archive that GNU tar creates
@@ -63,7 +64,7 @@ impl TestSetup {
             .status()?;
         assert!(status.success(), "Failed to create the archive");
 
-        Self::mount(test_dir, &archive_path)
+        Self::mount(test_dir, archive_path)
     }
 
     /// Create a new test setup from the content of an archive.
@@ -72,10 +73,10 @@ impl TestSetup {
         let archive_path = test_dir.path().join("test.tar");
         fs::write(&archive_path, content)?;
 
-        Self::mount(test_dir, &archive_path)
+        Self::mount(test_dir, archive_path)
     }
 
-    fn mount(test_dir: TempDir, archive_path: &Path) -> std::io::Result<Self> {
+    fn mount(test_dir: TempDir, archive_path: PathBuf) -> std::io::Result<Self> {
         let mount_path = test_dir.path().join("mount");
         fs::create_dir_all(&mount_path)?;
 
@@ -87,6 +88,7 @@ impl TestSetup {
         )?;
 
         Ok(Self {
+            archive_path,
             mount_path,
             _session: session,
             _test_dir: test_dir,

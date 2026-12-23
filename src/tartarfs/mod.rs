@@ -6,20 +6,20 @@ use fuser::{Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyE
 use index::Index;
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
 use tracing::info;
 
 pub struct TartarFS {
-    archive_path: PathBuf,
+    archive_file: File,
     index: Index,
 }
 
 impl TartarFS {
     pub fn new(archive_path: String) -> io::Result<Self> {
-        let index = Index::from_archive(File::open(&archive_path)?)?;
+        let archive_file = File::open(archive_path)?;
+        let index = Index::from_archive(&archive_file)?;
         info!("Initialized filesystem with {} items", index.len());
         Ok(TartarFS {
-            archive_path: PathBuf::from(archive_path),
+            archive_file,
             index,
         })
     }
@@ -356,6 +356,18 @@ mod tests {
             TestSetup::from_gnu_tar(source_dir.path(), &["--format=pax", "--sparse", "disk.img"]);
 
         assert!(mounted.is_err(), "unsupported file should be refused");
+        Ok(())
+    }
+
+    #[test]
+    fn test_archive_deleted_while_mounted() -> std::io::Result<()> {
+        let source_dir = TempDir::new()?;
+        fs::write(source_dir.path().join("note.txt"), "still here")?;
+        let mounted = TestSetup::from_dir(source_dir.path())?;
+
+        fs::remove_file(&mounted.archive_path)?;
+
+        mounted.assert_is_file("note.txt", None, Some("still here"));
         Ok(())
     }
 }

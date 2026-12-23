@@ -40,9 +40,7 @@ impl TartarFS {
 
         let start = (offset as u64).min(file_size);
         let end = file_size.min(start + u64::from(size));
-        let result = File::open(&self.archive_path)
-            .and_then(|archive_file| read_pieces(&archive_file, pieces, start..end));
-        match result {
+        match read_pieces(&self.archive_file, pieces, start..end) {
             Ok(data) => reply.data(&data),
             Err(e) => {
                 error!("Failed to read inode {} at {}: {}", inode_number, start, e);
