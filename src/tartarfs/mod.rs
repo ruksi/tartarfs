@@ -211,4 +211,17 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn test_file_larger_than_one_read() -> std::io::Result<()> {
+        let content: Vec<u8> = (0..250_000u32).flat_map(u32::to_le_bytes).collect();
+        let source_dir = TempDir::new()?;
+        fs::write(source_dir.path().join("numbers.bin"), &content)?;
+        let mounted = TestSetup::from_dir(source_dir.path())?;
+
+        let mounted_content = fs::read(mounted.mount_path.join("numbers.bin"))?;
+
+        assert!(mounted_content == content, "content should be preserved");
+        Ok(())
+    }
 }
