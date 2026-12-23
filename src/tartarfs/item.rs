@@ -1,3 +1,4 @@
+use super::additions::Changes;
 use crate::inode::Inode;
 use fuser::{FileAttr, FileType, INodeNo, Owner};
 use indexmap::IndexMap;
@@ -59,7 +60,7 @@ impl ArchiveItem {
         ArchiveItem {
             content,
             links: 1,
-            mode: (mode & 0o7777) as u16,
+            mode: permissions(mode),
             uid: owner.uid,
             gid: owner.gid,
             atime: now,
@@ -115,7 +116,7 @@ impl ArchiveItem {
         Ok(ArchiveItem {
             content,
             links: 0,
-            mode: (mode & 0o7777) as u16,
+            mode: permissions(mode),
             uid: uid.unwrap_or(1000),
             gid: gid.unwrap_or(1000),
             atime: mtime, // use mtime for all timestamps since that's what we got
@@ -124,10 +125,28 @@ impl ArchiveItem {
         })
     }
 
-    /// Note that a file has been written to, up to a position that can be past its end.
-    pub fn mark_written(&mut self, end: u64) {
+    pub fn is_changed_by(&self, changes: &Changes) -> bool {
+        let mtime = changes.mtime.map(in_whole_seconds);
+        changes
+            .mode
+            .is_some_and(|mode| permissions(mode) != self.mode)
+            || changes.uid.is_some_and(|uid| uid != self.uid)
+            || changes.gid.is_some_and(|gid| gid != self.gid)
+            || mtime.is_some_and(|mtime| mtime != self.mtime)
+    }
+
+    pub fn apply(&mut self, changes: &Changes) {
+        self.mode = changes.mode.map_or(self.mode, permissions);
+        self.uid = changes.uid.unwrap_or(self.uid);
+        self.gid = changes.gid.unwrap_or(self.gid);
+        self.mtime = changes.mtime.map_or(self.mtime, in_whole_seconds);
+        self.ctime = in_whole_seconds(SystemTime::now());
+    }
+
+    /// Note that a file has been written to.
+    pub fn mark_written(&mut self, new_size: u64) {
         if let Content::File { size, .. } = &mut self.content {
-            *size = end.max(*size);
+            *size = new_size;
         }
         self.mtime = in_whole_seconds(SystemTime::now());
         self.ctime = self.mtime;
@@ -176,6 +195,10 @@ impl ArchiveItem {
             flags: 0,
         }
     }
+}
+
+fn permissions(mode: u32) -> u16 {
+    (mode & 0o7777) as u16
 }
 
 fn in_whole_seconds(time: SystemTime) -> SystemTime {

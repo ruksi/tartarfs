@@ -1,3 +1,4 @@
+mod attributes;
 mod content;
 mod entry;
 mod files;
@@ -9,12 +10,14 @@ mod writer;
 use super::index::Index;
 use super::item::{ArchiveItem, Content};
 use crate::inode::Inode;
+pub use attributes::Changes;
 use content::Staged;
 use fuser::{Errno, FileAttr, FileType};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
+use std::mem;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
@@ -54,7 +57,7 @@ struct State {
 }
 
 struct Item {
-    place: Option<Place>, // deleted files don't have one, but can still be open
+    place: Place,
     attributes: ArchiveItem,
     staged: Option<Staged>,
     entry: Option<Range<u64>>, // the newest version in the archive
@@ -63,9 +66,10 @@ struct Item {
     version: u64,
 }
 
-struct Place {
-    parent: Inode,
-    name: OsString,
+enum Place {
+    Original, // a changed directory that the archive had when it was mounted
+    Added { parent: Inode, name: OsString },
+    Deleted, // but still open
 }
 
 /// What has been added to a directory. Listing goes by inode, as those never change.
@@ -235,21 +239,11 @@ impl Additions {
 
         let inode = Inode(state.last_inode.0 + 1);
         state.last_inode = inode;
-        state.items.insert(
-            inode,
-            Item {
-                place: Some(Place {
-                    parent,
-                    name: name.to_owned(),
-                }),
-                attributes,
-                staged: None,
-                entry: None,
-                handles: 0,
-                writers: 0,
-                version: 0,
-            },
-        );
+        let place = Place::Added {
+            parent,
+            name: name.to_owned(),
+        };
+        state.items.insert(inode, Item::new(place, attributes));
         state.link(parent, name, inode);
         state.written += ENTRY_SIZE;
         state.mark_changed(inode);
@@ -268,8 +262,10 @@ impl Additions {
         if let Some(path) = self.directory_paths.get(&inode) {
             return Some(path.clone());
         }
-        let place = state.items.get(&inode)?.place.as_ref()?;
-        Some(self.path(state, place.parent)?.join(&place.name))
+        match &state.items.get(&inode)?.place {
+            Place::Added { parent, name } => Some(self.path(state, *parent)?.join(name)),
+            Place::Original | Place::Deleted => None,
+        }
     }
 
     fn state(&self) -> RwLockReadGuard<'_, State> {
@@ -311,7 +307,7 @@ impl State {
     fn mark_changed(&mut self, inode: Inode) {
         if let Some(item) = self.items.get_mut(&inode) {
             item.version += 1;
-            if item.place.is_some() {
+            if !matches!(item.place, Place::Deleted) {
                 self.unsaved.insert(inode);
             }
         }
@@ -327,10 +323,11 @@ impl State {
         let Some(item) = self.items.get_mut(&inode) else {
             return;
         };
-        if let Some(place) = item.place.take()
-            && let Some(siblings) = self.children.get_mut(&place.parent)
+        let place = mem::replace(&mut item.place, Place::Deleted);
+        if let Place::Added { parent, name } = place
+            && let Some(siblings) = self.children.get_mut(&parent)
         {
-            siblings.inodes.remove(&place.name);
+            siblings.inodes.remove(&name);
             siblings.names.remove(&inode);
         }
         item.attributes.links = 0;
@@ -349,7 +346,19 @@ impl State {
 }
 
 impl Item {
+    fn new(place: Place, attributes: ArchiveItem) -> Self {
+        Item {
+            place,
+            attributes,
+            staged: None,
+            entry: None,
+            handles: 0,
+            writers: 0,
+            version: 0,
+        }
+    }
+
     fn is_forgotten(&self) -> bool {
-        self.place.is_none() && self.handles == 0
+        matches!(self.place, Place::Deleted) && self.handles == 0
     }
 }

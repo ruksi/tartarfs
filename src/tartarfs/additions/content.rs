@@ -43,15 +43,15 @@ impl Source {
         }
     }
 
-    /// Copy the content to where it can be written to, with room for the wanted size.
+    /// Copy the content to where it can be edited, as far as the new size goes.
     pub fn stage(
         &self,
         archive_file: &File,
         directory: &Path,
-        wanted_size: u64,
+        new_size: u64,
     ) -> io::Result<Staged> {
-        let size = self.size();
-        if size.max(wanted_size) <= MEMORY_LIMIT {
+        let size = self.size().min(new_size);
+        if new_size <= MEMORY_LIMIT {
             let content = self.read(archive_file, 0..size)?;
             return Ok(Staged::InMemory(Arc::new(content)));
         }

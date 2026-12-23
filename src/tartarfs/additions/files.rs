@@ -4,6 +4,7 @@ use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
 use fuser::{Errno, FileAttr};
 use std::ffi::OsStr;
+use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -89,45 +90,96 @@ impl Additions {
     }
 
     fn write(&self, inode: Inode, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        let end = offset + data.len() as u64;
+        self.edit(inode, Edit::Write { offset, data })
+    }
+
+    pub fn resize(&self, inode: Inode, size: u64) -> Result<(), Errno> {
+        self.edit(inode, Edit::Resize { size })
+    }
+
+    fn edit(&self, inode: Inode, edit: Edit) -> Result<(), Errno> {
+        if self.index.get(inode).is_some() {
+            return Err(Errno::EPERM);
+        }
         loop {
             let mut state = self.changeable_state()?;
-            if let Some(Staged::InMemory(content)) = &mut state.file_mut(inode)?.staged
-                && end <= MEMORY_LIMIT
+            let source = state.source(inode)?;
+            let new_size = edit.new_size(source.size());
+            if let Some(Staged::InMemory(_)) = source.staged
+                && new_size <= MEMORY_LIMIT
             {
-                write_in_memory(Arc::make_mut(content), offset as usize, data);
-                self.mark_written(&mut state, inode, offset..end);
+                drop(source); // otherwise the content would be copied
+                if let Some(staged) = &mut state.file_mut(inode)?.staged {
+                    edit.apply(staged)?;
+                }
+                self.mark_edited(&mut state, inode, &edit);
                 return Ok(());
             }
-            let source = state.source(inode)?;
             drop(state);
 
-            // others can go on during the slow parts, so check afterwards what they did
-            let staged = match &source.staged {
-                Some(Staged::OnDisk(file)) => {
-                    file.write_all_at(data, offset)?;
-                    None
-                }
-                _ => Some(source.stage(&self.archive_file, &self.staging_directory, end)?),
+            // others can go on during the slow part, so check afterwards what they did
+            let mut staged = match &source.staged {
+                Some(staged @ Staged::OnDisk(_)) if new_size >= source.size() => staged.clone(),
+                _ => source.stage(&self.archive_file, &self.staging_directory, new_size)?,
             };
+            edit.apply(&mut staged)?;
             let mut state = self.changeable_state()?;
             if state.has_source(inode, &source) {
-                if staged.is_none() {
-                    self.mark_written(&mut state, inode, offset..end);
-                    return Ok(());
-                }
-                state.file_mut(inode)?.staged = staged;
+                state.file_mut(inode)?.staged = Some(staged);
+                self.mark_edited(&mut state, inode, &edit);
+                return Ok(());
             }
         }
     }
 
-    fn mark_written(&self, state: &mut State, inode: Inode, range: Range<u64>) {
-        if let Some(item) = state.items.get_mut(&inode) {
-            item.attributes.mark_written(range.end);
+    fn mark_edited(&self, state: &mut State, inode: Inode, edit: &Edit) {
+        if let Some(item) = state.items.get_mut(&inode)
+            && let Content::File { size, .. } = item.attributes.content
+        {
+            item.attributes.mark_written(edit.new_size(size));
         }
-        state.written += range.end - range.start;
+        if let Edit::Write { data, .. } = edit {
+            state.written += data.len() as u64;
+        }
         state.mark_changed(inode);
         self.save_soon(state);
+    }
+}
+
+enum Edit<'a> {
+    Write { offset: u64, data: &'a [u8] },
+    Resize { size: u64 },
+}
+
+impl Edit<'_> {
+    fn new_size(&self, old_size: u64) -> u64 {
+        match self {
+            Edit::Write { offset, data } => old_size.max(offset + data.len() as u64),
+            Edit::Resize { size } => *size,
+        }
+    }
+
+    fn apply(&self, staged: &mut Staged) -> io::Result<()> {
+        match (staged, self) {
+            (Staged::InMemory(content), Edit::Write { offset, data }) => {
+                let content = Arc::make_mut(content);
+                let start = *offset as usize;
+                let end = start + data.len();
+                if content.len() < end {
+                    content.resize(end, 0);
+                }
+                content[start..end].copy_from_slice(data);
+                Ok(())
+            }
+            (Staged::InMemory(content), Edit::Resize { size }) => {
+                Arc::make_mut(content).resize(*size as usize, 0);
+                Ok(())
+            }
+            (Staged::OnDisk(file), Edit::Write { offset, data }) => {
+                file.write_all_at(data, *offset)
+            }
+            (Staged::OnDisk(file), Edit::Resize { size }) => file.set_len(*size),
+        }
     }
 }
 
@@ -153,12 +205,4 @@ impl State {
         self.source(inode)
             .is_ok_and(|current| current.is_same_as(source))
     }
-}
-
-fn write_in_memory(content: &mut Vec<u8>, start: usize, data: &[u8]) {
-    let end = start + data.len();
-    if content.len() < end {
-        content.resize(end, 0);
-    }
-    content[start..end].copy_from_slice(data);
 }

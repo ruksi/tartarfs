@@ -4,9 +4,10 @@ use crate::TartarFS;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{symlink, FileExt, OpenOptionsExt};
+use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::thread;
+use std::time::{Duration, SystemTime};
 use tar::{Archive, Builder, EntryType, Header};
 
 /// An archive like the ones from GNU tar, with empty blocks after its end marker.
@@ -36,6 +37,13 @@ fn saved_versions(archive_path: &Path, path: &str) -> io::Result<Vec<String>> {
         }
     }
     Ok(versions)
+}
+
+/// Write a file that is in the archive at once, with everything that was closed before.
+fn write_synced(path: impl AsRef<Path>, content: &str) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()
 }
 
 #[test]
@@ -203,6 +211,80 @@ fn test_change_a_large_file() -> io::Result<()> {
 }
 
 #[test]
+fn test_change_attributes() -> io::Result<()> {
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let changed = [
+        ("", 0o750),
+        ("original", 0o700),
+        ("new", 0o2755),
+        ("new/note.txt", 0o604),
+    ];
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    fs::create_dir(mounted.mount_path.join("new"))?;
+    write_synced(mounted.mount_path.join("new/note.txt"), "hello")?;
+    let size_before = fs::metadata(&mounted.archive_path)?.len();
+
+    for (path, mode) in changed {
+        let path = mounted.mount_path.join(path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        fs::File::open(&path)?.set_modified(time)?;
+    }
+    let path = mounted.mount_path.join("original/note.txt");
+    let original = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    let given_away = chown(mounted.mount_path.join("new"), Some(0), None);
+
+    assert_eq!(original.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(given_away.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    let assert_same = |mounted: &TestSetup| -> io::Result<()> {
+        for (path, mode) in changed {
+            let metadata = fs::metadata(mounted.mount_path.join(path))?;
+            assert_eq!(metadata.mode() & 0o7777, mode, "mode of {path}");
+            assert_eq!(metadata.modified()?, time, "time of {path}");
+        }
+        mounted.assert_is_file("original/note.txt", Some(0o644), Some("hello"));
+        mounted.assert_is_file("new/note.txt", None, Some("hello"));
+        Ok(())
+    };
+    assert_same(&mounted)?;
+    let mounted = mounted.remount()?;
+    assert_same(&mounted)?;
+    let extracted = mounted.extract()?;
+    for (path, _) in changed {
+        let metadata = fs::metadata(extracted.path().join(path))?;
+        assert_eq!(metadata.modified()?, time, "extracted time of {path}");
+    }
+    // only the directories that the archive had before get another entry
+    let size_after = fs::metadata(&mounted.archive_path)?.len();
+    assert_eq!(size_after, size_before + 2 * 512);
+    Ok(())
+}
+
+#[test]
+fn test_resize() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("numbers.bin");
+    let mut expected: Vec<u8> = (0..1_000_000u32).flat_map(u32::to_le_bytes).collect();
+    fs::write(&path, &expected)?;
+    let file = fs::OpenOptions::new().write(true).open(&path)?;
+
+    for size in [3_000_000, 5_000_000, 700, 1_000, 2_000_000] {
+        expected.resize(size, 0);
+        file.set_len(size as u64)?;
+        assert!(fs::read(&path)? == expected, "different at {size}");
+        file.sync_all()?;
+        assert!(fs::read(&path)? == expected, "different saved at {size}");
+    }
+    drop(file);
+    fs::write(&path, "written over")?;
+
+    let original = fs::write(mounted.mount_path.join("original/note.txt"), "");
+    assert_eq!(original.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("numbers.bin", None, Some("written over"));
+    Ok(())
+}
+
+#[test]
 fn test_delete() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     fs::create_dir(mounted.mount_path.join("directory"))?;
@@ -211,9 +293,8 @@ fn test_delete() -> io::Result<()> {
             "two.bin" => "secret".repeat(500_000), // takes more than one comment
             _ => name.to_owned(),
         };
-        fs::write(mounted.mount_path.join(name), content)?;
+        write_synced(mounted.mount_path.join(name), &content)?;
     }
-    fs::File::open(&mounted.mount_path)?.sync_all()?;
 
     let not_empty = fs::remove_dir(mounted.mount_path.join("directory"));
     let original = fs::remove_file(mounted.mount_path.join("original/note.txt"));
@@ -269,10 +350,9 @@ fn test_delete_everything_added() -> io::Result<()> {
     let mounted = TestSetup::writable(&archive)?;
     let names = ["one.txt", "two.txt", "three.txt"];
     for name in names {
-        fs::write(mounted.mount_path.join(name), name)?;
+        write_synced(mounted.mount_path.join(name), name)?;
     }
     let directory = fs::File::open(&mounted.mount_path)?;
-    directory.sync_all()?;
 
     for name in names {
         fs::remove_file(mounted.mount_path.join(name))?;

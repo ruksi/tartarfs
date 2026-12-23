@@ -5,11 +5,11 @@ mod operations;
 mod skipping_reader;
 
 use crate::inode::Inode;
-use additions::Additions;
+use additions::{Additions, Changes};
 use fuser::{
-    AccessFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, LockOwner, MountOption,
-    OpenFlags, Owner, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyWrite, Request, WriteFlags,
+    AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, LockOwner,
+    MountOption, OpenFlags, Owner, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use index::Index;
 use std::ffi::OsStr;
@@ -17,7 +17,7 @@ use std::fs::{File, TryLockError};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tracing::info;
 
 /// How long the kernel can remember items, as it takes part in every change to them.
@@ -111,6 +111,15 @@ impl Filesystem for TartarFS {
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         self.getattr_impl(req, ino.0, fh, reply);
+    }
+
+    #[rustfmt::skip]
+    fn setattr(&self, req: &Request, ino: INodeNo, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>, _atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, _fh: Option<FileHandle>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<BsdFileFlags>, _kill_suid_gid: bool, reply: ReplyAttr) {
+        let mtime = mtime.map(|time| match time {
+            TimeOrNow::SpecificTime(time) => time,
+            TimeOrNow::Now => SystemTime::now(),
+        });
+        self.setattr_impl(req, ino.0, size, Changes { mode, uid, gid, mtime }, reply);
     }
 
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {

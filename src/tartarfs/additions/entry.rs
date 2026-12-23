@@ -2,7 +2,7 @@ use crate::tartarfs::index::{ERASED_LABEL, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tar::{Builder, EntryType, Header};
 
 pub const BLOCK_SIZE: usize = 512;
@@ -57,7 +57,10 @@ pub fn encode_header(path: &Path, item: &ArchiveItem) -> io::Result<Vec<u8>> {
         Content::Directory(_) => {
             header.set_entry_type(EntryType::Directory);
             header.set_size(0);
-            let path = path.join(""); // ends with a slash
+            let path = match path.as_os_str().is_empty() {
+                true => PathBuf::from("./"),
+                false => path.join(""), // ends with a slash
+            };
             archive.append_data(&mut header, path, io::empty())?;
         }
         Content::File { size, .. } => {

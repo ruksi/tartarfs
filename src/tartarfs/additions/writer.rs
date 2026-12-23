@@ -1,7 +1,7 @@
 use super::content::Source;
 use super::entry::encode_header;
 use super::tail::Tail;
-use super::{Additions, State};
+use super::{Additions, Item, Place, State};
 use crate::inode::Inode;
 use crate::tartarfs::item::Content;
 use fuser::Errno;
@@ -51,7 +51,8 @@ struct Unsaved {
     inode: Inode,
     version: u64,
     header: Vec<u8>,
-    content: Option<Source>, // only files have one
+    old_header: Option<Range<u64>>, // when the archive has the content
+    content: Option<Source>,        // only files have one
 }
 
 impl Additions {
@@ -81,8 +82,10 @@ impl Additions {
     }
 
     fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
-        let batch = self.take_batch(round)?;
+        let mut batch = self.take_batch(round)?;
         debug!("Saving {} items", batch.len());
+        self.save_changed_headers(tail, &mut batch)?;
+
         let mut entries = Vec::with_capacity(batch.len());
         if !batch.is_empty() {
             tail.append(|archive| {
@@ -109,6 +112,33 @@ impl Additions {
         tail.discard(outdated)
     }
 
+    /// Save the items that differ only in a block of their header, and leave the rest.
+    fn save_changed_headers(&self, tail: &Tail, batch: &mut Vec<Unsaved>) -> io::Result<()> {
+        let mut saved = Vec::new();
+        for unsaved in mem::take(batch) {
+            let is_replaced = match &unsaved.old_header {
+                Some(old_header) => tail.replace_header(old_header, &unsaved.header)?,
+                None => false,
+            };
+            match is_replaced {
+                true => saved.push(unsaved),
+                false => batch.push(unsaved),
+            }
+        }
+        if saved.is_empty() {
+            return Ok(());
+        }
+
+        tail.sync()?;
+        let mut state = self.state_mut();
+        for unsaved in saved {
+            if state.items.get(&unsaved.inode).map(|item| item.version) == Some(unsaved.version) {
+                state.unsaved.remove(&unsaved.inode);
+            }
+        }
+        Ok(())
+    }
+
     fn take_batch(&self, round: &Round) -> io::Result<Vec<Unsaved>> {
         let mut state = self.state_mut();
         if round.is_last {
@@ -128,6 +158,7 @@ impl Additions {
                         inode,
                         version: item.version,
                         header,
+                        old_header: item.saved_header(),
                         content: state.source(inode).ok(),
                     }),
                 )
@@ -165,9 +196,22 @@ impl State {
 
     /// Forget the files that are deleted but still open.
     fn forget_deleted(&mut self) {
-        let deleted = self.items.extract_if(|_, item| item.place.is_none());
+        let deleted = self
+            .items
+            .extract_if(|_, item| matches!(item.place, Place::Deleted));
         self.outdated
             .extend(deleted.filter_map(|(_, item)| item.entry));
+    }
+}
+
+impl Item {
+    /// Where the archive has the header, if the rest of the entry is up to date.
+    fn saved_header(&self) -> Option<Range<u64>> {
+        let entry = self.entry.as_ref().filter(|_| self.staged.is_none())?;
+        match self.attributes.content {
+            Content::File { offset, .. } => Some(entry.start..offset),
+            _ => Some(entry.clone()),
+        }
     }
 }
 
