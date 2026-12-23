@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -45,6 +46,7 @@ struct State {
     children: HashMap<Inode, AddedChildren>,
     last_inode: Inode,
     unsaved: BTreeSet<Inode>,
+    outdated: Vec<Range<u64>>, // entries to discard from the archive
     requested: Option<Urgency>,
     written: u64, // since saving was last started, in bytes
     save_error: Option<Errno>,
@@ -52,12 +54,18 @@ struct State {
 }
 
 struct Item {
-    parent: Inode,
-    name: OsString,
+    place: Option<Place>, // deleted files don't have one, but can still be open
     attributes: ArchiveItem,
     staged: Option<Staged>,
-    writers: u32, // how many times a file is open for writing
+    entry: Option<Range<u64>>, // the newest version in the archive
+    handles: u32,              // how many times a file is open
+    writers: u32,              // how many of them are for writing
     version: u64,
+}
+
+struct Place {
+    parent: Inode,
+    name: OsString,
 }
 
 /// What has been added to a directory. Listing goes by inode, as those never change.
@@ -85,6 +93,7 @@ impl Additions {
                 children: HashMap::new(),
                 last_inode: Inode(index.len() as u64),
                 unsaved: BTreeSet::new(),
+                outdated: index.half_erased().to_vec(),
                 requested: None,
                 written: 0,
                 save_error: None,
@@ -194,6 +203,22 @@ impl Additions {
         Ok(state.items[&inode].attributes.get_file_attributes(inode))
     }
 
+    pub fn remove(&self, parent: Inode, name: &OsStr) -> Result<(), Errno> {
+        let mut state = self.unfinished_state()?;
+        if self.index.child(parent, name).is_some() {
+            return Err(Errno::EPERM);
+        }
+        let inode = state.child(parent, name).ok_or(Errno::ENOENT)?;
+        let children = state.children.get(&inode);
+        if children.is_some_and(|children| !children.names.is_empty()) {
+            return Err(Errno::ENOTEMPTY);
+        }
+
+        state.unlink(inode);
+        self.save_soon(&mut state);
+        Ok(())
+    }
+
     fn insert(
         &self,
         state: &mut State,
@@ -213,10 +238,14 @@ impl Additions {
         state.items.insert(
             inode,
             Item {
-                parent,
-                name: name.to_owned(),
+                place: Some(Place {
+                    parent,
+                    name: name.to_owned(),
+                }),
                 attributes,
                 staged: None,
+                entry: None,
+                handles: 0,
                 writers: 0,
                 version: 0,
             },
@@ -235,14 +264,12 @@ impl Additions {
         }
     }
 
-    fn path(&self, state: &State, inode: Inode) -> PathBuf {
-        match self.directory_paths.get(&inode) {
-            Some(path) => path.clone(),
-            None => {
-                let item = &state.items[&inode];
-                self.path(state, item.parent).join(&item.name)
-            }
+    fn path(&self, state: &State, inode: Inode) -> Option<PathBuf> {
+        if let Some(path) = self.directory_paths.get(&inode) {
+            return Some(path.clone());
         }
+        let place = state.items.get(&inode)?.place.as_ref()?;
+        Some(self.path(state, place.parent)?.join(&place.name))
     }
 
     fn state(&self) -> RwLockReadGuard<'_, State> {
@@ -254,11 +281,18 @@ impl Additions {
     }
 
     fn changeable_state(&self) -> Result<RwLockWriteGuard<'_, State>, Errno> {
-        let state = self.state_mut();
+        let state = self.unfinished_state()?;
         match state.save_error {
-            _ if state.is_finished => Err(Errno::EROFS),
             Some(error) => Err(error),
             None => Ok(state),
+        }
+    }
+
+    fn unfinished_state(&self) -> Result<RwLockWriteGuard<'_, State>, Errno> {
+        let state = self.state_mut();
+        match state.is_finished {
+            true => Err(Errno::EROFS),
+            false => Ok(state),
         }
     }
 }
@@ -275,9 +309,11 @@ impl State {
     }
 
     fn mark_changed(&mut self, inode: Inode) {
-        self.unsaved.insert(inode);
         if let Some(item) = self.items.get_mut(&inode) {
             item.version += 1;
+            if item.place.is_some() {
+                self.unsaved.insert(inode);
+            }
         }
     }
 
@@ -285,5 +321,35 @@ impl State {
         let children = self.children.entry(parent).or_default();
         children.inodes.insert(name.to_owned(), inode);
         children.names.insert(inode, name.to_owned());
+    }
+
+    fn unlink(&mut self, inode: Inode) {
+        let Some(item) = self.items.get_mut(&inode) else {
+            return;
+        };
+        if let Some(place) = item.place.take()
+            && let Some(siblings) = self.children.get_mut(&place.parent)
+        {
+            siblings.inodes.remove(&place.name);
+            siblings.names.remove(&inode);
+        }
+        item.attributes.links = 0;
+        item.version += 1;
+        self.unsaved.remove(&inode);
+        self.children.remove(&inode);
+        if self.items[&inode].is_forgotten() {
+            self.forget(inode);
+        }
+    }
+
+    fn forget(&mut self, inode: Inode) {
+        let entry = self.items.remove(&inode).and_then(|item| item.entry);
+        self.outdated.extend(entry);
+    }
+}
+
+impl Item {
+    fn is_forgotten(&self) -> bool {
+        self.place.is_none() && self.handles == 0
     }
 }

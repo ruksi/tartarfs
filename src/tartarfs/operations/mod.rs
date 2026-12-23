@@ -9,4 +9,5 @@ mod read;
 mod readdir;
 mod readlink;
 mod symlink;
+mod unlink;
 mod write;

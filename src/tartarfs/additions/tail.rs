@@ -1,26 +1,37 @@
+use super::entry::{encode_comment, encode_label, BLOCK_SIZE, MAX_COMMENT_SIZE};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-const BLOCK_SIZE: usize = 512;
 const BUFFER_SIZE: usize = 1024 * 1024;
 
 /// Two empty blocks, which mark the end of an archive.
 const END_MARKER: [u8; 2 * BLOCK_SIZE] = [0; 2 * BLOCK_SIZE];
+
+/// Where ranges end by where they start.
+type Ranges = BTreeMap<u64, u64>;
 
 /// The end of an archive, where entries are added so that the archive stays valid even if the
 /// computer stops halfway.
 pub struct Tail {
     archive_file: Arc<File>,
     end: u64,
+    outdated: Ranges, // entries that nothing needs, but that are still there
+    comments: Ranges,
 }
 
 impl Tail {
     pub fn new(archive_file: Arc<File>, end: u64) -> io::Result<Self> {
         refuse_data_after_end(&archive_file, end)?;
-        Ok(Tail { archive_file, end })
+        Ok(Tail {
+            archive_file,
+            end,
+            outdated: Ranges::new(),
+            comments: Ranges::new(),
+        })
     }
 
     /// Add entries, either all of them or none.
@@ -31,7 +42,7 @@ impl Tail {
         let result = self.try_append(write_entries);
         if result.is_err() {
             // frees the space, but the archive is valid even without this
-            let _ = self.cut();
+            let _ = self.cut(self.end);
         }
         result
     }
@@ -56,19 +67,97 @@ impl Tail {
         Ok(())
     }
 
+    /// Remove entries from the end, and turn the others into comments, which programs skip.
+    pub fn discard(&mut self, outdated: Vec<Range<u64>>) -> io::Result<()> {
+        let outdated = outdated.into_iter().map(|range| (range.start, range.end));
+        self.outdated.extend(outdated);
+
+        // Python can't read an archive that has a comment last, so remove those too
+        let mut end = self.end;
+        while let Some(start) =
+            start_of_last(&self.outdated, end).or_else(|| start_of_last(&self.comments, end))
+        {
+            end = start;
+        }
+        if end < self.end {
+            self.cut(end)?;
+            self.end = end;
+            self.outdated.split_off(&end);
+            self.comments.split_off(&end);
+        }
+
+        if !self.outdated.is_empty() {
+            let joined = join_adjacent(&self.outdated);
+            self.write_comments(&joined)?;
+            self.outdated.clear();
+            self.comments.extend(joined);
+        }
+        Ok(())
+    }
+
+    /// Write over entries so that the archive is valid at every step, and none of them can be seen
+    /// half erased.
+    fn write_comments(&self, ranges: &Ranges) -> io::Result<()> {
+        for (start, end) in ranges {
+            let label = encode_label(end - start)?;
+            self.archive_file.write_all_at(&label, *start)?;
+        }
+        self.archive_file.sync_data()?;
+
+        let mut first_blocks = Vec::with_capacity(ranges.len());
+        for (first_start, end) in ranges {
+            for start in (*first_start..*end).step_by(MAX_COMMENT_SIZE) {
+                let size = (end - start).min(MAX_COMMENT_SIZE as u64);
+                let comment = encode_comment(size as usize)?;
+                let (header, text) = comment.split_at(BLOCK_SIZE);
+                self.archive_file
+                    .write_all_at(text, start + BLOCK_SIZE as u64)?;
+                match start == *first_start {
+                    true => first_blocks.push((start, header.to_owned())),
+                    false => self.archive_file.write_all_at(header, start)?,
+                }
+            }
+        }
+        self.archive_file.sync_data()?;
+
+        for (start, block) in first_blocks {
+            self.archive_file.write_all_at(&block, start)?;
+        }
+        self.archive_file.sync_data()
+    }
+
     /// Let others write to the archive, which would otherwise wait for every copy of the file to
     /// be closed.
     pub fn unlock(self) {
         let _ = self.archive_file.unlock();
     }
 
-    /// Remove everything after the end.
-    fn cut(&self) -> io::Result<()> {
-        self.archive_file.set_len(self.end)?;
-        self.archive_file
-            .set_len(self.end + END_MARKER.len() as u64)?;
+    /// Leave only the end marker after a position.
+    fn cut(&self, end: u64) -> io::Result<()> {
+        self.archive_file.set_len(end)?;
+        self.archive_file.set_len(end + END_MARKER.len() as u64)?;
         self.archive_file.sync_data()
     }
+}
+
+fn start_of_last(ranges: &Ranges, end: u64) -> Option<u64> {
+    let (start, range_end) = ranges.range(..end).next_back()?;
+    (*range_end == end).then_some(*start)
+}
+
+fn join_adjacent(ranges: &Ranges) -> Ranges {
+    let mut joined = Ranges::new();
+    for (start, end) in ranges {
+        match joined.last_entry() {
+            Some(mut last) if last.get() == start => {
+                last.insert(*end);
+            }
+            _ => {
+                joined.insert(*start, *end);
+            }
+        }
+    }
+    joined
 }
 
 /// Writes everything except the first block, which is left for last.

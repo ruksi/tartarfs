@@ -1,3 +1,4 @@
+use crate::tartarfs::index::ERASED_LABEL;
 use crate::test_utils::TestSetup;
 use crate::TartarFS;
 use std::ffi::OsString;
@@ -25,16 +26,16 @@ fn padded_archive() -> io::Result<Vec<u8>> {
     Ok(archive)
 }
 
-/// The newest content of a file in an archive.
-fn saved_content(archive_path: &Path, path: &str) -> io::Result<Option<String>> {
-    let mut newest = None;
+/// The content of every version of a file in an archive.
+fn saved_versions(archive_path: &Path, path: &str) -> io::Result<Vec<String>> {
+    let mut versions = Vec::new();
     for entry in Archive::new(fs::File::open(archive_path)?).entries()? {
         let mut entry = entry?;
         if entry.path()? == Path::new(path) {
-            newest = Some(io::read_to_string(&mut entry)?);
+            versions.push(io::read_to_string(&mut entry)?);
         }
     }
-    Ok(newest)
+    Ok(versions)
 }
 
 #[test]
@@ -156,7 +157,10 @@ fn test_change_a_saved_file() -> io::Result<()> {
 
     file.write_all(b"first")?;
     file.sync_all()?;
-    let synced = saved_content(&mounted.archive_path, "note.txt")?;
+    assert_eq!(
+        saved_versions(&mounted.archive_path, "note.txt")?,
+        ["first"]
+    );
     assert_eq!(fs::read(&path)?, b"first");
     file.write_all(b" second")?;
     drop(file);
@@ -168,9 +172,10 @@ fn test_change_a_saved_file() -> io::Result<()> {
         .open(&path)?
         .write_all(b" third")?;
 
-    assert_eq!(synced.as_deref(), Some("first"));
     let mounted = mounted.remount()?;
     mounted.assert_is_file("note.txt", None, Some("first second third"));
+    let versions = saved_versions(&mounted.archive_path, "note.txt")?;
+    assert_eq!(versions, ["first second third"]);
     Ok(())
 }
 
@@ -194,6 +199,111 @@ fn test_change_a_large_file() -> io::Result<()> {
 
     let mounted = mounted.remount()?;
     assert!(fs::read(mounted.mount_path.join("disk.img"))? == expected);
+    Ok(())
+}
+
+#[test]
+fn test_delete() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    fs::create_dir(mounted.mount_path.join("directory"))?;
+    for name in ["directory/one.txt", "two.bin", "three.txt", "four.txt"] {
+        let content = match name {
+            "two.bin" => "secret".repeat(500_000), // takes more than one comment
+            _ => name.to_owned(),
+        };
+        fs::write(mounted.mount_path.join(name), content)?;
+    }
+    fs::File::open(&mounted.mount_path)?.sync_all()?;
+
+    let not_empty = fs::remove_dir(mounted.mount_path.join("directory"));
+    let original = fs::remove_file(mounted.mount_path.join("original/note.txt"));
+    fs::remove_dir_all(mounted.mount_path.join("directory"))?;
+    fs::remove_file(mounted.mount_path.join("two.bin"))?;
+    fs::remove_file(mounted.mount_path.join("four.txt"))?;
+
+    let not_empty = not_empty.unwrap_err().kind();
+    assert_eq!(not_empty, ErrorKind::DirectoryNotEmpty);
+    let original = original.unwrap_err().kind();
+    assert_eq!(original, ErrorKind::PermissionDenied);
+    assert_eq!(mounted.list(""), ["original", "three.txt"]);
+    let mounted = mounted.remount()?;
+    assert_eq!(mounted.list(""), ["original", "three.txt"]);
+    mounted.assert_is_file("three.txt", None, Some("three.txt"));
+    let extracted = mounted.extract()?;
+    assert_eq!(fs::read(extracted.path().join("three.txt"))?, b"three.txt");
+    assert_eq!(fs::read_dir(&extracted)?.count(), 2);
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    assert!(!archive.contains("secret"), "deleted content is left");
+    Ok(())
+}
+
+#[test]
+fn test_erasing_that_was_interrupted() -> io::Result<()> {
+    let mut builder = Builder::new(padded_archive()?[..2_560 - 1_024].to_vec());
+    let mut header = Header::new_ustar();
+    header.set_entry_type(EntryType::new(b'V'));
+    header.set_path(ERASED_LABEL)?;
+    header.set_size(3_000_000);
+    header.set_cksum();
+    builder.append(&header, "secret".repeat(500_000).as_bytes())?;
+    let mut header = Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(5);
+    builder.append_data(&mut header, "later.txt", &b"later"[..])?;
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+    assert_eq!(mounted.list(""), ["later.txt", "original"]);
+    let mounted = mounted.remount()?;
+
+    assert_eq!(mounted.list(""), ["later.txt", "original"]);
+    mounted.assert_is_file("later.txt", None, Some("later"));
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    assert!(!archive.contains("secret"), "deleted content is left");
+    assert!(!archive.contains(ERASED_LABEL), "the label is left");
+    Ok(())
+}
+
+#[test]
+fn test_delete_everything_added() -> io::Result<()> {
+    let archive = padded_archive()?;
+    let mounted = TestSetup::writable(&archive)?;
+    let names = ["one.txt", "two.txt", "three.txt"];
+    for name in names {
+        fs::write(mounted.mount_path.join(name), name)?;
+    }
+    let directory = fs::File::open(&mounted.mount_path)?;
+    directory.sync_all()?;
+
+    for name in names {
+        fs::remove_file(mounted.mount_path.join(name))?;
+        directory.sync_all()?;
+    }
+
+    drop(directory);
+    let archive_after = fs::read(mounted.remount()?.archive_path)?;
+    assert!(archive_after == archive[..2_560], "something is left");
+    Ok(())
+}
+
+#[test]
+fn test_delete_an_open_file() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("temporary.txt");
+    fs::write(&path, "first")?;
+    let file = fs::OpenOptions::new().read(true).append(true).open(&path)?;
+    file.sync_all()?;
+
+    fs::remove_file(&path)?;
+    fs::write(&path, "another")?;
+    file.write_all_at(b" second", 0)?;
+    file.sync_all()?;
+
+    let mut content = [0; 12];
+    file.read_exact_at(&mut content, 0)?;
+    assert_eq!(&content, b"first second");
+    drop(file);
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("temporary.txt", None, Some("another"));
     Ok(())
 }
 

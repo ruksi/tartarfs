@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use tar::{Archive, Entry};
 use tracing::debug;
@@ -13,9 +14,16 @@ use tracing::debug;
 const ROOT: Inode = Inode(1);
 const BLOCK_SIZE: u64 = 512;
 
+/// The type of an entry that names the whole archive.
+pub const VOLUME_LABEL: u8 = b'V';
+
+/// The name of deleted entries that are being erased.
+pub const ERASED_LABEL: &str = "erased by tartarfs";
+
 /// The items of an archive as a tree, where an inode is a position in the list, counted from 1.
 pub struct Index {
     items: Vec<ArchiveItem>,
+    half_erased: Vec<Range<u64>>,
     end: u64,
 }
 
@@ -26,13 +34,16 @@ impl Index {
                 links: 1,
                 ..ArchiveItem::implied_directory()
             }],
+            half_erased: Vec::new(),
             end: 0,
         };
         let mut archive = Archive::new(SkippingReader::new(archive_file));
         for entry in archive.entries_with_seek()? {
             let mut entry = entry?;
-            let describes_archive = entry.header().entry_type().is_pax_global_extensions();
-            if !describes_archive {
+            let entry_type = entry.header().entry_type();
+            if entry_type.as_byte() == VOLUME_LABEL {
+                index.half_erased.extend(half_erased_range(&entry)?);
+            } else if !entry_type.is_pax_global_extensions() {
                 refuse_pax_sparse_file(&mut entry)?;
                 index.add_entry(&entry, archive_file)?;
             }
@@ -56,6 +67,11 @@ impl Index {
     /// Where the next entry would be in the archive.
     pub fn end(&self) -> u64 {
         self.end
+    }
+
+    /// Where erasing entries was interrupted.
+    pub fn half_erased(&self) -> &[Range<u64>] {
+        &self.half_erased
     }
 
     pub fn len(&self) -> usize {
@@ -174,6 +190,12 @@ impl Index {
     fn get_mut(&mut self, inode: Inode) -> &mut ArchiveItem {
         &mut self.items[inode.0 as usize - 1]
     }
+}
+
+fn half_erased_range(label: &Entry<impl Read>) -> io::Result<Option<Range<u64>>> {
+    let is_erased = label.path()? == Path::new(ERASED_LABEL);
+    let end = (label.raw_file_position() + label.size()).next_multiple_of(BLOCK_SIZE);
+    Ok(is_erased.then(|| label.raw_header_position()..end))
 }
 
 /// The tar crate reads these as regular files, with their list of pieces as a part of the content.

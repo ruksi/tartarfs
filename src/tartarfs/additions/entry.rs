@@ -1,8 +1,47 @@
+use crate::tartarfs::index::{ERASED_LABEL, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use tar::{Builder, EntryType, Header};
+
+pub const BLOCK_SIZE: usize = 512;
+
+/// The largest that every version of libarchive reads.
+pub const MAX_COMMENT_SIZE: usize = 1024 * 1024;
+
+/// The header of a volume label, which programs skip whatever its content is. Python and 7-Zip
+/// don't, so it's only for the time that writing a comment takes.
+pub fn encode_label(size: u64) -> io::Result<Vec<u8>> {
+    let header = skipped_header(EntryType::new(VOLUME_LABEL), ERASED_LABEL, size)?;
+    Ok(header.as_bytes().to_vec())
+}
+
+/// An entry with a comment on the whole archive, like the one that `git archive` writes.
+pub fn encode_comment(size: usize) -> io::Result<Vec<u8>> {
+    let text_size = size - BLOCK_SIZE;
+    let header = skipped_header(EntryType::XGlobalHeader, "pax_global_header", size as u64)?;
+    let mut comment = header.as_bytes().to_vec();
+    if text_size > 0 {
+        comment.extend(format!("{text_size} comment=").bytes());
+        comment.resize(size - 1, b' ');
+        comment.push(b'\n');
+    }
+    Ok(comment)
+}
+
+fn skipped_header(entry_type: EntryType, name: &str, entry_size: u64) -> io::Result<Header> {
+    let mut header = Header::new_ustar();
+    header.set_entry_type(entry_type);
+    header.set_path(name)?;
+    header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_size(entry_size - BLOCK_SIZE as u64);
+    header.set_cksum();
+    Ok(header)
+}
 
 /// The blocks that come before the content of an entry, of which there are more when its path is
 /// long.

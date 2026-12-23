@@ -127,6 +127,14 @@ impl Filesystem for TartarFS {
         self.symlink_impl(req, parent.0, name, target, owner, reply);
     }
 
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.unlink_impl(req, parent.0, name, reply);
+    }
+
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.unlink_impl(req, parent.0, name, reply);
+    }
+
     #[rustfmt::skip]
     fn create(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _flags: i32, _kill_suid_gid: bool, owner: Owner, reply: ReplyCreate) {
         self.create_impl(req, parent.0, name, mode, owner, reply);

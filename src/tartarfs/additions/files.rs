@@ -20,23 +20,41 @@ impl Additions {
         let mut state = self.changeable_state()?;
         let inode = self.insert(&mut state, parent, name, attributes)?;
         let item = state.file_mut(inode)?;
+        item.handles = 1;
         item.writers = 1;
         Ok(item.attributes.get_file_attributes(inode))
     }
 
-    pub fn open_for_writing(&self, inode: Inode) -> Result<(), Errno> {
-        self.changeable_state()?.file_mut(inode)?.writers += 1;
+    pub fn open(&self, inode: Inode, is_for_writing: bool) -> Result<(), Errno> {
+        if self.index.get(inode).is_some() {
+            return match is_for_writing {
+                true => Err(Errno::EPERM),
+                false => Ok(()),
+            };
+        }
+        let mut state = match is_for_writing {
+            true => self.changeable_state()?,
+            false => self.state_mut(),
+        };
+        let item = state.items.get_mut(&inode).ok_or(Errno::ENOENT)?;
+        item.handles += 1;
+        item.writers += u32::from(is_for_writing);
         Ok(())
     }
 
-    pub fn close_after_writing(&self, inode: Inode) -> Result<(), Errno> {
+    pub fn close(&self, inode: Inode, is_for_writing: bool) {
         let mut state = self.state_mut();
-        let item = state.file_mut(inode)?;
-        item.writers -= 1;
-        if item.writers == 0 && state.unsaved.contains(&inode) {
+        let Some(item) = state.items.get_mut(&inode) else {
+            return;
+        };
+        item.handles -= 1;
+        item.writers -= u32::from(is_for_writing);
+        if item.is_forgotten() {
+            state.forget(inode);
+        }
+        if !state.unsaved.is_empty() || !state.outdated.is_empty() {
             self.save_soon(&mut state);
         }
-        Ok(())
     }
 
     pub fn read(&self, inode: Inode, range: Range<u64>) -> Result<Vec<u8>, Errno> {

@@ -6,6 +6,8 @@ use crate::inode::Inode;
 use crate::tartarfs::item::Content;
 use fuser::Errno;
 use std::io::{self, Write};
+use std::mem;
+use std::ops::Range;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use tracing::{debug, error};
@@ -80,31 +82,38 @@ impl Additions {
 
     fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
         let batch = self.take_batch(round)?;
-        if batch.is_empty() {
-            return Ok(());
-        }
         debug!("Saving {} items", batch.len());
-        let mut offsets = Vec::with_capacity(batch.len());
-        tail.append(|archive| {
-            for unsaved in &batch {
-                archive.write_all(&unsaved.header)?;
-                offsets.push(archive.position());
-                if let Some(content) = &unsaved.content {
-                    content.copy_to(archive, &self.archive_file)?;
+        let mut entries = Vec::with_capacity(batch.len());
+        if !batch.is_empty() {
+            tail.append(|archive| {
+                for unsaved in &batch {
+                    let start = archive.position();
+                    archive.write_all(&unsaved.header)?;
+                    if let Some(content) = &unsaved.content {
+                        content.copy_to(archive, &self.archive_file)?;
+                    }
+                    entries.push(start..archive.position());
                 }
-            }
-            Ok(())
-        })?;
-
-        let mut state = self.state_mut();
-        for (unsaved, offset) in batch.iter().zip(offsets) {
-            state.mark_saved(unsaved, offset);
+                Ok(())
+            })?;
         }
-        Ok(())
+
+        // older versions have to stay until the archive has the newer ones
+        let outdated = {
+            let mut state = self.state_mut();
+            for (unsaved, entry) in batch.iter().zip(entries) {
+                state.mark_saved(unsaved, entry);
+            }
+            mem::take(&mut state.outdated)
+        };
+        tail.discard(outdated)
     }
 
     fn take_batch(&self, round: &Round) -> io::Result<Vec<Unsaved>> {
         let mut state = self.state_mut();
+        if round.is_last {
+            state.forget_deleted();
+        }
         state.requested = None;
         state.written = 0;
         state
@@ -112,13 +121,16 @@ impl Additions {
             .iter()
             .map(|inode| (*inode, &state.items[inode]))
             .filter(|(inode, item)| item.writers == 0 || round.includes_open_file(*inode))
-            .map(|(inode, item)| {
-                Ok(Unsaved {
-                    inode,
-                    version: item.version,
-                    header: encode_header(&self.path(&state, inode), &item.attributes)?,
-                    content: state.source(inode).ok(),
-                })
+            .filter_map(|(inode, item)| {
+                let path = self.path(&state, inode)?;
+                Some(
+                    encode_header(&path, &item.attributes).map(|header| Unsaved {
+                        inode,
+                        version: item.version,
+                        header,
+                        content: state.source(inode).ok(),
+                    }),
+                )
             })
             .collect()
     }
@@ -137,15 +149,25 @@ impl State {
     }
 
     /// Note where the archive has an item now, unless it has changed since.
-    fn mark_saved(&mut self, saved: &Unsaved, new_offset: u64) {
+    fn mark_saved(&mut self, saved: &Unsaved, entry: Range<u64>) {
         let item = self.items.get_mut(&saved.inode);
-        if let Some(item) = item.filter(|item| item.version == saved.version) {
-            if let Content::File { offset, .. } = &mut item.attributes.content {
-                *offset = new_offset;
-            }
-            item.staged = None;
-            self.unsaved.remove(&saved.inode);
+        let Some(item) = item.filter(|item| item.version == saved.version) else {
+            self.outdated.push(entry);
+            return;
+        };
+        if let Content::File { offset, .. } = &mut item.attributes.content {
+            *offset = entry.start + saved.header.len() as u64;
         }
+        item.staged = None;
+        self.outdated.extend(item.entry.replace(entry));
+        self.unsaved.remove(&saved.inode);
+    }
+
+    /// Forget the files that are deleted but still open.
+    fn forget_deleted(&mut self) {
+        let deleted = self.items.extract_if(|_, item| item.place.is_none());
+        self.outdated
+            .extend(deleted.filter_map(|(_, item)| item.entry));
     }
 }
 

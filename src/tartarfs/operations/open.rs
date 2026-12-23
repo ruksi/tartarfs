@@ -12,11 +12,7 @@ impl TartarFS {
             return reply.error(Errno::ENOSYS);
         };
         debug!("open(inode={}, flags={:#x})", inode_number, flags);
-        let opened = match is_for_writing(flags) {
-            true => additions.open_for_writing(Inode(inode_number)),
-            false => Ok(()),
-        };
-        match opened {
+        match additions.open(Inode(inode_number), is_for_writing(flags)) {
             Ok(()) => reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
             Err(e) => reply.error(e),
         }
@@ -30,16 +26,10 @@ impl TartarFS {
         reply: ReplyEmpty,
     ) {
         debug!("release(inode={}, flags={:#x})", inode_number, flags);
-        let released = match is_for_writing(flags) {
-            true => self
-                .additions()
-                .and_then(|additions| additions.close_after_writing(Inode(inode_number))),
-            false => Ok(()),
-        };
-        match released {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
+        if let Some(additions) = &self.additions {
+            additions.close(Inode(inode_number), is_for_writing(flags));
         }
+        reply.ok();
     }
 }
 
