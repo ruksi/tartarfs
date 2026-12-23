@@ -3,7 +3,7 @@ use crate::TartarFS;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{symlink, FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::thread;
 use tar::{Archive, Builder, EntryType, Header};
@@ -100,6 +100,33 @@ fn test_add_files() -> io::Result<()> {
     mounted.assert_is_file("script.sh", Some(0o750), Some(""));
     mounted.assert_is_file("original/note.txt", None, Some("hello"));
     Ok(())
+}
+
+#[test]
+fn test_add_symlinks() -> io::Result<()> {
+    let long_target = "long/".repeat(50);
+    let links = [
+        ("note.txt", "original/note.txt"),
+        ("untidy", "..//original/./note.txt/"),
+        ("missing", &long_target),
+    ];
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+
+    for (name, target) in links {
+        symlink(target, mounted.mount_path.join(name))?;
+    }
+
+    let assert_same = |directory: &Path| -> io::Result<()> {
+        for (name, target) in links {
+            assert_eq!(fs::read_link(directory.join(name))?.as_os_str(), target);
+        }
+        assert_eq!(fs::read(directory.join("note.txt"))?, b"hello");
+        Ok(())
+    };
+    assert_same(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert_same(&mounted.mount_path)?;
+    assert_same(mounted.extract()?.path())
 }
 
 #[test]

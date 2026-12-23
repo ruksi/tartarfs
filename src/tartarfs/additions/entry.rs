@@ -1,5 +1,6 @@
 use crate::tartarfs::item::{ArchiveItem, Content};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use tar::{Builder, EntryType, Header};
 
@@ -13,7 +14,7 @@ pub fn encode_header(path: &Path, item: &ArchiveItem) -> io::Result<Vec<u8>> {
     header.set_mtime(item.mtime_in_seconds());
 
     let mut archive = Builder::new(Vec::new());
-    match item.content {
+    match &item.content {
         Content::Directory(_) => {
             header.set_entry_type(EntryType::Directory);
             header.set_size(0);
@@ -21,8 +22,17 @@ pub fn encode_header(path: &Path, item: &ArchiveItem) -> io::Result<Vec<u8>> {
             archive.append_data(&mut header, path, io::empty())?;
         }
         Content::File { size, .. } => {
-            header.set_size(size);
+            header.set_size(*size);
             archive.append_data(&mut header, path, io::empty())?;
+        }
+        Content::Symlink { target } => {
+            header.set_entry_type(EntryType::Symlink);
+            header.set_size(0);
+            // only this one keeps short targets as they are, but it has no room for long ones
+            match header.set_link_name_literal(target.as_bytes()) {
+                Ok(()) => archive.append_data(&mut header, path, io::empty())?,
+                Err(_) => archive.append_link(&mut header, path, target)?,
+            }
         }
         _ => unreachable!("nothing else can be added"),
     }

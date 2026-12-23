@@ -123,6 +123,11 @@ impl Filesystem for TartarFS {
     }
 
     #[rustfmt::skip]
+    fn symlink(&self, req: &Request, parent: INodeNo, name: &OsStr, target: &Path, owner: Owner, reply: ReplyEntry) {
+        self.symlink_impl(req, parent.0, name, target, owner, reply);
+    }
+
+    #[rustfmt::skip]
     fn create(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _flags: i32, _kill_suid_gid: bool, owner: Owner, reply: ReplyCreate) {
         self.create_impl(req, parent.0, name, mode, owner, reply);
     }

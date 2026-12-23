@@ -8,4 +8,5 @@ mod open;
 mod read;
 mod readdir;
 mod readlink;
+mod symlink;
 mod write;

@@ -148,6 +148,13 @@ impl Additions {
         )
     }
 
+    pub fn link_target(&self, inode: Inode) -> Option<OsString> {
+        match &self.state().items.get(&inode)?.attributes.content {
+            Content::Symlink { target } => Some(target.clone()),
+            _ => None,
+        }
+    }
+
     pub fn child(&self, parent: Inode, name: &OsStr) -> Option<Inode> {
         self.state().child(parent, name)
     }
