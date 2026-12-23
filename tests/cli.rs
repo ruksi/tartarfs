@@ -3,6 +3,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 use tempfile::TempDir;
 
 const ARCHIVE: &str = "files.tar";
@@ -62,6 +63,26 @@ impl Cli {
         }
         Ok(true)
     }
+
+    fn exits_within(&self, time: Duration) -> io::Result<bool> {
+        let stdout = self.child.stdout.as_ref().expect("stdout is piped");
+        let mut event = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        match unsafe { libc::poll(&mut event, 1, time.as_millis() as i32) } {
+            -1 => Err(io::Error::last_os_error()),
+            closed => Ok(closed > 0),
+        }
+    }
+
+    fn signal(&self, signal: i32) -> io::Result<()> {
+        match unsafe { libc::kill(self.child.id() as i32, signal) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 impl Drop for Cli {
@@ -100,5 +121,35 @@ fn test_unreadable_archives_are_refused() -> io::Result<()> {
         assert!(!cli.child.wait()?.success(), "{case} archive succeeded");
         assert!(!cli.mount_path.exists(), "{case} archive left a directory");
     }
+    Ok(())
+}
+
+#[test]
+fn test_mounted_until_interrupted() -> io::Result<()> {
+    let mut cli = Cli::start(Some(&archive_with_file(b"hello")?))?;
+    assert!(cli.wait_for_mount()?);
+
+    assert!(!cli.exits_within(Duration::from_secs(2))?, "exited early");
+    assert_eq!(fs::read(cli.mount_path.join("greeting.txt"))?, b"hello");
+
+    cli.signal(libc::SIGINT)?;
+    assert!(cli.child.wait()?.success());
+    assert!(!cli.is_mounted()?, "left the archive mounted");
+    Ok(())
+}
+
+#[test]
+fn test_exits_when_unmounted() -> io::Result<()> {
+    let mut cli = Cli::start(Some(&archive_with_file(b"hello")?))?;
+    assert!(cli.wait_for_mount()?);
+
+    // lazily, as a desktop can be looking at the new mount
+    let status = Command::new("fusermount")
+        .arg("-uz")
+        .arg(&cli.mount_path)
+        .status()?;
+
+    assert!(status.success());
+    assert!(cli.child.wait()?.success());
     Ok(())
 }
