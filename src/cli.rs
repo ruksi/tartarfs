@@ -27,10 +27,15 @@ pub fn run(args: Args) -> io::Result<()> {
 
     // listen before mounting, as a signal that nobody handles would leave the mount behind
     let (interrupt, interrupted) = mpsc::channel();
+    let hangup_action = unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
     ctrlc::set_handler(move || {
         let _ = interrupt.send(());
     })
     .expect("Error setting interrupt handler");
+    if hangup_action == libc::SIG_IGN {
+        // `nohup` asks for this, but `ctrlc` listens to hangups regardless
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    }
 
     let mut session = Session::new(filesystem, mount_path, &options)
         .map_err(|e| describe(e, format!("cannot mount at {}", args.mount_path)))?;

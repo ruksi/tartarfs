@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
-ctrlc = "3.4"
+ctrlc = { version = "3.4", features = ["termination"] }
 fuser = "0.15"
 indexmap = "2.15"
 libc = "0.2"

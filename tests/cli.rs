@@ -153,3 +153,17 @@ fn test_exits_when_unmounted() -> io::Result<()> {
     assert!(cli.child.wait()?.success());
     Ok(())
 }
+
+#[test]
+fn test_unmounts_when_terminated() -> io::Result<()> {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let mut cli = Cli::start(Some(&archive_with_file(b"hello")?))?;
+        assert!(cli.wait_for_mount()?);
+
+        cli.signal(signal)?;
+
+        assert!(cli.child.wait()?.success(), "failed on signal {signal}");
+        assert!(!cli.is_mounted()?, "signal {signal} left it mounted");
+    }
+    Ok(())
+}
