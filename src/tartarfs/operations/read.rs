@@ -1,8 +1,7 @@
 use crate::inode::Inode;
 use crate::tartarfs::item::{Content, Piece};
 use crate::TartarFS;
-use fuser::{ReplyData, Request};
-use libc::{EIO, EISDIR, ENOENT};
+use fuser::{Errno, FileHandle, LockOwner, OpenFlags, ReplyData, Request};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
@@ -11,18 +10,18 @@ use tracing::error;
 
 impl TartarFS {
     pub fn read_impl(
-        &mut self,
+        &self,
         _req: &Request,
         inode_number: u64,
-        _fh: u64,
-        offset: i64,
+        _fh: FileHandle,
+        offset: u64,
         size: u32,
-        _flags: i32,
-        _lock: Option<u64>,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
         let Some(item) = self.index.get(Inode(inode_number)) else {
-            return reply.error(ENOENT);
+            return reply.error(Errno::ENOENT);
         };
         let whole_file;
         let (file_size, pieces) = match &item.content {
@@ -35,16 +34,16 @@ impl TartarFS {
                 (*size, &whole_file[..])
             }
             Content::SparseFile { size, pieces } => (*size, &pieces[..]),
-            _ => return reply.error(EISDIR),
+            _ => return reply.error(Errno::EISDIR),
         };
 
-        let start = (offset as u64).min(file_size);
+        let start = offset.min(file_size);
         let end = file_size.min(start + u64::from(size));
         match read_pieces(&self.archive_file, pieces, start..end) {
             Ok(data) => reply.data(&data),
             Err(e) => {
                 error!("Failed to read inode {} at {}: {}", inode_number, start, e);
-                reply.error(EIO);
+                reply.error(Errno::EIO);
             }
         }
     }

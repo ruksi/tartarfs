@@ -4,10 +4,11 @@ mod operations;
 mod skipping_reader;
 
 use fuser::{
-    Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
+    AccessFlags, Config, Errno, FileHandle, Filesystem, INodeNo, LockOwner, MountOption, OpenFlags,
+    ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 use index::Index;
-use libc::ENOSYS;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::time::Duration;
@@ -31,39 +32,45 @@ impl TartarFS {
             index,
         })
     }
+
+    pub(crate) fn mount_config() -> Config {
+        let mut config = Config::default();
+        config.mount_options = vec![MountOption::FSName("tartarfs".into()), MountOption::RO];
+        config
+    }
 }
 
 impl Filesystem for TartarFS {
-    #[rustfmt::skip]
-    fn lookup( &mut self, req: &Request, parent_ino: u64, name: &std::ffi::OsStr, reply: ReplyEntry ) {
-        self.lookup_impl(req, parent_ino, name, reply);
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        self.lookup_impl(req, parent.0, name, reply);
     }
 
-    fn getattr(&mut self, req: &Request, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        self.getattr_impl(req, ino, fh, reply);
+    fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        self.getattr_impl(req, ino.0, fh, reply);
     }
 
-    fn readlink(&mut self, req: &Request, ino: u64, reply: ReplyData) {
-        self.readlink_impl(req, ino, reply);
+    fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
+        self.readlink_impl(req, ino.0, reply);
     }
 
     // the kernel takes this as a sign to never ask again, and to keep its cache between opens
-    fn open(&mut self, _req: &Request, _ino: u64, _flags: i32, reply: ReplyOpen) {
-        reply.error(ENOSYS);
+    #[rustfmt::skip]
+    fn open(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
+        reply.error(Errno::ENOSYS);
     }
 
     #[rustfmt::skip]
-    fn read(&mut self, req: &Request, ino: u64, fh: u64, offset: i64, size: u32, flags: i32, lock: Option<u64>, reply: ReplyData) {
-        self.read_impl(req, ino, fh, offset, size, flags, lock, reply);
+    fn read(&self, req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, size: u32, flags: OpenFlags, lock: Option<LockOwner>, reply: ReplyData) {
+        self.read_impl(req, ino.0, fh, offset, size, flags, lock, reply);
     }
 
     #[rustfmt::skip]
-    fn readdir(&mut self, req: &Request, ino: u64, fh: u64, offset: i64, reply: ReplyDirectory) {
-        self.readdir_impl(req, ino, fh, offset, reply);
+    fn readdir(&self, req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, reply: ReplyDirectory) {
+        self.readdir_impl(req, ino.0, fh, offset, reply);
     }
 
-    fn access(&mut self, req: &Request, ino: u64, mask: i32, reply: ReplyEmpty) {
-        self.access_impl(req, ino, mask, reply);
+    fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+        self.access_impl(req, ino.0, mask, reply);
     }
 }
 
@@ -139,6 +146,7 @@ mod tests {
 
         assert!(mounted_content == content, "content should be preserved");
         assert_eq!(fs::metadata(&mounted_path)?.blocks(), 1954);
+        assert_eq!(fs::metadata(&mounted_path)?.blksize(), 4096);
         Ok(())
     }
 

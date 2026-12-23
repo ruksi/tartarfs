@@ -1,5 +1,5 @@
 use crate::inode::Inode;
-use fuser::{FileAttr, FileType};
+use fuser::{FileAttr, FileType, INodeNo};
 use indexmap::IndexMap;
 use std::ffi::OsString;
 use std::fs::File;
@@ -131,7 +131,7 @@ impl ArchiveItem {
         };
 
         FileAttr {
-            ino: inode.0,
+            ino: INodeNo(inode.0),
             size,
             blocks: size.div_ceil(512),
             atime: self.atime,
@@ -144,7 +144,7 @@ impl ArchiveItem {
             uid: self.uid,
             gid: self.gid,
             rdev: device,
-            blksize: 512,
+            blksize: 4096,
             flags: 0,
         }
     }

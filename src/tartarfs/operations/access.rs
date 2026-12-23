@@ -1,22 +1,21 @@
 use crate::inode::Inode;
 use crate::TartarFS;
-use fuser::{ReplyEmpty, Request};
-use libc::ENOENT;
+use fuser::{AccessFlags, Errno, ReplyEmpty, Request};
 use tracing::debug;
 
 impl TartarFS {
     pub fn access_impl(
-        &mut self,
+        &self,
         _req: &Request,
         inode_number: u64,
-        _mask: i32,
+        _mask: AccessFlags,
         reply: ReplyEmpty,
     ) {
         debug!("access(inode={})", inode_number);
         if self.index.get(Inode(inode_number)).is_some() {
             reply.ok();
         } else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
         }
     }
 }

@@ -1,6 +1,6 @@
 use crate::TartarFS;
 use clap::Parser;
-use fuser::{MountOption, Session};
+use fuser::Session;
 use std::path::Path;
 use std::sync::mpsc;
 use std::{io, process, thread};
@@ -21,8 +21,6 @@ pub fn run(args: Args) -> io::Result<()> {
     std::fs::create_dir_all(mount_path)
         .map_err(|e| describe(e, format!("cannot mount at {}", args.mount_path)))?;
 
-    let options = vec![MountOption::FSName("tartarfs".into()), MountOption::RO];
-
     // listen before mounting, as a signal that nobody handles would leave the mount behind
     let (interrupt, interrupted) = mpsc::channel();
     let hangup_action = unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
@@ -35,7 +33,7 @@ pub fn run(args: Args) -> io::Result<()> {
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     }
 
-    let mut session = Session::new(filesystem, mount_path, &options)
+    let mut session = Session::new(filesystem, mount_path, &TartarFS::mount_config())
         .map_err(|e| describe(e, format!("cannot mount at {}", args.mount_path)))?;
     let mut unmounter = session.unmount_callable();
     thread::spawn(move || {

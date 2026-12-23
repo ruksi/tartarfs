@@ -8,7 +8,7 @@ file's contents as if it were a directory. Currently, it only supports read oper
 Dependencies:
 
 ```bash
-sudo apt install libfuse3-dev
+sudo apt install fuse3
 ```
 
 Usage:

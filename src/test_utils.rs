@@ -1,5 +1,5 @@
 use super::*;
-use fuser::{BackgroundSession, MountOption};
+use fuser::BackgroundSession;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -81,11 +81,7 @@ impl TestSetup {
         fs::create_dir_all(&mount_path)?;
 
         let filesystem = TartarFS::new(archive_path.to_string_lossy().to_string())?;
-        let session = fuser::spawn_mount2(
-            filesystem,
-            &mount_path,
-            &[MountOption::RO, MountOption::FSName("tartarfs".to_string())],
-        )?;
+        let session = fuser::spawn_mount(filesystem, &mount_path, &TartarFS::mount_config())?;
 
         Ok(Self {
             archive_path,
