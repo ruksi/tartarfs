@@ -72,7 +72,7 @@ fn test_add_files() -> io::Result<()> {
         (&long_name, vec![b'x'; 512]),
         (
             "numbers.bin",
-            (0..100_000u32).flat_map(u32::to_le_bytes).collect(),
+            (0..1_000_000u32).flat_map(u32::to_le_bytes).collect(),
         ),
     ];
     let mounted = TestSetup::writable(&padded_archive()?)?;
@@ -144,6 +144,29 @@ fn test_change_a_saved_file() -> io::Result<()> {
     assert_eq!(synced.as_deref(), Some("first"));
     let mounted = mounted.remount()?;
     mounted.assert_is_file("note.txt", None, Some("first second third"));
+    Ok(())
+}
+
+#[test]
+fn test_change_a_large_file() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("disk.img");
+    let mut expected = vec![b'a'; 700_000];
+    fs::write(&path, &expected)?;
+    let file = fs::OpenOptions::new().write(true).open(&path)?;
+
+    for (position, content) in [(700_000, b'b'), (2_500_000, b'c'), (0, b'd')] {
+        expected.resize(expected.len().max(position + 700_000), 0);
+        expected[position..position + 700_000].fill(content);
+        file.write_all_at(&[content; 700_000], position as u64)?;
+        assert!(fs::read(&path)? == expected, "different before saving");
+        file.sync_all()?;
+        assert!(fs::read(&path)? == expected, "different after saving");
+    }
+    drop(file);
+
+    let mounted = mounted.remount()?;
+    assert!(fs::read(mounted.mount_path.join("disk.img"))? == expected);
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use super::content::{Source, Staged, MEMORY_LIMIT};
 use super::{Additions, Item, State};
 use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
@@ -40,58 +41,48 @@ impl Additions {
 
     pub fn read(&self, inode: Inode, range: Range<u64>) -> Result<Vec<u8>, Errno> {
         loop {
-            let state = self.state();
-            let item = state.items.get(&inode).ok_or(Errno::ENOENT)?;
-            let location = item.location()?;
-            let size = location.end - location.start;
-            let (start, end) = (range.start.min(size), range.end.min(size));
-            if let Some(content) = &item.staged {
-                return Ok(content[start as usize..end as usize].to_vec());
-            }
-            drop(state);
-
-            let data = self.read_archive(location.start + start..location.start + end);
-            // another thread can have moved the file meanwhile
-            if self.state().saved_location(inode) == Some(location) {
-                return data;
+            let source = self.state().source(inode)?;
+            let (start, end) = (range.start.min(source.size()), range.end.min(source.size()));
+            let data = source.read(&self.archive_file, start..end);
+            // the archive can have something else there if the file was moved meanwhile
+            if source.staged.is_some() || self.state().has_source(inode, &source) {
+                return data.map_err(|e| {
+                    error!("Failed to read inode {} at {}: {}", inode.0, start, e);
+                    Errno::EIO
+                });
             }
         }
     }
 
     pub fn write(&self, inode: Inode, offset: u64, data: &[u8]) -> Result<(), Errno> {
+        let end = offset + data.len() as u64;
         loop {
             let mut state = self.changeable_state()?;
-            let item = state.file_mut(inode)?;
-            if let Some(content) = &mut item.staged {
-                let content = Arc::make_mut(content);
-                let start = offset as usize;
-                let end = start + data.len();
-                if content.len() < end {
-                    content.resize(end, 0);
-                }
-                content[start..end].copy_from_slice(data);
-                item.attributes.mark_written(content.len() as u64);
-                state.mark_changed(inode);
+            if let Some(Staged::InMemory(content)) = &mut state.file_mut(inode)?.staged
+                && end <= MEMORY_LIMIT
+            {
+                write_in_memory(Arc::make_mut(content), offset as usize, data);
+                state.mark_written(inode, end);
                 return Ok(());
             }
-
-            let location = item.location()?;
+            let source = state.source(inode)?;
             drop(state);
-            let content = self.read_archive(location.clone())?;
-            let mut state = self.changeable_state()?;
-            if state.saved_location(inode) == Some(location) {
-                state.file_mut(inode)?.staged = Some(Arc::new(content));
-            }
-        }
-    }
 
-    fn read_archive(&self, range: Range<u64>) -> Result<Vec<u8>, Errno> {
-        let mut data = vec![0; (range.end - range.start) as usize];
-        match self.archive_file.read_exact_at(&mut data, range.start) {
-            Ok(()) => Ok(data),
-            Err(e) => {
-                error!("Failed to read the archive at {}: {}", range.start, e);
-                Err(Errno::EIO)
+            // others can go on during the slow parts, so check afterwards what they did
+            let staged = match &source.staged {
+                Some(Staged::OnDisk(file)) => {
+                    file.write_all_at(data, offset)?;
+                    None
+                }
+                _ => Some(source.stage(&self.archive_file, &self.staging_directory, end)?),
+            };
+            let mut state = self.changeable_state()?;
+            if state.has_source(inode, &source) {
+                if staged.is_none() {
+                    state.mark_written(inode, end);
+                    return Ok(());
+                }
+                state.file_mut(inode)?.staged = staged;
             }
         }
     }
@@ -103,22 +94,35 @@ impl State {
         self.items.get_mut(&inode).ok_or(Errno::EPERM)
     }
 
-    /// Where the archive has the newest content of a file.
-    fn saved_location(&self, inode: Inode) -> Option<Range<u64>> {
-        let item = self.items.get(&inode)?;
-        match item.staged {
-            Some(_) => None,
-            None => item.location().ok(),
-        }
-    }
-}
-
-impl Item {
-    fn location(&self) -> Result<Range<u64>, Errno> {
-        match self.attributes.content {
-            Content::File { size, offset } => Ok(offset..offset + size),
+    pub fn source(&self, inode: Inode) -> Result<Source, Errno> {
+        let item = self.items.get(&inode).ok_or(Errno::ENOENT)?;
+        match item.attributes.content {
+            Content::File { size, offset } => Ok(Source {
+                staged: item.staged.clone(),
+                location: offset..offset + size,
+            }),
             Content::Directory(_) => Err(Errno::EISDIR),
             _ => Err(Errno::EINVAL),
         }
     }
+
+    fn has_source(&self, inode: Inode, source: &Source) -> bool {
+        self.source(inode)
+            .is_ok_and(|current| current.is_same_as(source))
+    }
+
+    fn mark_written(&mut self, inode: Inode, end: u64) {
+        if let Some(item) = self.items.get_mut(&inode) {
+            item.attributes.mark_written(end);
+        }
+        self.mark_changed(inode);
+    }
+}
+
+fn write_in_memory(content: &mut Vec<u8>, start: usize, data: &[u8]) {
+    let end = start + data.len();
+    if content.len() < end {
+        content.resize(end, 0);
+    }
+    content[start..end].copy_from_slice(data);
 }

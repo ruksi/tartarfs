@@ -42,12 +42,15 @@ impl TartarFS {
 
     /// Open an archive that programs can add items to.
     pub fn writable(archive_path: impl AsRef<Path>) -> io::Result<Self> {
-        let archive_file = File::options().read(true).write(true).open(archive_path)?;
+        let archive_path = archive_path.as_ref().canonicalize()?;
+        let directory = archive_path.parent().unwrap_or(Path::new("/"));
+        let archive_file = File::options().read(true).write(true).open(&archive_path)?;
         lock(archive_file.try_lock())?;
         let mut filesystem = Self::from_file(archive_file)?;
         filesystem.additions = Some(Additions::new(
             Arc::clone(&filesystem.archive_file),
             Arc::clone(&filesystem.index),
+            directory.to_owned(),
         )?);
         Ok(filesystem)
     }

@@ -124,10 +124,10 @@ impl ArchiveItem {
         })
     }
 
-    /// Note that a file has been written to.
-    pub fn mark_written(&mut self, new_size: u64) {
+    /// Note that a file has been written to, up to a position that can be past its end.
+    pub fn mark_written(&mut self, end: u64) {
         if let Content::File { size, .. } = &mut self.content {
-            *size = new_size;
+            *size = end.max(*size);
         }
         self.mtime = in_whole_seconds(SystemTime::now());
         self.ctime = self.mtime;

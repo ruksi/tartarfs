@@ -10,9 +10,9 @@ fuser = "=0.19.0"
 indexmap = "2.15"
 libc = "0.2"
 tar = "0.4"
+tempfile = "3.17"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "time"] }
 
 [dev-dependencies]
-tempfile = "3.17"
 walkdir = "2.5"

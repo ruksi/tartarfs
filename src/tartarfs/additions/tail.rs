@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
@@ -94,7 +95,18 @@ impl TailWriter<'_> {
         self.position
     }
 
-    /// Fill the last block, as every entry starts with a new one.
+    pub fn copy_from(&mut self, file: &File, range: Range<u64>) -> io::Result<()> {
+        self.flush()?;
+        let mut data = vec![0; BUFFER_SIZE];
+        for start in range.clone().step_by(BUFFER_SIZE) {
+            let count = (range.end - start).min(BUFFER_SIZE as u64) as usize;
+            file.read_exact_at(&mut data[..count], start)?;
+            self.write_all(&data[..count])?;
+        }
+        Ok(())
+    }
+
+    /// Fill the last block, as every entry starts at a new one.
     pub fn finish_block(&mut self) -> io::Result<()> {
         let missing = self.position.next_multiple_of(BLOCK_SIZE as u64) - self.position;
         self.write_all(&[0; BLOCK_SIZE][..missing as usize])

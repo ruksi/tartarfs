@@ -1,3 +1,4 @@
+mod content;
 mod entry;
 mod files;
 mod tail;
@@ -8,6 +9,7 @@ mod writer;
 use super::index::Index;
 use super::item::{ArchiveItem, Content};
 use crate::inode::Inode;
+use content::Staged;
 use fuser::{Errno, FileAttr, FileType};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -27,6 +29,7 @@ const NOT_POISONED: &str = "nothing panics while holding it";
 pub struct Additions {
     archive_file: Arc<File>,
     index: Arc<Index>,
+    staging_directory: PathBuf,
     directory_paths: HashMap<Inode, PathBuf>,
     state: RwLock<State>,
     requests: Sender<Request>,
@@ -47,8 +50,8 @@ struct Item {
     parent: Inode,
     name: OsString,
     attributes: ArchiveItem,
-    staged: Option<Arc<Vec<u8>>>, // the content of a file until the archive has it
-    writers: u32,                 // how many times a file is open for writing
+    staged: Option<Staged>,
+    writers: u32, // how many times a file is open for writing
     version: u64,
 }
 
@@ -60,11 +63,17 @@ struct AddedChildren {
 }
 
 impl Additions {
-    pub fn new(archive_file: Arc<File>, index: Arc<Index>) -> io::Result<Arc<Self>> {
+    /// Large files are staged in the directory, which should be on the disk of the archive.
+    pub fn new(
+        archive_file: Arc<File>,
+        index: Arc<Index>,
+        staging_directory: PathBuf,
+    ) -> io::Result<Arc<Self>> {
         let tail = Tail::new(Arc::clone(&archive_file), index.end())?;
         let (requests, received) = mpsc::channel();
         let additions = Arc::new(Additions {
             archive_file,
+            staging_directory,
             directory_paths: index.directory_paths(),
             state: RwLock::new(State {
                 items: HashMap::new(),

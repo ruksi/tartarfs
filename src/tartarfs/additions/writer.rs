@@ -1,3 +1,4 @@
+use super::content::Source;
 use super::entry::encode_header;
 use super::tail::Tail;
 use super::{Additions, State};
@@ -6,7 +7,6 @@ use crate::tartarfs::item::Content;
 use fuser::Errno;
 use std::io::{self, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, error};
 
@@ -37,7 +37,7 @@ struct Unsaved {
     inode: Inode,
     version: u64,
     header: Vec<u8>,
-    content: Option<Arc<Vec<u8>>>,
+    content: Option<Source>, // only files have one
 }
 
 impl Additions {
@@ -76,8 +76,7 @@ impl Additions {
                 archive.write_all(&unsaved.header)?;
                 offsets.push(archive.position());
                 if let Some(content) = &unsaved.content {
-                    archive.write_all(content)?;
-                    archive.finish_block()?;
+                    content.copy_to(archive, &self.archive_file)?;
                 }
             }
             Ok(())
@@ -103,7 +102,7 @@ impl Additions {
                     inode,
                     version: item.version,
                     header: encode_header(&self.path(&state, inode), &item.attributes)?,
-                    content: item.staged.clone(),
+                    content: state.source(inode).ok(),
                 })
             })
             .collect()
