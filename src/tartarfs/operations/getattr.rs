@@ -1,8 +1,8 @@
 use crate::inode::Inode;
+use crate::tartarfs::TIME_TO_LIVE;
 use crate::TartarFS;
 use fuser::{ReplyAttr, Request};
 use libc::ENOENT;
-use std::time::Duration;
 use tracing::debug;
 
 impl TartarFS {
@@ -18,7 +18,9 @@ impl TartarFS {
             return reply.error(ENOENT);
         };
 
-        let ttl = Duration::from_secs(1);
-        reply.attr(&ttl, &item.get_file_attributes(Inode(inode_number)));
+        reply.attr(
+            &TIME_TO_LIVE,
+            &item.get_file_attributes(Inode(inode_number)),
+        );
     }
 }

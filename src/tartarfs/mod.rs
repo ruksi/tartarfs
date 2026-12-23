@@ -10,7 +10,11 @@ use index::Index;
 use libc::ENOSYS;
 use std::fs::File;
 use std::io;
+use std::time::Duration;
 use tracing::info;
+
+/// How long the kernel can remember items, which don't change while the archive is mounted.
+const TIME_TO_LIVE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct TartarFS {
     archive_file: File,
