@@ -26,7 +26,7 @@ pub struct Unsaved {
     replaced: Vec<Location>,
     links: Vec<HardLink>,
     pub needs_new_entry: bool,
-    staged: Option<Staged>,
+    pub staged: Option<Staged>,
 }
 
 struct HardLink {
@@ -43,7 +43,7 @@ pub struct Written {
 
 impl State {
     /// Get an item to save, but only its new names if somebody is editing it.
-    pub fn unsaved_without_edits(&self, inode: Inode) -> Option<Unsaved> {
+    pub fn unsaved_without_edits(&mut self, inode: Inode) -> Option<Unsaved> {
         let unsaved = self.unsaved(inode)?;
         let before_edits = self.items.get(&inode)?.before_edits.clone();
         match before_edits.filter(|_| self.is_open_for_writing(inode)) {
@@ -56,7 +56,9 @@ impl State {
         }
     }
 
-    pub fn unsaved(&self, inode: Inode) -> Option<Unsaved> {
+    pub fn unsaved(&mut self, inode: Inode) -> Option<Unsaved> {
+        let staged = self.items.get_mut(&inode)?.staged.as_mut();
+        let staged = staged.map(Staged::start_saving);
         let item = self.items.get(&inode)?;
         let links = item.names.iter().skip(1).map(|name| {
             Some(HardLink {
@@ -74,7 +76,7 @@ impl State {
             replaced: item.replaced.clone(),
             links: links.collect::<Option<_>>()?,
             needs_new_entry: item.needs_new_entry,
-            staged: item.staged.clone(),
+            staged,
         })
     }
 }
@@ -218,14 +220,21 @@ impl Unsaved {
     }
 
     fn write_content(&self, writer: &mut EntryWriter, archive_file: &File) -> io::Result<()> {
-        match (&self.staged, &self.entry) {
-            (Some(Staged::InMemory(content)), _) => writer.write_all(content),
-            (Some(Staged::OnDisk(file)), _) => writer.copy_from(file, 0..self.size()),
-            (None, Some(entry)) if self.has_content() => {
-                writer.copy_from(archive_file, entry.content..entry.end)
+        let old_content = self.entry.as_ref().filter(|_| self.has_content());
+        let old_content = old_content.map(|entry| entry.content..entry.end);
+        let Some(staged) = &self.staged else {
+            return old_content.map_or(Ok(()), |range| writer.copy_from(archive_file, range));
+        };
+        for (part, is_edited) in staged.edited().split(0..self.size()) {
+            if is_edited {
+                staged.read_edited(part, |data, _| writer.write_all(data))?;
+            } else {
+                let content = old_content.as_ref().ok_or(io::ErrorKind::NotFound)?;
+                let part = content.start + part.start..content.start + part.end;
+                writer.copy_from(archive_file, part)?;
             }
-            _ => Ok(()),
         }
+        Ok(())
     }
 
     fn encode_link(&self, link: &HardLink, old_header: Option<&Header>) -> io::Result<Vec<u8>> {

@@ -101,9 +101,10 @@ impl Changes {
     /// Save the original files that have something else over them, before it can be deleted.
     fn save_detached(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
         let mut state = self.state_mut();
-        let detached = state.detached.iter();
+        let detached: Vec<_> = state.detached.iter().copied().collect();
         let batch: Vec<_> = detached
-            .filter_map(|inode| state.unsaved_without_edits(*inode))
+            .into_iter()
+            .filter_map(|inode| state.unsaved_without_edits(inode))
             .collect();
         if batch.is_empty() {
             return Ok(());
@@ -269,12 +270,12 @@ impl Changes {
         state.written = 0;
         let uncovered = mem::take(&mut state.uncovered);
         let deleted = mem::take(&mut state.deleted);
-        let unsaved = state.unsaved.iter();
-        let items = unsaved.filter_map(|inode| {
-            let is_ready = !state.is_open_for_writing(*inode) || round.includes_open_file(*inode);
+        let unsaved: Vec<_> = state.unsaved.iter().copied().collect();
+        let items = unsaved.into_iter().filter_map(|inode| {
+            let is_ready = !state.is_open_for_writing(inode) || round.includes_open_file(inode);
             match is_ready {
-                true => state.unsaved(*inode),
-                false if state.can_be_hidden(*inode) => state.unsaved_without_edits(*inode),
+                true => state.unsaved(inode),
+                false if state.can_be_hidden(inode) => state.unsaved_without_edits(inode),
                 false => None,
             }
         });
@@ -340,7 +341,13 @@ impl State {
                 item.staged = None;
                 None
             }
-            false => Some(saved.version.clone()),
+            false => {
+                let staged = item.staged.as_mut().filter(|_| saved.staged.is_some());
+                if let Some(staged) = staged {
+                    staged.finish_saving();
+                }
+                Some(saved.version.clone())
+            }
         };
 
         if item.names_version != saved.names_version {

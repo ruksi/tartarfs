@@ -2,6 +2,7 @@ mod changes;
 mod index;
 mod item;
 mod operations;
+mod ranges;
 mod skipping_reader;
 mod source;
 

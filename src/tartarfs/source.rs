@@ -1,4 +1,5 @@
 use super::item::{ArchiveItem, Content, Piece};
+use super::ranges::Ranges;
 use fuser::Errno;
 use std::fs::File;
 use std::io;
@@ -12,60 +13,92 @@ pub const MEMORY_LIMIT: u64 = 1024 * 1024;
 
 const COPY_SIZE: usize = 1024 * 1024;
 
-/// The content of a file that the archive doesn't have yet. When it changes, clones of it stay
-/// as they were only if it's in memory.
+/// The content of a file that has been edited, as long as the archive doesn't have it.
 #[derive(Clone)]
-pub enum Staged {
+pub struct Staged {
+    store: Store,
+    edited: Arc<Ranges>, // what the archive doesn't have
+    recent: Arc<Ranges>, // the part of it from after the last time that saving it started
+}
+
+/// Clones stay as they were when the content changes only if it's in memory.
+#[derive(Clone)]
+enum Store {
     InMemory(Arc<Vec<u8>>),
-    OnDisk(Arc<File>),
+    OnDisk(Arc<File>), // has only what has been edited
 }
 
 /// Where the content of a file was when somebody looked.
 pub struct Source {
     pub size: u64,
-    pub data: Data,
+    pub staged: Option<Staged>,
+    pub version: u64,
     pub move_count: u64, // tells apart what the archive has had at the same place
+    archived: Archived,
 }
 
-pub enum Data {
-    Staged(Staged),
-    Archived { offset: u64 },
-    ArchivedPieces(Arc<[Piece]>),
+enum Archived {
+    Whole { offset: u64 },
+    Pieces(Arc<[Piece]>),
+}
+
+/// A change to the content of a file.
+pub enum Edit<'a> {
+    Write { offset: u64, data: &'a [u8] },
+    Resize { size: u64 },
 }
 
 impl Source {
-    pub fn new(item: &ArchiveItem, staged: Option<Staged>) -> Result<Self, Errno> {
+    pub fn new(item: &ArchiveItem) -> Result<Self, Errno> {
         let (size, archived) = match &item.content {
-            Content::File { size, offset } => (*size, Data::Archived { offset: *offset }),
-            Content::SparseFile { size, pieces } => {
-                (*size, Data::ArchivedPieces(Arc::clone(pieces)))
-            }
+            Content::File { size, offset } => (*size, Archived::Whole { offset: *offset }),
+            Content::SparseFile { size, pieces } => (*size, Archived::Pieces(Arc::clone(pieces))),
             Content::Directory(_) => return Err(Errno::EISDIR),
             _ => return Err(Errno::EINVAL),
         };
         Ok(Source {
             size,
-            data: staged.map_or(archived, Data::Staged),
+            staged: None,
+            version: 0,
             move_count: 0,
+            archived,
         })
     }
 
     /// Read as much of a range as there is.
     pub fn read(&self, archive_file: &File, range: Range<u64>) -> io::Result<Vec<u8>> {
         let range = range.start.min(self.size)..range.end.min(self.size);
-        match &self.data {
-            Data::Staged(Staged::InMemory(content)) => {
+        let Some(staged) = &self.staged else {
+            return self.archived.read(archive_file, range);
+        };
+        match &staged.store {
+            Store::InMemory(content) => {
                 Ok(content[range.start as usize..range.end as usize].to_vec())
             }
-            Data::Staged(Staged::OnDisk(file)) => read_range(file, range),
-            Data::Archived { offset } => {
-                read_range(archive_file, offset + range.start..offset + range.end)
+            Store::OnDisk(file) => {
+                let mut data = Vec::with_capacity((range.end - range.start) as usize);
+                for (part, is_edited) in staged.edited.split(range) {
+                    data.extend(match is_edited {
+                        true => read_with_zeros(file, part)?,
+                        false => self.archived.read(archive_file, part)?,
+                    });
+                }
+                Ok(data)
             }
-            Data::ArchivedPieces(pieces) => read_pieces(archive_file, pieces, range),
         }
     }
 
-    /// Copy the content to where it can be edited, as far as the new size goes.
+    /// Whether an edit can go to what is staged already, without changing what others see of it.
+    pub fn can_share(&self, edit: &Edit) -> bool {
+        let new_size = edit.new_size(self.size);
+        match self.staged.as_ref().map(|staged| &staged.store) {
+            Some(Store::InMemory(_)) => new_size <= MEMORY_LIMIT,
+            Some(Store::OnDisk(_)) => new_size >= self.size,
+            None => false,
+        }
+    }
+
+    /// Copy what is needed of the content to where it can be edited, as far as the new size goes.
     pub fn stage(
         &self,
         archive_file: &File,
@@ -73,39 +106,167 @@ impl Source {
         new_size: u64,
     ) -> io::Result<Staged> {
         let size = self.size.min(new_size);
+        let mut staged = match (&self.staged, &self.archived) {
+            (Some(staged), _) => staged.clone(),
+            (None, archived) => {
+                let mut edited = Ranges::default();
+                if let Archived::Pieces(_) = archived {
+                    edited.add(0..size); // since new entries have all of it
+                }
+                Staged {
+                    store: Store::InMemory(Arc::default()),
+                    recent: Arc::new(edited.clone()),
+                    edited: Arc::new(edited),
+                }
+            }
+        };
+        Arc::make_mut(&mut staged.edited).cut(size);
+        Arc::make_mut(&mut staged.recent).cut(size);
         if new_size <= MEMORY_LIMIT {
-            let content = self.read(archive_file, 0..size)?;
-            return Ok(Staged::InMemory(Arc::new(content)));
+            staged.store = Store::InMemory(Arc::new(self.read(archive_file, 0..size)?));
+            return Ok(staged);
         }
 
         // without a name, so that it goes away with the program
         let file = tempfile::tempfile_in(directory).or_else(|_| tempfile::tempfile())?;
-        for start in (0..size).step_by(COPY_SIZE) {
-            let end = size.min(start + COPY_SIZE as u64);
-            file.write_all_at(&self.read(archive_file, start..end)?, start)?;
+        for range in staged.edited.iter() {
+            for start in range.clone().step_by(COPY_SIZE) {
+                let end = range.end.min(start + COPY_SIZE as u64);
+                file.write_all_at(&self.read(archive_file, start..end)?, start)?;
+            }
         }
-        Ok(Staged::OnDisk(Arc::new(file)))
+        staged.store = Store::OnDisk(Arc::new(file));
+        Ok(staged)
     }
 
+    /// Whether nothing has happened to the file between two looks at it.
     pub fn is_same_as(&self, other: &Self) -> bool {
-        use Staged::{InMemory, OnDisk};
-        match (&self.data, &other.data) {
-            (Data::Archived { offset: one }, Data::Archived { offset: another }) => {
-                one == another && self.size == other.size && self.move_count == other.move_count
-            }
-            (Data::ArchivedPieces(one), Data::ArchivedPieces(another)) => Arc::ptr_eq(one, another),
-            (Data::Staged(InMemory(one)), Data::Staged(InMemory(another))) => {
-                Arc::ptr_eq(one, another)
-            }
-            (Data::Staged(OnDisk(one)), Data::Staged(OnDisk(another))) => Arc::ptr_eq(one, another),
+        self.version == other.version && self.move_count == other.move_count
+    }
+
+    /// Whether the content is still staged where a copy of it is.
+    pub fn has_file_of(&self, copy: &Staged) -> bool {
+        match (
+            self.staged.as_ref().map(|staged| &staged.store),
+            &copy.store,
+        ) {
+            (Some(Store::OnDisk(one)), Store::OnDisk(another)) => Arc::ptr_eq(one, another),
             _ => false,
         }
     }
 }
 
-fn read_range(file: &File, range: Range<u64>) -> io::Result<Vec<u8>> {
+impl Archived {
+    fn read(&self, archive_file: &File, range: Range<u64>) -> io::Result<Vec<u8>> {
+        match self {
+            Archived::Whole { offset } => {
+                let mut data = vec![0; (range.end - range.start) as usize];
+                archive_file.read_exact_at(&mut data, offset + range.start)?;
+                Ok(data)
+            }
+            Archived::Pieces(pieces) => read_pieces(archive_file, pieces, range),
+        }
+    }
+}
+
+impl Staged {
+    pub fn is_in_memory(&self) -> bool {
+        matches!(self.store, Store::InMemory(_))
+    }
+
+    /// Put the data of an edit in its place. It isn't a part of the content before it's recorded.
+    pub fn write(&mut self, edit: &Edit) -> io::Result<()> {
+        match (&mut self.store, edit) {
+            (Store::InMemory(content), Edit::Write { offset, data }) => {
+                let content = Arc::make_mut(content);
+                let start = *offset as usize;
+                let end = start + data.len();
+                if content.len() < end {
+                    content.resize(end, 0);
+                }
+                content[start..end].copy_from_slice(data);
+                Ok(())
+            }
+            (Store::InMemory(content), Edit::Resize { size }) => {
+                Arc::make_mut(content).resize(*size as usize, 0);
+                Ok(())
+            }
+            (Store::OnDisk(file), Edit::Write { offset, data }) => file.write_all_at(data, *offset),
+            (Store::OnDisk(_), Edit::Resize { .. }) => Ok(()), // reading past the end gives zeros
+        }
+    }
+
+    pub fn record(&mut self, edit: &Edit, old_size: u64) {
+        for ranges in [&mut self.edited, &mut self.recent] {
+            let ranges = Arc::make_mut(ranges);
+            ranges.cut(edit.new_size(old_size));
+            ranges.add(edit.range(old_size));
+        }
+    }
+
+    /// Get a copy to save, and note what is edited from now on.
+    pub fn start_saving(&mut self) -> Self {
+        self.recent = Arc::default();
+        self.clone()
+    }
+
+    /// Note that the archive has the last copy.
+    pub fn finish_saving(&mut self) {
+        self.edited = Arc::clone(&self.recent);
+    }
+
+    pub fn edited(&self) -> &Ranges {
+        &self.edited
+    }
+
+    /// Go through a range that has been edited.
+    pub fn read_edited(
+        &self,
+        range: Range<u64>,
+        mut write: impl FnMut(&[u8], u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match &self.store {
+            Store::InMemory(content) => write(
+                &content[range.start as usize..range.end as usize],
+                range.start,
+            ),
+            Store::OnDisk(file) => range.clone().step_by(COPY_SIZE).try_for_each(|start| {
+                let end = range.end.min(start + COPY_SIZE as u64);
+                write(&read_with_zeros(file, start..end)?, start)
+            }),
+        }
+    }
+}
+
+impl Edit<'_> {
+    pub fn new_size(&self, old_size: u64) -> u64 {
+        match self {
+            Edit::Write { offset, data } => old_size.max(offset + data.len() as u64),
+            Edit::Resize { size } => *size,
+        }
+    }
+
+    /// What it changes, with everything between the old end and the new one.
+    fn range(&self, old_size: u64) -> Range<u64> {
+        match self {
+            Edit::Write { offset, data } => old_size.min(*offset)..offset + data.len() as u64,
+            Edit::Resize { size } => old_size.min(*size)..*size,
+        }
+    }
+}
+
+/// Read a range of a file as if it went on with zeros after its end.
+fn read_with_zeros(file: &File, range: Range<u64>) -> io::Result<Vec<u8>> {
     let mut data = vec![0; (range.end - range.start) as usize];
-    file.read_exact_at(&mut data, range.start)?;
+    let mut count = 0;
+    while count < data.len() {
+        match file.read_at(&mut data[count..], range.start + count as u64) {
+            Ok(0) => break,
+            Ok(more) => count += more,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(data)
 }
 

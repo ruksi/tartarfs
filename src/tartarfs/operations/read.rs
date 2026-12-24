@@ -31,10 +31,11 @@ impl TartarFS {
 
     fn read_original(&self, inode: Inode, range: Range<u64>) -> Result<Vec<u8>, Errno> {
         let item = self.index.get(inode).ok_or(Errno::ENOENT)?;
-        let source = Source::new(item, None)?;
-        source.read(&self.archive_file, range).map_err(|e| {
-            error!("Failed to read inode {}: {}", inode.0, e);
-            Errno::EIO
-        })
+        Source::new(item)?
+            .read(&self.archive_file, range)
+            .map_err(|e| {
+                error!("Failed to read inode {}: {}", inode.0, e);
+                Errno::EIO
+            })
     }
 }

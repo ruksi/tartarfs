@@ -2,14 +2,11 @@ use super::state::State;
 use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
-use crate::tartarfs::source::{Data, Source, Staged, MEMORY_LIMIT};
+use crate::tartarfs::source::{Edit, Source, Staged};
 use fuser::{Errno, FileAttr};
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
-use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
-use std::sync::Arc;
 use tracing::error;
 
 impl Changes {
@@ -51,8 +48,7 @@ impl Changes {
             let source = self.state().source(inode)?;
             let data = source.read(&self.archive_file, range.clone());
             // the archive can have something else there if the file was moved meanwhile
-            let is_staged = matches!(source.data, Data::Staged(_));
-            if is_staged || self.state().has_source(inode, &source) {
+            if self.state().source(inode)?.move_count == source.move_count {
                 return data.map_err(|e| {
                     error!("Failed to read inode {}: {}", inode.0, e);
                     Errno::EIO
@@ -88,92 +84,65 @@ impl Changes {
     fn edit(&self, inode: Inode, edit: Edit) -> Result<(), Errno> {
         loop {
             let mut state = self.changeable_state()?;
-            let source = state.source(inode)?;
-            let new_size = edit.new_size(source.size);
-            if let Data::Staged(Staged::InMemory(_)) = source.data
-                && new_size <= MEMORY_LIMIT
-            {
+            let mut source = state.source(inode)?;
+            let is_shared = source.can_share(&edit);
+            if is_shared && source.staged.as_ref().is_some_and(Staged::is_in_memory) {
                 drop(source); // otherwise the content would be copied
                 let item = state.items.get_mut(&inode).ok_or(Errno::ENOENT)?;
                 if let Some(staged) = &mut item.staged {
-                    edit.apply(staged)?;
+                    staged.write(&edit)?;
                 }
-                self.mark_edited(&mut state, inode, &edit);
+                self.record_edit(&mut state, inode, &edit);
                 return Ok(());
             }
             drop(state);
 
             // others can go on during the slow part, so check afterwards what they did
-            let mut staged = match &source.data {
-                Data::Staged(staged @ Staged::OnDisk(_)) if new_size >= source.size => {
-                    staged.clone()
-                }
-                _ => source.stage(&self.archive_file, &self.staging_directory, new_size)?,
+            let new_size = edit.new_size(source.size);
+            let shared = source.staged.take_if(|_| is_shared);
+            let staged = match &shared {
+                Some(staged) => Ok(staged.clone()),
+                None => source.stage(&self.archive_file, &self.staging_directory, new_size),
             };
-            edit.apply(&mut staged)?;
+            let written = staged.and_then(|mut staged| staged.write(&edit).map(|()| staged));
             let mut state = self.changeable_state()?;
-            if state.has_source(inode, &source) {
+            let current = state.source(inode)?;
+            let is_same = match &shared {
+                Some(shared) => current.can_share(&edit) && current.has_file_of(shared),
+                None => current.is_same_as(&source),
+            };
+            drop(current);
+            if is_same {
+                let staged = written?;
                 let item = state.item_mut(inode).ok_or(Errno::ENOENT)?;
                 if item.staged.is_none() {
                     item.before_edits = Some(item.current_version());
                 }
-                item.staged = Some(staged);
-                self.mark_edited(&mut state, inode, &edit);
+                if shared.is_none() {
+                    item.staged = Some(staged);
+                }
+                self.record_edit(&mut state, inode, &edit);
                 return Ok(());
             }
         }
     }
 
-    fn mark_edited(&self, state: &mut State, inode: Inode, edit: &Edit) {
+    fn record_edit(&self, state: &mut State, inode: Inode, edit: &Edit) {
         if let Some(item) = state.items.get_mut(&inode)
             && let Content::File { size, .. } | Content::SparseFile { size, .. } =
                 item.attributes.content
         {
             item.attributes.mark_written(edit.new_size(size));
             item.content_version += 1;
+            if let Some(staged) = &mut item.staged {
+                staged.record(edit, size);
+            }
         }
         if let Edit::Write { data, .. } = edit {
             state.written += data.len() as u64;
         }
         state.mark_changed(inode);
         self.save_soon(state);
-    }
-}
-
-enum Edit<'a> {
-    Write { offset: u64, data: &'a [u8] },
-    Resize { size: u64 },
-}
-
-impl Edit<'_> {
-    fn new_size(&self, old_size: u64) -> u64 {
-        match self {
-            Edit::Write { offset, data } => old_size.max(offset + data.len() as u64),
-            Edit::Resize { size } => *size,
-        }
-    }
-
-    fn apply(&self, staged: &mut Staged) -> io::Result<()> {
-        match (staged, self) {
-            (Staged::InMemory(content), Edit::Write { offset, data }) => {
-                let content = Arc::make_mut(content);
-                let start = *offset as usize;
-                let end = start + data.len();
-                if content.len() < end {
-                    content.resize(end, 0);
-                }
-                content[start..end].copy_from_slice(data);
-                Ok(())
-            }
-            (Staged::InMemory(content), Edit::Resize { size }) => {
-                Arc::make_mut(content).resize(*size as usize, 0);
-                Ok(())
-            }
-            (Staged::OnDisk(file), Edit::Write { offset, data }) => {
-                file.write_all_at(data, *offset)
-            }
-            (Staged::OnDisk(file), Edit::Resize { size }) => file.set_len(*size),
-        }
     }
 }
 
@@ -199,18 +168,13 @@ impl State {
         handles.is_some_and(|handles| handles.for_writing > 0)
     }
 
-    pub fn source(&self, inode: Inode) -> Result<Source, Errno> {
-        let item = self.items.get(&inode);
-        let staged = item.and_then(|item| item.staged.clone());
-        let source = Source::new(self.attributes(inode).ok_or(Errno::ENOENT)?, staged)?;
-        Ok(Source {
-            move_count: item.map_or(0, |item| item.move_count),
-            ..source
-        })
-    }
-
-    fn has_source(&self, inode: Inode, source: &Source) -> bool {
-        self.source(inode)
-            .is_ok_and(|current| current.is_same_as(source))
+    fn source(&self, inode: Inode) -> Result<Source, Errno> {
+        let mut source = Source::new(self.attributes(inode).ok_or(Errno::ENOENT)?)?;
+        if let Some(item) = self.items.get(&inode) {
+            source.staged = item.staged.clone();
+            source.version = item.content_version;
+            source.move_count = item.move_count;
+        }
+        Ok(source)
     }
 }
