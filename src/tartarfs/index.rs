@@ -46,6 +46,7 @@ pub struct Index {
     leftovers: Vec<Location>,
     comments: Vec<Range<u64>>, // entries that are about the whole archive
     half_erased: Vec<Location>,
+    path_start: Option<&'static str>,
     end: u64,
 }
 
@@ -63,6 +64,7 @@ impl Index {
             leftovers: Vec::new(),
             comments: Vec::new(),
             half_erased: Vec::new(),
+            path_start: None,
             end: 0,
         };
         let mut archive = Archive::new(SkippingReader::new(archive_file));
@@ -111,6 +113,12 @@ impl Index {
 
     pub fn comments(&self) -> &[Range<u64>] {
         &self.comments
+    }
+
+    /// What paths start with, going by the first one. It's `./` in archives of a whole directory.
+    pub fn path_start(&self) -> &'static str {
+        let has_root = self.entry(ROOT).is_some();
+        self.path_start.unwrap_or(if has_root { "./" } else { "" })
     }
 
     /// Where erasing entries was interrupted.
@@ -202,6 +210,10 @@ impl Index {
             self.set_entry(ROOT, location);
             return Ok(());
         };
+        self.path_start.get_or_insert(match path.starts_with(".") {
+            true => "./",
+            false => "",
+        });
 
         let mut parent = ROOT;
         for ancestor in ancestors {

@@ -74,6 +74,12 @@ impl Original {
         self.index.hidden_entries(inode)
     }
 
+    /// What every path in the archive starts with. GNU tar can't tell that an item is in a directory
+    /// if only one of them has it.
+    pub fn path_start(&self) -> &'static str {
+        self.index.path_start()
+    }
+
     pub fn delete(&mut self, inode: Inode) {
         if self.index.get(inode).is_some() {
             self.deleted.insert(inode);

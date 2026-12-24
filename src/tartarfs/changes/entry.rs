@@ -3,13 +3,15 @@ use crate::tartarfs::item::{ArchiveItem, Content};
 use fuser::FileType;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use tar::{Builder, Entry, EntryType, Header};
+use tar::{Entry, EntryType, Header};
 
 pub const BLOCK_SIZE: usize = 512;
 
 /// The largest that every version of libarchive reads.
 pub const MAX_COMMENT_SIZE: u64 = 1024 * 1024;
+
+/// What GNU tar calls the entries for long names.
+const LONG_NAME: &[u8] = b"././@LongLink";
 
 /// The header of a volume label, which programs skip whatever its content is. Python and 7-Zip
 /// don't, so it's only for the time that writing a comment takes.
@@ -33,7 +35,7 @@ pub fn encode_comment(size: u64) -> io::Result<Vec<u8>> {
 /// An entry that has no effect anywhere before another one, which is extracted over it. There's
 /// none for some types, as Python can't extract them over anything.
 pub fn encode_older_version(entry: &Entry<impl Read>) -> Option<Vec<u8>> {
-    let mut header = match entry.header().entry_type() {
+    let header = match entry.header().entry_type() {
         EntryType::Regular | EntryType::GNUSparse | EntryType::Symlink | EntryType::Link => {
             let mut header = Header::new_gnu();
             header.set_mode(0o600);
@@ -47,10 +49,7 @@ pub fn encode_older_version(entry: &Entry<impl Read>) -> Option<Vec<u8>> {
         }
         _ => return None,
     };
-    let mut archive = Builder::new(Vec::new());
-    let result = archive.append_data(&mut header, entry.path().ok()?, io::empty());
-    result.ok()?; // some paths can't be written
-    Some(archive.get_ref().clone())
+    Some(encode_entry(header, &entry.path_bytes(), b""))
 }
 
 fn skipped_header(entry_type: EntryType, name: &str, entry_size: u64) -> io::Result<Header> {
@@ -69,7 +68,7 @@ fn skipped_header(entry_type: EntryType, name: &str, entry_size: u64) -> io::Res
 /// The blocks that come before the content of an entry, of which there are more when its path is
 /// long.
 pub fn encode_header(
-    path: &Path,
+    mut path: Vec<u8>,
     item: &ArchiveItem,
     old_header: Option<&Header>,
 ) -> io::Result<Vec<u8>> {
@@ -80,30 +79,25 @@ pub fn encode_header(
     };
     set_attributes(&mut header, item, old_header);
 
-    let mut archive = Builder::new(Vec::new());
+    let mut link_target = &b""[..];
+    if !matches!(item.content, Content::SparseFile { .. }) {
+        header.set_size(0);
+    }
     match &item.content {
         Content::Directory(_) => {
             header.set_entry_type(EntryType::Directory);
-            header.set_size(0);
-            let path = match path.as_os_str().is_empty() {
-                true => PathBuf::from("./"),
-                false => path.join(""), // ends with a slash
-            };
-            archive.append_data(&mut header, path, io::empty())?;
+            if path.is_empty() {
+                path.push(b'.');
+            }
+            if !path.ends_with(b"/") {
+                path.push(b'/');
+            }
         }
-        Content::File { size, .. } => {
-            header.set_size(*size);
-            archive.append_data(&mut header, path, io::empty())?;
-        }
-        Content::SparseFile { .. } => archive.append_data(&mut header, path, io::empty())?,
+        Content::File { size, .. } => header.set_size(*size),
+        Content::SparseFile { .. } => {}
         Content::Symlink { target } => {
             header.set_entry_type(EntryType::Symlink);
-            header.set_size(0);
-            // only this one keeps short targets as they are, but it has no room for long ones
-            match header.set_link_name_literal(target.as_bytes()) {
-                Ok(()) => archive.append_data(&mut header, path, io::empty())?,
-                Err(_) => archive.append_link(&mut header, path, target)?,
-            }
+            link_target = target.as_bytes();
         }
         Content::Special { file_type, device } => {
             header.set_entry_type(match file_type {
@@ -111,29 +105,59 @@ pub fn encode_header(
                 FileType::BlockDevice => EntryType::Block,
                 _ => EntryType::Fifo,
             });
-            header.set_size(0);
             header.set_device_major(libc::major((*device).into()))?;
             header.set_device_minor(libc::minor((*device).into()))?;
-            archive.append_data(&mut header, path, io::empty())?;
         }
     }
-    Ok(archive.get_ref().clone())
+    Ok(encode_entry(header, &path, link_target))
 }
 
 /// An entry for another name of a file that comes earlier in the archive.
 pub fn encode_hard_link(
-    path: &Path,
-    target: &Path,
+    path: &[u8],
+    target: &[u8],
     item: &ArchiveItem,
     old_header: Option<&Header>,
-) -> io::Result<Vec<u8>> {
+) -> Vec<u8> {
     let mut header = Header::new_gnu();
     set_attributes(&mut header, item, old_header); // Python sets them again for every link
     header.set_entry_type(EntryType::Link);
     header.set_size(0);
-    let mut archive = Builder::new(Vec::new());
-    archive.append_link(&mut header, path, target)?;
-    Ok(archive.get_ref().clone())
+    encode_entry(header, path, target)
+}
+
+/// The tar crate would change some paths and targets, like leaving out a `./` at the start.
+fn encode_entry(mut header: Header, path: &[u8], link_target: &[u8]) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    let old = header.as_old_mut();
+    set_name(&mut encoded, &mut old.name, path, EntryType::GNULongName);
+    let target_type = EntryType::GNULongLink;
+    set_name(&mut encoded, &mut old.linkname, link_target, target_type);
+    header.set_cksum();
+    encoded.extend_from_slice(header.as_bytes());
+    encoded
+}
+
+/// Put a name in the field of a header, or in an entry of its own if that's too short.
+fn set_name(encoded: &mut Vec<u8>, field: &mut [u8; 100], name: &[u8], long_type: EntryType) {
+    if name.len() > field.len() {
+        let mut header = Header::new_gnu();
+        header.as_old_mut().name[..LONG_NAME.len()].copy_from_slice(LONG_NAME);
+        header.set_entry_type(long_type);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_size(name.len() as u64 + 1);
+        header.set_cksum();
+        encoded.extend_from_slice(header.as_bytes());
+        encoded.extend_from_slice(name);
+        encoded.push(0);
+        encoded.resize(encoded.len().next_multiple_of(BLOCK_SIZE), 0);
+    }
+    let length = name.len().min(field.len());
+    field.fill(0);
+    field[..length].copy_from_slice(&name[..length]);
 }
 
 fn set_attributes(header: &mut Header, item: &ArchiveItem, old_header: Option<&Header>) {

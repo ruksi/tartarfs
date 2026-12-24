@@ -12,8 +12,9 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::iter;
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tar::Header;
 
 /// An item as it was when saving it started.
@@ -22,6 +23,7 @@ pub struct Unsaved {
     pub version: Version,
     pub names_version: u64,
     pub path: PathBuf,
+    path_start: &'static str,
     pub entry: Option<Location>, // the version that the archive has
     hidden: Vec<Location>,
     hidden_above: u64, // where the last older version of a directory that it's in ends
@@ -74,6 +76,7 @@ impl State {
             version: item.current_version(),
             names_version: item.names_version,
             path: self.path(inode)?,
+            path_start: self.original.path_start(),
             entry: item.entry.clone(),
             hidden: item.hidden.clone(),
             hidden_above: self.end_of_hidden_above(item),
@@ -128,7 +131,7 @@ impl Unsaved {
             return Ok(false);
         }
         let old_header = self.old_header(archive_file)?;
-        let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
+        let header = self.encode_header(old_header.as_ref())?;
         if !archive.can_replace_header(entry, &header)? {
             return Ok(false);
         }
@@ -160,7 +163,7 @@ impl Unsaved {
             return Ok(false);
         }
         let old_header = self.old_header(archive_file)?;
-        let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
+        let header = self.encode_header(old_header.as_ref())?;
         if !self.fits_in(entry) || !archive.can_replace_header(entry, &header)? {
             return Ok(false);
         }
@@ -188,11 +191,11 @@ impl Unsaved {
         };
 
         let old_header = self.old_header(archive_file)?;
-        let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
+        let header = self.encode_header(old_header.as_ref())?;
         let mut is_replaced = archive.replace_header(entry, &header)?;
         for link in &self.links {
             if let Some(entry) = link.entry.as_ref().filter(|_| is_replaced) {
-                let header = self.encode_link(link, old_header.as_ref())?;
+                let header = self.encode_link(link, old_header.as_ref());
                 is_replaced = archive.replace_header(entry, &header)?;
             }
         }
@@ -224,11 +227,11 @@ impl Unsaved {
         let old_header = self.old_header(archive_file)?;
         let mut size = 0;
         if self.needs_new_entry {
-            let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
+            let header = self.encode_header(old_header.as_ref())?;
             size += header.len() as u64 + self.content_size().next_multiple_of(BLOCK_SIZE as u64);
         }
         for link in self.links.iter().filter(|link| self.needs_new_link(link)) {
-            size += self.encode_link(link, old_header.as_ref())?.len() as u64;
+            size += self.encode_link(link, old_header.as_ref()).len() as u64;
         }
         Ok(gaps.take(size, first_place))
     }
@@ -274,7 +277,7 @@ impl Unsaved {
         let old_header = self.old_header(archive_file)?;
         let mut content = None;
         if self.needs_new_entry {
-            let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
+            let header = self.encode_header(old_header.as_ref())?;
             let start = writer.position();
             writer.write_all(&header)?;
             let content_start = writer.position();
@@ -295,7 +298,7 @@ impl Unsaved {
                 continue;
             }
             let start = writer.position();
-            writer.write_all(&self.encode_link(link, old_header.as_ref())?)?;
+            writer.write_all(&self.encode_link(link, old_header.as_ref()))?;
             let end = writer.position();
             links.push(Some(Location {
                 start,
@@ -325,8 +328,19 @@ impl Unsaved {
         Ok(())
     }
 
-    fn encode_link(&self, link: &HardLink, old_header: Option<&Header>) -> io::Result<Vec<u8>> {
-        encode_hard_link(&link.path, &self.path, &self.version.attributes, old_header)
+    fn encode_link(&self, link: &HardLink, old_header: Option<&Header>) -> Vec<u8> {
+        let (path, target) = (self.archived(&link.path), self.archived(&self.path));
+        encode_hard_link(&path, &target, &self.version.attributes, old_header)
+    }
+
+    fn encode_header(&self, old_header: Option<&Header>) -> io::Result<Vec<u8>> {
+        let path = self.archived(&self.path);
+        encode_header(path, &self.version.attributes, old_header)
+    }
+
+    /// A path as the archive has it.
+    fn archived(&self, path: &Path) -> Vec<u8> {
+        [self.path_start.as_bytes(), path.as_os_str().as_bytes()].concat()
     }
 
     fn old_header(&self, archive_file: &File) -> io::Result<Option<Header>> {

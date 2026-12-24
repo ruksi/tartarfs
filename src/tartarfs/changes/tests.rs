@@ -505,38 +505,43 @@ fn test_add_to_original_directories() -> io::Result<()> {
         symlink("../two", directory.join("link"))?;
         fs::File::open(&directory)?.set_modified(old)?;
     }
-    fs::set_permissions(
-        source_dir.path().join("one"),
-        PermissionsExt::from_mode(0o555),
-    )?;
-    let last = ["three/link", "--no-recursion", "three"];
-    let archived = [&["three/note.txt", "one", "two"], &last[..]].concat();
-    let mounted = TestSetup::from_gnu_tar(source_dir.path(), &archived)?;
-    fs::set_permissions(
-        source_dir.path().join("one"),
-        PermissionsExt::from_mode(0o755),
-    )?;
-    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
 
-    fs::write(mounted.mount_path.join("one/new.txt"), "new")?;
+    // GNU tar tells what is in a directory by how the names start
+    for start in ["", "./"] {
+        fs::set_permissions(
+            source_dir.path().join("one"),
+            PermissionsExt::from_mode(0o555),
+        )?;
+        let names = ["three/note.txt", "one", "two", "three/link", "three"];
+        let [first, second, third, fourth, last] = names.map(|name| format!("{start}{name}"));
+        let archived = [&first, &second, &third, &fourth, "--no-recursion", &last];
+        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &archived)?;
+        fs::set_permissions(
+            source_dir.path().join("one"),
+            PermissionsExt::from_mode(0o755),
+        )?;
+        let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
 
-    let modified = |name| fs::metadata(mounted.mount_path.join(name))?.modified();
-    assert!(modified("one")? > old);
-    assert_eq!(modified("two")?, old);
-    assert_eq!(modified("three")?, old);
-    let mounted = mounted.remount()?;
-    let extracted = mounted.extract()?;
-    assert_eq!(fs::read(extracted.path().join("one/new.txt"))?, b"new");
-    for name in ["one", "two", "three"] {
-        let expected = fs::metadata(mounted.mount_path.join(name))?;
-        let actual = fs::metadata(extracted.path().join(name))?;
-        assert_eq!(actual.modified()?, expected.modified()?, "{name}");
-        assert_eq!(actual.mode(), expected.mode(), "{name}");
+        fs::write(mounted.mount_path.join("one/new.txt"), "new")?;
+
+        let modified = |name| fs::metadata(mounted.mount_path.join(name))?.modified();
+        assert!(modified("one")? > old);
+        assert_eq!(modified("two")?, old);
+        assert_eq!(modified("three")?, old);
+        let mounted = mounted.remount()?;
+        let extracted = mounted.extract()?;
+        assert_eq!(fs::read(extracted.path().join("one/new.txt"))?, b"new");
+        for name in ["one", "two", "three"] {
+            let expected = fs::metadata(mounted.mount_path.join(name))?;
+            let actual = fs::metadata(extracted.path().join(name))?;
+            assert_eq!(actual.modified()?, expected.modified()?, "{start}{name}");
+            assert_eq!(actual.mode(), expected.mode(), "{start}{name}");
+        }
+        fs::set_permissions(
+            extracted.path().join("one"),
+            PermissionsExt::from_mode(0o755),
+        )?;
     }
-    fs::set_permissions(
-        extracted.path().join("one"),
-        PermissionsExt::from_mode(0o755),
-    )?;
     Ok(())
 }
 
