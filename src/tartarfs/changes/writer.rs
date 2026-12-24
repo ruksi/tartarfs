@@ -5,7 +5,6 @@ use super::unsaved::{Unsaved, Written};
 use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
-use crate::tartarfs::item::{Content, Piece};
 use fuser::Errno;
 use std::collections::HashMap;
 use std::io;
@@ -116,19 +115,6 @@ impl Changes {
         self.append(archive, &batch)
     }
 
-    fn move_misplaced(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
-        let mut state = self.state_mut();
-        let mut batch = Vec::new();
-        for inode in state.misplaced_items() {
-            if let Some(item) = state.item_mut(inode) {
-                item.needs_new_entry = true;
-                batch.extend(state.unsaved(inode));
-            }
-        }
-        drop(state);
-        self.append(archive, &batch)
-    }
-
     /// Save what new headers weren't enough for.
     fn append(&self, archive: &mut ArchiveWriter, batch: &[Unsaved]) -> io::Result<()> {
         let mut written = Vec::with_capacity(batch.len());
@@ -204,7 +190,7 @@ impl Changes {
     }
 
     /// Erase entries in two steps, as the disk could otherwise get the second ones first.
-    fn discard_in_order(
+    pub(super) fn discard_in_order(
         &self,
         archive: &mut ArchiveWriter,
         first: Vec<Location>,
@@ -343,19 +329,7 @@ impl State {
         let has_new_entry = written.content.is_some();
         let mut older = Vec::new();
         if let Some(entry) = written.content {
-            match (&mut item.attributes.content, &saved.entry) {
-                (Content::File { offset, .. }, _) => *offset = entry.content,
-                (Content::SparseFile { pieces, .. }, Some(old_entry)) => {
-                    let moved = pieces.iter().map(|piece| Piece {
-                        offset: piece.offset - old_entry.content + entry.content,
-                        ..*piece
-                    });
-                    *pieces = moved.collect();
-                }
-                _ => {}
-            }
-            item.move_count += 1;
-            older.extend(item.entry.replace(entry));
+            older.extend(item.replace_entry(entry));
             older.extend(item.names.iter_mut().filter_map(|name| name.link.take()));
         }
         item.before_edits = match item.content_version == saved.version.content_number {

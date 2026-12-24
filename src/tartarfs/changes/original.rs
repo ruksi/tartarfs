@@ -54,16 +54,16 @@ impl Original {
     }
 
     /// The entries of the items that haven't been deleted, and the directories that they are in.
-    pub fn entries(&self) -> impl Iterator<Item = (Inode, Option<Inode>, &Location)> {
+    pub fn entries(&self) -> impl Iterator<Item = (&Location, Inode, Option<Inode>)> {
         let inodes = (1..=self.index.len() as u64).map(Inode);
         let contents =
-            inodes.filter_map(|inode| Some((inode, self.parent(inode), self.index.entry(inode)?)));
+            inodes.filter_map(|inode| Some((self.index.entry(inode)?, inode, self.parent(inode))));
         let links = self.index.links().filter_map(|(parent, name, link)| {
             let inode = self.index.child(parent, name)?;
-            Some((inode, Some(parent), link))
+            Some((link, inode, Some(parent)))
         });
         let entries = contents.chain(links);
-        entries.filter(|(inode, _, _)| !self.deleted.contains(inode))
+        entries.filter(|(_, inode, _)| !self.deleted.contains(inode))
     }
 
     pub fn children(&self, inode: Inode) -> Option<&Children> {

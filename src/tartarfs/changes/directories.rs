@@ -41,7 +41,7 @@ impl State {
         let mut complete = HashSet::new();
         let mut with_symlinks = HashSet::new();
         let mut last_parent = None;
-        for (inode, parent) in self.items_in_archive_order() {
+        for (_, inode, parent) in self.entries_in_order() {
             if last_parent != Some(parent) {
                 let parents: Vec<_> = iter::successors(parent, |i| self.parent(*i)).collect();
                 complete.extend(open.extract_if(.., |directory| !parents.contains(directory)));
@@ -57,26 +57,5 @@ impl State {
             }
         }
         misplaced
-    }
-
-    /// The items and the directories that they are in, where files can be in many of them.
-    fn items_in_archive_order(&self) -> Vec<(Inode, Option<Inode>)> {
-        let original = self.original.entries();
-        let original = original
-            .filter(|(inode, _, _)| !self.items.contains_key(inode))
-            .map(|(inode, parent, entry)| (entry.start, inode, parent));
-        let changed = self.items.iter().flat_map(|(inode, item)| {
-            let content = item.entry.iter();
-            let content = content.map(|entry| (entry.start, *inode, self.parent(*inode)));
-            let links = item.names.iter().filter_map(|name| {
-                let link = name.link.as_ref()?;
-                Some((link.start, *inode, Some(name.parent)))
-            });
-            content.chain(links)
-        });
-        let mut entries: Vec<_> = original.chain(changed).collect();
-        entries.sort_unstable();
-        let items = entries.into_iter();
-        items.map(|(_, inode, parent)| (inode, parent)).collect()
     }
 }

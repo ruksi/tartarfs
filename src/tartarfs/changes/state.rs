@@ -174,6 +174,24 @@ impl State {
         }
     }
 
+    /// Every entry that the archive has for an item, with the directory that it's in.
+    pub fn entries_in_order(&self) -> Vec<(&Location, Inode, Option<Inode>)> {
+        let original = self.original.entries();
+        let original = original.filter(|(_, inode, _)| !self.items.contains_key(inode));
+        let changed = self.items.iter().flat_map(|(inode, item)| {
+            let content = item.entry.iter();
+            let content = content.map(|entry| (entry, *inode, self.parent(*inode)));
+            let links = item.names.iter().filter_map(|name| {
+                let link = name.link.as_ref()?;
+                Some((link, *inode, Some(name.parent)))
+            });
+            content.chain(links)
+        });
+        let mut entries: Vec<_> = original.chain(changed).collect();
+        entries.sort_unstable_by_key(|(entry, _, _)| entry.start);
+        entries
+    }
+
     pub fn has_children(&self, inode: Inode) -> bool {
         self.children(inode).next().is_some()
     }

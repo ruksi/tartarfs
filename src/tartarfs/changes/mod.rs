@@ -11,6 +11,7 @@ mod original;
 mod state;
 #[cfg(test)]
 mod tests;
+mod tidying;
 mod unsaved;
 mod writer;
 

@@ -469,6 +469,32 @@ fn test_directories_that_are_filled_later() -> io::Result<()> {
 }
 
 #[test]
+fn test_directory_after_its_symlinks_keeps_its_attributes() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::Symlink);
+    header.set_size(0);
+    builder.append_link(&mut header, "directory/link", "target")?;
+    builder.append_pax_extensions([("SCHILY.xattr.user.note", &b"kept"[..])])?;
+    let mut header = Header::new_ustar();
+    header.set_entry_type(EntryType::Directory);
+    header.set_mode(0o755);
+    header.set_size(0);
+    builder.append_data(&mut header, "directory/", io::empty())?;
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+    fs::write(mounted.mount_path.join("new.txt"), "new")?;
+
+    let mounted = mounted.remount()?;
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    let attribute = archive.find(" SCHILY.xattr.user.note=kept\n");
+    let link = archive.find("directory/link");
+    assert!(attribute.is_some(), "the attribute is gone");
+    assert!(attribute < link, "the link is still before the directory");
+    Ok(())
+}
+
+#[test]
 fn test_add_to_original_directories() -> io::Result<()> {
     let source_dir = TempDir::new()?;
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
