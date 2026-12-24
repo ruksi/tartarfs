@@ -117,6 +117,8 @@ impl Filesystem for TartarFS {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         // without this, the kernel looks up one name at a time in each directory
         let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
+        // without this, the kernel empties a file with a request of its own before opening it
+        let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         Ok(())
     }
 

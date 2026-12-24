@@ -12,7 +12,8 @@ impl TartarFS {
             return reply.error(Errno::ENOSYS);
         };
         debug!("open(inode={}, flags={:#x})", inode_number, flags);
-        match changes.open(Inode(inode_number), is_for_writing(flags)) {
+        let is_truncating = flags.0 & libc::O_TRUNC != 0;
+        match changes.open(Inode(inode_number), is_for_writing(flags), is_truncating) {
             Ok(()) => reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
             Err(e) => reply.error(e),
         }

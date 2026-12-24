@@ -63,13 +63,23 @@ impl Changes {
         Ok(attributes.get_file_attributes(inode))
     }
 
-    pub fn open(&self, inode: Inode, is_for_writing: bool) -> Result<(), Errno> {
+    pub fn open(
+        &self,
+        inode: Inode,
+        is_for_writing: bool,
+        is_truncating: bool,
+    ) -> Result<(), Errno> {
         let mut state = match is_for_writing {
             true => self.changeable_state()?,
             false => self.state_mut(),
         };
         state.attributes(inode).ok_or(Errno::ENOENT)?;
         state.open(inode, is_for_writing);
+        drop(state);
+        if is_truncating && let Err(e) = self.resize(inode, 0) {
+            self.close(inode, is_for_writing);
+            return Err(e);
+        }
         Ok(())
     }
 
