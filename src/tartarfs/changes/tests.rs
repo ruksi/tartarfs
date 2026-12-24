@@ -394,17 +394,20 @@ fn test_directories_that_are_filled_later() -> io::Result<()> {
 fn test_add_to_original_directories() -> io::Result<()> {
     let source_dir = TempDir::new()?;
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-    for name in ["one", "two"] {
+    for name in ["one", "two", "three"] {
         let directory = source_dir.path().join(name);
         fs::create_dir(&directory)?;
         fs::write(directory.join("note.txt"), name)?;
+        symlink("../two", directory.join("link"))?;
         fs::File::open(&directory)?.set_modified(old)?;
     }
     fs::set_permissions(
         source_dir.path().join("one"),
         PermissionsExt::from_mode(0o555),
     )?;
-    let mounted = TestSetup::from_gnu_tar(source_dir.path(), &["one", "two"])?;
+    let last = ["three/link", "--no-recursion", "three"];
+    let archived = [&["three/note.txt", "one", "two"], &last[..]].concat();
+    let mounted = TestSetup::from_gnu_tar(source_dir.path(), &archived)?;
     fs::set_permissions(
         source_dir.path().join("one"),
         PermissionsExt::from_mode(0o755),
@@ -416,10 +419,11 @@ fn test_add_to_original_directories() -> io::Result<()> {
     let modified = |name| fs::metadata(mounted.mount_path.join(name))?.modified();
     assert!(modified("one")? > old);
     assert_eq!(modified("two")?, old);
+    assert_eq!(modified("three")?, old);
     let mounted = mounted.remount()?;
     let extracted = mounted.extract()?;
     assert_eq!(fs::read(extracted.path().join("one/new.txt"))?, b"new");
-    for name in ["one", "two"] {
+    for name in ["one", "two", "three"] {
         let expected = fs::metadata(mounted.mount_path.join(name))?;
         let actual = fs::metadata(extracted.path().join(name))?;
         assert_eq!(actual.modified()?, expected.modified()?, "{name}");
