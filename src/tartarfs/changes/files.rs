@@ -116,7 +116,7 @@ impl Changes {
         reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
     ) {
         let written = self.write(inode, offset, data);
-        if written.is_ok() && self.state().has_too_much_unsaved() {
+        if written.is_ok() && self.state().written >= self.most_unsaved {
             let _ = self.requests.send(Request::ReplyWhenTaken(Box::new(reply)));
         } else {
             reply(written);

@@ -1812,7 +1812,7 @@ fn test_write_in_parallel() -> io::Result<()> {
 }
 
 #[test]
-fn test_write_more_than_can_wait() -> io::Result<()> {
+fn test_save_while_writing() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
 
     for number in 0..70u8 {

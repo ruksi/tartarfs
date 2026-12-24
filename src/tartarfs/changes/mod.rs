@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
-use writer::Request;
+use writer::{most_unsaved, Request};
 
 /// About how much an entry takes in addition to its content.
 const ENTRY_SIZE: u64 = 1024;
@@ -52,6 +52,7 @@ pub struct Changes {
     archive_file: Arc<File>,
     staging_directory: PathBuf,
     state: RwLock<State>,
+    most_unsaved: u64,
     requests: Sender<Request>,
     writer: Mutex<Option<JoinHandle<io::Result<()>>>>,
     result: OnceLock<io::Result<()>>,
@@ -95,6 +96,7 @@ impl Changes {
                 save_error: None,
                 is_finished: false,
             }),
+            most_unsaved: most_unsaved(),
             requests,
             writer: Mutex::new(None),
             result: OnceLock::new(),

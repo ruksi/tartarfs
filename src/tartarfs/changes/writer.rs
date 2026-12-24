@@ -19,8 +19,12 @@ const SAVE_DELAY: Duration = Duration::from_secs(5);
 /// How much can be written before it's worth saving without a delay.
 const WORTH_SAVING: u64 = 8 * 1024 * 1024;
 
-/// How much can be written before programs have to wait for the disk.
-const MOST_UNSAVED: u64 = 64 * 1024 * 1024;
+/// How much can be written before programs have to wait for the disk. As much can be waiting while
+/// the batch before it is saved.
+const MOST_UNSAVED: u64 = 256 * 1024 * 1024;
+
+/// What part of the memory that can take at most, which matters if there's less than 8 GB of it.
+const MOST_UNSAVED_PART: u64 = 32;
 
 pub enum Request {
     Save(Urgency),
@@ -323,10 +327,6 @@ impl State {
         }
     }
 
-    pub fn has_too_much_unsaved(&self) -> bool {
-        self.written >= MOST_UNSAVED
-    }
-
     /// Whether the archive has an item at a path that others can take, and would then lose it.
     fn can_be_hidden(&self, inode: Inode) -> bool {
         let item = self.items.get(&inode);
@@ -414,6 +414,13 @@ impl State {
             .collect();
         deleted.into_iter().for_each(|inode| self.forget(inode));
     }
+}
+
+/// How much can wait for the disk on this computer.
+pub fn most_unsaved() -> u64 {
+    let [pages, page_size] = [libc::_SC_PHYS_PAGES, libc::_SC_PAGESIZE]
+        .map(|name| u64::try_from(unsafe { libc::sysconf(name) }).unwrap_or(0));
+    MOST_UNSAVED.min(pages * page_size / MOST_UNSAVED_PART)
 }
 
 fn error_number(error: &io::Error) -> Errno {
