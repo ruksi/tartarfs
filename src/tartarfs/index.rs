@@ -192,15 +192,14 @@ impl Index {
     }
 
     fn find(&self, path: &Path) -> io::Result<Inode> {
-        names_inside_archive(path)
-            .into_iter()
-            .try_fold(ROOT, |parent, name| self.child(parent, name))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("a hard link points to missing {}", path.display()),
-                )
-            })
+        let mut names = names_inside_archive(path).into_iter();
+        let problem = match names.try_fold(ROOT, |parent, name| self.child(parent, name)) {
+            Some(inode) if self.children(inode).is_none() => return Ok(inode),
+            Some(_) => "directory",
+            None => "missing",
+        };
+        let message = format!("a hard link points to {problem} {}", path.display());
+        Err(io::Error::new(io::ErrorKind::InvalidData, message))
     }
 
     /// Find a directory, or add it if the archive hasn't had an entry for it.

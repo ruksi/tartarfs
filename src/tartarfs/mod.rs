@@ -244,6 +244,7 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
     use std::process::Command;
+    use tar::{Builder, EntryType, Header};
     use tempfile::TempDir;
 
     #[test]
@@ -453,6 +454,22 @@ mod tests {
         let two = fs::metadata(mounted.mount_path.join("two.txt"))?;
         assert_eq!(one.ino(), two.ino());
         assert_eq!(two.nlink(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_hard_link_to_a_directory() -> std::io::Result<()> {
+        let mut builder = Builder::new(Vec::new());
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Directory);
+        header.set_size(0);
+        builder.append_data(&mut header, "directory/", std::io::empty())?;
+        header.set_entry_type(EntryType::Link);
+        builder.append_link(&mut header, "directory/itself", "directory")?;
+
+        let mounted = TestSetup::from_archive(&builder.into_inner()?);
+
+        assert!(mounted.is_err(), "a directory can't be in itself");
         Ok(())
     }
 
