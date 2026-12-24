@@ -10,7 +10,6 @@ use std::ffi::{OsStr, OsString};
 use std::mem;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 pub struct State {
     pub original: Original,
@@ -18,6 +17,9 @@ pub struct State {
     pub children: HashMap<Inode, ChangedChildren>,
     pub open_files: HashMap<Inode, Handles>,
     pub last_inode: Inode,
+    pub last_position: u64, // of the names that have been added to directories
+    pub listings: HashMap<u64, u64>, // the last position that each of them goes to
+    pub last_listing: u64,
     pub unsaved: BTreeSet<Inode>,
     pub moved: HashSet<Inode>, // the archive has them at a path that others can take
     pub deleted: Vec<Range<u64>>, // entries that the archive still has
@@ -50,37 +52,30 @@ pub struct Handles {
     pub for_writing: u32,
 }
 
-/// How a directory differs from the original one. Listing what has been added goes by inode, as
-/// those never change.
+/// How a directory differs from the original one.
 #[derive(Default)]
 pub struct ChangedChildren {
-    pub inodes: HashMap<OsString, Inode>,
-    pub names: BTreeMap<Inode, OsString>,
-    pub removed: Arc<HashSet<OsString>>, // of the original ones, whose names can be in use again
+    pub originals: HashMap<OsString, Option<Inode>>, // what original names belong to now, if used
+    pub added: HashMap<OsString, AddedName>,
+    pub positions: BTreeMap<u64, OsString>, // of the added names, which listing goes by
+}
+
+pub struct AddedName {
+    pub inode: Inode,
+    pub position: u64,
 }
 
 impl State {
     pub fn child(&self, parent: Inode, name: &OsStr) -> Option<Inode> {
-        let changed = self.children.get(&parent);
-        if let Some(added) = changed.and_then(|children| children.inodes.get(name)) {
-            return Some(*added);
+        if let Some(changed) = self.children.get(&parent) {
+            if let Some(inode) = changed.originals.get(name) {
+                return *inode;
+            }
+            if let Some(added) = changed.added.get(name) {
+                return Some(added.inode);
+            }
         }
-        let is_removed = changed.is_some_and(|children| children.removed.contains(name));
-        let original = self.original.children(parent)?.get(name);
-        original.filter(|_| !is_removed).copied()
-    }
-
-    pub fn children(&self, directory: Inode) -> Vec<Inode> {
-        let changed = self.children.get(&directory);
-        let is_removed = |name| changed.is_some_and(|children| children.removed.contains(name));
-        let original = self.original.children(directory).into_iter().flatten();
-        let original = original.filter(|(name, _)| !is_removed(*name));
-        let added = changed.into_iter().flat_map(|c| c.names.keys());
-        original
-            .map(|(_, inode)| inode)
-            .chain(added)
-            .copied()
-            .collect()
+        self.original.children(parent)?.get(name).copied()
     }
 
     pub fn attributes(&self, inode: Inode) -> Option<&ArchiveItem> {
@@ -142,21 +137,30 @@ impl State {
                 self.deleted.extend(hidden);
             }
             self.mark_changed(inode);
-            moved.extend(self.children(inode));
+            moved.extend(self.children(inode).map(|(_, child)| child));
         }
     }
 
     pub fn has_children(&self, inode: Inode) -> bool {
-        let original = self.original.children(inode).map_or(0, |c| c.len());
-        let changed = self.children.get(&inode);
-        let (added, removed) = changed.map_or((0, 0), |c| (c.names.len(), c.removed.len()));
-        original + added > removed
+        self.children(inode).next().is_some()
     }
 
+    /// Give an item a name in place of any other item that has it.
     pub fn link(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
+        let originals = self.original.children(parent);
+        let is_original = originals.is_some_and(|children| children.contains_key(name));
         let children = self.children.entry(parent).or_default();
-        children.inodes.insert(name.to_owned(), inode);
-        children.names.insert(inode, name.to_owned());
+        if is_original {
+            children.originals.insert(name.to_owned(), Some(inode));
+        } else if let Some(added) = children.added.get_mut(name) {
+            added.inode = inode;
+        } else {
+            self.last_position += 1;
+            let position = self.last_position;
+            let added = AddedName { inode, position };
+            children.added.insert(name.to_owned(), added);
+            children.positions.insert(position, name.to_owned());
+        }
         if let Some(item) = self.items.get_mut(&inode) {
             let name = name.to_owned();
             item.place = Place::Linked { parent, name };
@@ -168,12 +172,17 @@ impl State {
             return;
         };
         let place = mem::replace(&mut item.place, Place::Deleted);
-        if let Place::Linked { parent, name } = place {
+        if let Place::Linked { parent, name } = place
+            && self.child(parent, &name) == Some(inode)
+        {
             let siblings = self.children.entry(parent).or_default();
-            if siblings.inodes.remove(&name).is_some() {
-                siblings.names.remove(&inode);
-            } else {
-                Arc::make_mut(&mut siblings.removed).insert(name);
+            match siblings.added.remove(&name) {
+                Some(added) => {
+                    siblings.positions.remove(&added.position);
+                }
+                None => {
+                    siblings.originals.insert(name, None);
+                }
             }
         }
     }
@@ -192,7 +201,8 @@ impl State {
         }
     }
 
-    /// Delete an item, but let the archive have it for as long as it doesn't have the new one.
+    /// Delete an item whose name the new one has, but let the archive have it for as long as it
+    /// doesn't have the new one.
     pub fn replace(&mut self, inode: Inode, new_inode: Inode) {
         let is_open = self.open_files.contains_key(&inode);
         if let Some(old) = self.item_mut(inode).filter(|_| !is_open) {

@@ -2,6 +2,7 @@ mod attributes;
 mod directories;
 mod entry;
 mod files;
+mod listing;
 mod moves;
 mod original;
 mod state;
@@ -15,7 +16,7 @@ use super::index::Index;
 use super::item::{ArchiveItem, Content};
 use crate::inode::Inode;
 pub use attributes::NewAttributes;
-use fuser::{Errno, FileAttr, FileType};
+use fuser::{Errno, FileAttr};
 use original::Original;
 use state::{Item, Place, State};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -67,6 +68,9 @@ impl Changes {
                 children: HashMap::new(),
                 open_files: HashMap::new(),
                 last_inode: Inode(index.len() as u64),
+                last_position: 0,
+                listings: HashMap::new(),
+                last_listing: 0,
                 unsaved: BTreeSet::new(),
                 moved: HashSet::new(),
                 deleted: index.half_erased().to_vec(),
@@ -141,32 +145,6 @@ impl Changes {
         self.state().is_directory(inode)
     }
 
-    /// The names of the original items that a directory doesn't have anymore.
-    pub fn removed_names(&self, directory: Inode) -> Arc<HashSet<OsString>> {
-        let state = self.state();
-        let children = state.children.get(&directory);
-        children.map_or_else(Arc::default, |children| Arc::clone(&children.removed))
-    }
-
-    /// Go through what has been added to a directory after an inode, until told to stop.
-    pub fn list_after(
-        &self,
-        parent: Inode,
-        inode: Inode,
-        mut is_full_after: impl FnMut(Inode, FileType, &OsStr) -> bool,
-    ) {
-        let state = self.state();
-        let Some(children) = state.children.get(&parent) else {
-            return;
-        };
-        for (inode, name) in children.names.range(Inode(inode.0 + 1)..) {
-            let file_type = state.items[inode].attributes.file_type();
-            if is_full_after(*inode, file_type, name) {
-                break;
-            }
-        }
-    }
-
     pub fn add(
         &self,
         parent: Inode,
@@ -218,11 +196,11 @@ impl Changes {
             return Err(Errno::ENOTEMPTY);
         }
 
+        state.unlink(inode);
+        state.link(new_parent, new_name, inode);
         if let Some(replaced) = replaced {
             state.replace(replaced, inode);
         }
-        state.unlink(inode);
-        state.link(new_parent, new_name, inode);
         state.mark_moved(inode);
         state.mark_children_changed(parent);
         state.mark_children_changed(new_parent);

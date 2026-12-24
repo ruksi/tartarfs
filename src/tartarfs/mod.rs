@@ -201,6 +201,15 @@ impl Filesystem for TartarFS {
         self.write_impl(req, ino.0, offset, data, reply);
     }
 
+    fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        self.opendir_impl(req, ino.0, flags, reply);
+    }
+
+    #[rustfmt::skip]
+    fn releasedir(&self, req: &Request, ino: INodeNo, fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) {
+        self.releasedir_impl(req, ino.0, fh, reply);
+    }
+
     #[rustfmt::skip]
     fn readdir(&self, req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, reply: ReplyDirectory) {
         self.readdir_impl(req, ino.0, fh, offset, reply);

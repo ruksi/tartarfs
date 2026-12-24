@@ -20,7 +20,8 @@ impl State {
     }
 
     fn symlinks_in(&self, directory: Inode) -> impl Iterator<Item = Inode> {
-        self.children(directory).into_iter().filter(|inode| {
+        let children = self.children(directory).map(|(_, inode)| inode);
+        children.filter(|inode| {
             let item = self.attributes(*inode);
             item.is_some_and(|item| matches!(item.content, Content::Symlink { .. }))
         })

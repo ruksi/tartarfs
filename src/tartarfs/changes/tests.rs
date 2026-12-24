@@ -864,6 +864,40 @@ fn test_listing_more_than_fits_at_once() -> io::Result<()> {
 }
 
 #[test]
+fn test_change_directories_while_listing() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let names: Vec<_> = (0..200)
+        .map(|n| OsString::from(format!("{n:03}")))
+        .collect();
+    for name in &names {
+        fs::write(mounted.mount_path.join("original").join(name), "old")?;
+    }
+    fs::remove_file(mounted.mount_path.join("original/note.txt"))?;
+    let mounted = mounted.remount()?;
+    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+    fs::create_dir(mounted.mount_path.join("new"))?;
+    for name in &names {
+        fs::write(mounted.mount_path.join("new").join(name), "old")?;
+    }
+
+    for directory in ["original", "new"] {
+        let directory = mounted.mount_path.join(directory);
+        let mut listed = Vec::new();
+        for entry in fs::read_dir(&directory)?.take(1_000) {
+            let entry = entry?;
+            fs::write(directory.join("temporary"), "new")?;
+            fs::rename(directory.join("temporary"), entry.path())?;
+            fs::write(directory.join("more"), "")?;
+            fs::remove_file(directory.join("more"))?;
+            listed.push(entry.file_name());
+        }
+        listed.sort();
+        assert_eq!(listed, names);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_archive_that_ends_without_a_marker() -> io::Result<()> {
     let mut archive = padded_archive()?;
     archive.truncate(1536);

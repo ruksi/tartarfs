@@ -1,6 +1,7 @@
 use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
 use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
+use fuser::FileType;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -121,6 +122,23 @@ impl Index {
         match &self.get(inode)?.content {
             Content::Directory(children) => Some(children),
             _ => None,
+        }
+    }
+
+    /// Go through a directory after a position, until told to stop.
+    pub fn list_after(
+        &self,
+        directory: Inode,
+        position: u64,
+        mut is_full_after: impl FnMut(u64, Inode, FileType, &OsStr) -> bool,
+    ) {
+        let children = self.children(directory);
+        let children = children.and_then(|children| children.get_range(position as usize..));
+        for (next_position, (name, inode)) in (position + 1..).zip(children.into_iter().flatten()) {
+            let file_type = self.items[inode.0 as usize - 1].file_type();
+            if is_full_after(next_position, *inode, file_type, name) {
+                break;
+            }
         }
     }
 
