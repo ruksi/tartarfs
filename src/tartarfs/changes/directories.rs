@@ -1,5 +1,6 @@
 use super::state::State;
 use crate::inode::Inode;
+use crate::tartarfs::index::ROOT;
 use crate::tartarfs::item::Content;
 use std::collections::{BTreeSet, HashSet};
 use std::iter;
@@ -13,8 +14,18 @@ impl State {
     /// entry from elsewhere as a sign that a directory is complete. It also creates some of the
     /// symlinks at the very end, which it's prepared for only if they come after their directory.
     pub fn misplaced_items(&self) -> Vec<Inode> {
-        let directories = self.misplaced_directories().into_iter();
+        // a directory that moves comes after others, so the ones that it's in have to move too
+        let misplaced = self.misplaced_directories().into_iter();
+        let with_parents: BTreeSet<_> = misplaced
+            .flat_map(|directory| {
+                let parents = iter::successors(self.parent(directory), |i| self.parent(*i));
+                iter::once(directory).chain(parents.filter(|parent| *parent != ROOT))
+            })
+            .collect();
+        let mut directories: Vec<_> = with_parents.into_iter().collect();
+        directories.sort_by_cached_key(|directory| self.path(*directory));
         directories
+            .into_iter()
             .flat_map(|directory| iter::once(directory).chain(self.symlinks_in(directory)))
             .collect()
     }
@@ -41,7 +52,10 @@ impl State {
         let mut complete = HashSet::new();
         let mut with_symlinks = HashSet::new();
         let mut last_parent = None;
-        for (_, inode, parent) in self.entries_in_order() {
+        let mut entries = self.entries_in_order();
+        entries.extend(self.hidden_entries_of_all());
+        entries.sort_unstable_by_key(|(entry, _, _)| entry.start);
+        for (_, inode, parent) in entries {
             if last_parent != Some(parent) {
                 let parents: Vec<_> = iter::successors(parent, |i| self.parent(*i)).collect();
                 complete.extend(open.extract_if(.., |directory| !parents.contains(directory)));

@@ -469,6 +469,43 @@ fn test_directories_that_are_filled_later() -> io::Result<()> {
 }
 
 #[test]
+fn test_order_of_directories() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let source = |name: &str| source_dir.path().join(name);
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let directories = ["one", "two", "three", "two/nested"];
+    for name in directories {
+        fs::create_dir(source(name))?;
+        symlink("target", source(name).join("link"))?;
+        fs::write(source(name).join("note.txt"), name)?;
+    }
+    for name in directories {
+        fs::File::open(source(name))?.set_modified(old)?;
+    }
+    fs::write(source("again.txt"), "again")?;
+    let links = ["two/link", "three/link", "two/nested/link"];
+    let archived = [
+        &["--no-recursion", "--hard-dereference"][..],
+        // the first version of a file is between a directory and what is in it
+        &["one", "again.txt", "one/note.txt", "again.txt"],
+        // these have to move to the end, where nested ones have to stay together
+        &links,
+        &["two", "three", "two/nested"],
+    ];
+    let mounted = TestSetup::from_gnu_tar(source_dir.path(), &archived.concat())?;
+    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+
+    fs::write(mounted.mount_path.join("new.txt"), "new")?;
+
+    let extracted = mounted.remount()?.extract()?;
+    for name in directories {
+        let metadata = fs::metadata(extracted.path().join(name))?;
+        assert_eq!(metadata.modified()?, old, "time of {name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_directory_after_its_symlinks_keeps_its_attributes() -> io::Result<()> {
     let mut builder = Builder::new(Vec::new());
     let mut header = Header::new_gnu();

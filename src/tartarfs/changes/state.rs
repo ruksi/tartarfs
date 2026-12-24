@@ -192,6 +192,17 @@ impl State {
         entries
     }
 
+    /// The older versions of every item.
+    pub fn hidden_entries_of_all(&self) -> impl Iterator<Item = (&Location, Inode, Option<Inode>)> {
+        let original = self.original.with_hidden_entries();
+        let original = original.filter(|inode| !self.items.contains_key(inode));
+        let inodes = original.chain(self.items.keys().copied());
+        inodes.flat_map(move |inode| {
+            let hidden = self.hidden_entries(inode).iter();
+            hidden.map(move |entry| (entry, inode, self.parent(inode)))
+        })
+    }
+
     pub fn has_children(&self, inode: Inode) -> bool {
         self.children(inode).next().is_some()
     }

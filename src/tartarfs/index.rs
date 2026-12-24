@@ -182,6 +182,10 @@ impl Index {
         self.hidden.get(&inode).map_or(&[], |entries| entries)
     }
 
+    pub fn with_hidden_entries(&self) -> impl Iterator<Item = Inode> {
+        self.hidden.keys().copied()
+    }
+
     /// The hard link that is behind a name, unless the name came with the content.
     pub fn link(&self, parent: Inode, name: &OsStr) -> Option<&Location> {
         self.links.get(&parent)?.get(name)

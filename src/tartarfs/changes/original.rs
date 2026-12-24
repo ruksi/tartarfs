@@ -74,6 +74,12 @@ impl Original {
         self.index.hidden_entries(inode)
     }
 
+    /// The items that aren't deleted and have older versions.
+    pub fn with_hidden_entries(&self) -> impl Iterator<Item = Inode> {
+        let inodes = self.index.with_hidden_entries();
+        inodes.filter(|inode| !self.deleted.contains(inode))
+    }
+
     /// What every path in the archive starts with. GNU tar can't tell that an item is in a directory
     /// if only one of them has it.
     pub fn path_start(&self) -> &'static str {
