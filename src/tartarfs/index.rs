@@ -213,6 +213,12 @@ impl Index {
         self.children(parent)?.get(name).copied()
     }
 
+    pub fn find_directory(&self, path: &Path) -> Option<Inode> {
+        let mut names = names_inside_archive(path).into_iter();
+        let inode = names.try_fold(ROOT, |parent, name| self.child(parent, name))?;
+        self.children(inode).map(|_| inode)
+    }
+
     pub fn entry(&self, inode: Inode) -> Option<&Location> {
         self.entries.get(inode.0 as usize - 1)?.as_ref()
     }

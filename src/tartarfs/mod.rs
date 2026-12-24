@@ -17,7 +17,7 @@ use fuser::{
     ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
     TimeOrNow, WriteFlags,
 };
-use index::Index;
+use index::{Index, ROOT};
 use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io;
@@ -38,6 +38,7 @@ pub struct TartarFS {
     archive_file: Arc<File>,
     index: Arc<Index>,
     changes: Option<Arc<Changes>>,
+    root: Inode, // of what is shown
 }
 
 impl TartarFS {
@@ -79,7 +80,15 @@ impl TartarFS {
             archive_file: Arc::new(archive_file),
             index: Arc::new(index),
             changes: None,
+            root: ROOT,
         })
+    }
+
+    /// Show only what's in a directory of the archive. Return whether there is such a directory.
+    pub(crate) fn show_directory(&mut self, path: &Path) -> bool {
+        let directory = self.index.find_directory(path);
+        self.root = directory.unwrap_or(self.root);
+        directory.is_some()
     }
 
     /// Get what saves the changes, which has to be finished after unmounting.
@@ -107,7 +116,10 @@ impl TartarFS {
     }
 
     fn inode(&self, number: INodeNo) -> Inode {
-        Inode(number.0)
+        match number {
+            INodeNo::ROOT => self.root,
+            _ => Inode(number.0),
+        }
     }
 
     pub(crate) fn mount_config(&self) -> Config {

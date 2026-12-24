@@ -140,11 +140,17 @@ impl Drop for Cli {
 }
 
 fn archive_with_file(content: &[u8]) -> io::Result<Vec<u8>> {
+    archive_with_files(&["greeting.txt"], content)
+}
+
+fn archive_with_files(paths: &[&str], content: &[u8]) -> io::Result<Vec<u8>> {
     let mut header = tar::Header::new_gnu();
     header.set_size(content.len() as u64);
     header.set_mode(0o644);
     let mut builder = tar::Builder::new(Vec::new());
-    builder.append_data(&mut header, "greeting.txt", content)?;
+    for path in paths {
+        builder.append_data(&mut header, path, content)?;
+    }
     builder.into_inner()
 }
 
@@ -277,6 +283,44 @@ fn test_several_archives() -> io::Result<()> {
 }
 
 #[test]
+fn test_folder_in_an_archive() -> io::Result<()> {
+    let archive = archive_with_files(&["v=1/a.txt", "v=1/sub/b.txt", "c.txt"], b"hello")?;
+    for (mounts, args) in [
+        (&["out"][..], &["files=1.tar/v=1/", "out"][..]),
+        (&["v"], &["--into", ".", "files=1.tar/v=1=v"]),
+        (
+            &["sub", "files=1"],
+            &["--into", ".", "files=1.tar/v=1/sub", "files=1.tar"],
+        ),
+    ] {
+        let archives = [("files=1.tar", &archive[..])];
+        let cli = Cli::start_command(args, mounts, &archives, |command| command)?;
+        assert!(cli.wait_for_mount()?, "{args:?}");
+    }
+
+    let args = ["--write", "files.tar/v=1", "out"];
+    let archives = [(ARCHIVE, &archive[..])];
+    let mut cli = Cli::start_command(&args, &[MOUNT], &archives, |command| command)?;
+    assert!(cli.wait_for_mount()?);
+    let mount = &cli.mount_paths[0];
+    fs::write(mount.join("new.txt"), "new")?;
+    fs::rename(mount.join("sub/b.txt"), mount.join("b.txt"))?;
+    fs::remove_file(mount.join("a.txt"))?;
+    let names = fs::read_dir(mount)?.map(|entry| Ok(entry?.file_name()));
+    let mut names = names.collect::<io::Result<Vec<_>>>()?;
+    names.sort();
+    assert_eq!(names, ["b.txt", "new.txt", "sub"]);
+
+    cli.signal(libc::SIGINT)?;
+
+    assert!(cli.child.wait()?.success());
+    assert_eq!(cli.read_from(ARCHIVE, "v=1/new.txt")?, b"new");
+    assert_eq!(cli.read_from(ARCHIVE, "v=1/b.txt")?, b"hello");
+    assert_eq!(cli.read_from(ARCHIVE, "c.txt")?, b"hello");
+    Ok(())
+}
+
+#[test]
 fn test_conflicting_archives_are_refused() -> io::Result<()> {
     let archive = archive_with_file(b"hello")?;
     let archives = [("alpha.tar", &archive[..]), ("beta.tar", b"not a tar")];
@@ -285,6 +329,8 @@ fn test_conflicting_archives_are_refused() -> io::Result<()> {
         &["alpha.tar", "./alpha.tar"],
         &["alpha.tar", "alpha.tar=alpha/inside"],
         &["alpha.tar", "alpha.tar="],
+        &["alpha.tar", "alpha.tar/missing"],
+        &["alpha.tar", "alpha.tar/greeting.txt"],
         &["--write", "alpha.tar", "alpha.tar=b"],
     ] {
         let args = [&["--into", "data"], args].concat();

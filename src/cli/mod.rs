@@ -2,9 +2,9 @@ mod args;
 
 use crate::{Backlog, TartarFS};
 pub use args::Args;
-use args::Mount;
+use args::{Mount, Place};
 use fuser::{Session, SessionUnmounter};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
@@ -37,13 +37,15 @@ pub fn run(args: Args) -> ExitCode {
 
 /// Return whether all went well after mounting, as what didn't has been reported already.
 fn mount_until_stopped(mounts: &[Mount], is_writable: bool) -> io::Result<bool> {
-    check_for_conflicts(mounts, is_writable)?;
+    if is_writable {
+        check_archives(mounts)?;
+    }
     let backlog = is_writable.then(Arc::<Backlog>::default);
-    let filesystems = mounts
-        .iter()
-        .map(|mount| open(&mount.archive, backlog.clone()));
-    let filesystems = filesystems.collect::<io::Result<Vec<_>>>()?;
-    for Mount { target, .. } in mounts {
+    let opened = mounts.iter().map(|mount| open(mount, backlog.clone()));
+    let opened = opened.collect::<io::Result<Vec<_>>>()?;
+    let places: Vec<_> = opened.iter().map(|(place, _)| *place).collect();
+    check_targets(mounts, &places)?;
+    for Place { target, .. } in &places {
         fs::create_dir_all(target).map_err(|e| cannot_mount(e, target))?;
     }
 
@@ -61,9 +63,15 @@ fn mount_until_stopped(mounts: &[Mount], is_writable: bool) -> io::Result<bool> 
     }
 
     let mut sessions = Vec::with_capacity(mounts.len());
-    for (Mount { archive, target }, filesystem) in mounts.iter().zip(filesystems) {
-        info!("Mounting {} at {}", archive.display(), target.display());
-        let (save, archive) = (filesystem.saver(), archive.clone());
+    for (mount, (place, filesystem)) in mounts.iter().zip(opened) {
+        let target = &place.target;
+        let archive = mount.archive.clone();
+        info!(
+            "Mounting {} at {}",
+            mount.path_to(place).display(),
+            target.display()
+        );
+        let save = filesystem.saver();
         let save = move || {
             let action = format!("cannot save to {}", archive.display());
             save().map_err(|e| describe(e, action))
@@ -137,31 +145,41 @@ fn report(target: &Path, result: io::Result<()>) -> bool {
     result.is_ok()
 }
 
-fn check_for_conflicts(mounts: &[Mount], is_writable: bool) -> io::Result<()> {
-    let mut earlier: Vec<(&Mount, PathBuf, PathBuf)> = Vec::with_capacity(mounts.len());
-    for mount in mounts {
-        let archive = resolve(&path::absolute(&mount.archive)?);
-        let target = resolve(&path::absolute(&mount.target)?);
-        for (other, other_archive, other_target) in &earlier {
-            if is_writable && archive == *other_archive {
+fn check_archives(mounts: &[Mount]) -> io::Result<()> {
+    let mut archives = HashSet::new();
+    for Mount { archive, .. } in mounts {
+        if !archives.insert(resolve(&path::absolute(archive)?)) {
+            let archive = archive.display();
+            let message = format!("cannot write to {archive}: it's listed twice");
+            return Err(io::Error::other(message));
+        }
+    }
+    Ok(())
+}
+
+fn check_targets(mounts: &[Mount], places: &[&Place]) -> io::Result<()> {
+    let mut earlier: Vec<(PathBuf, &Path, PathBuf)> = Vec::with_capacity(mounts.len());
+    for (mount, place) in mounts.iter().zip(places) {
+        let (path, target) = (mount.path_to(place), place.target.as_path());
+        let resolved = resolve(&path::absolute(target)?);
+        for (other_path, other_target, other_resolved) in &earlier {
+            if resolved == *other_resolved {
                 return Err(io::Error::other(format!(
-                    "cannot write to {}: it's listed twice",
-                    mount.archive.display()
+                    "cannot mount both {} and {} at {}, name one like {1}=NAME",
+                    other_path.display(),
+                    path.display(),
+                    target.display()
                 )));
             }
-            if target.starts_with(other_target) || other_target.starts_with(&target) {
-                let (one, another) = (other.target.display(), mount.target.display());
-                return Err(io::Error::other(match target == *other_target {
-                    true => format!(
-                        "cannot mount both {} and {} at {another}, name one like {1}=NAME",
-                        other.archive.display(),
-                        mount.archive.display()
-                    ),
-                    false => format!("cannot mount at both {one} and {another}"),
-                }));
+            if resolved.starts_with(other_resolved) || other_resolved.starts_with(&resolved) {
+                return Err(io::Error::other(format!(
+                    "cannot mount at both {} and {}, as one is inside the other",
+                    other_target.display(),
+                    target.display()
+                )));
             }
         }
-        earlier.push((mount, archive, target));
+        earlier.push((path, target, resolved));
     }
     Ok(())
 }
@@ -175,15 +193,24 @@ fn resolve(path: &Path) -> PathBuf {
     }
 }
 
-fn open(archive: &Path, backlog: Option<Arc<Backlog>>) -> io::Result<TartarFS> {
+fn open(mount: &Mount, backlog: Option<Arc<Backlog>>) -> io::Result<(&Place, TartarFS)> {
+    let Mount { archive, places } = mount;
     let (opened, action) = match backlog {
         Some(backlog) => (TartarFS::writable(archive, backlog), "write to"),
         None => (TartarFS::new(archive), "read"),
     };
-    opened.map_err(|e| {
+    let mut filesystem = opened.map_err(|e| {
         let action = format!("cannot {action} {}", archive.display());
         describe(readable(e), action)
-    })
+    })?;
+    let mut places = places.iter();
+    let place = places.find(|place| filesystem.show_directory(&place.folder));
+    let place = place.ok_or_else(|| {
+        let path = mount.path_to(&mount.places[0]);
+        let message = format!("cannot mount {}: there is no such folder", path.display());
+        io::Error::other(message)
+    })?;
+    Ok((place, filesystem))
 }
 
 /// Errors on the content of an archive quote its bytes, which can be anything.

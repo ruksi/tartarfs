@@ -1,14 +1,17 @@
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
+use std::iter;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "tartarfs [OPTIONS] <TAR> <DIRECTORY>
-       tartarfs [OPTIONS] --into <DIRECTORY> <TAR[=NAME]>...";
+const USAGE: &str = "tartarfs [OPTIONS] <TAR[/FOLDER]> <DIRECTORY>
+       tartarfs [OPTIONS] --into <DIRECTORY> <TAR[/FOLDER][=NAME]>...";
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None, override_usage = USAGE)]
 pub struct Args {
     /// The tar file to mount and the directory to mount it at, or only tar files with --into
+    ///
+    /// To mount only a folder that's in a tar file, continue the path into it, like alpha.tar/docs.
     #[arg(value_name = "PATH", required = true)]
     paths: Vec<String>,
 
@@ -24,10 +27,16 @@ pub struct Args {
     pub write: bool,
 }
 
-/// An archive and where to mount it.
-#[derive(Debug, PartialEq)]
+/// An archive to mount, as a whole or a folder in it.
 pub struct Mount {
     pub archive: PathBuf,
+    /// Every way to read what comes after the archive, from the longest folder to the shortest, as
+    /// folders and targets can have a `=` in them. The first folder that exists is the right one.
+    pub places: Vec<Place>,
+}
+
+pub struct Place {
+    pub folder: PathBuf, // inside the archive, or empty for all of it
     pub target: PathBuf,
 }
 
@@ -38,10 +47,13 @@ impl Args {
                 let mounts = archives.iter().map(|text| Mount::parse(text, directory));
                 mounts.collect()
             }
-            (None, [archive, target]) => Ok(vec![Mount {
-                archive: archive.into(),
-                target: target.into(),
-            }]),
+            (None, [text, target]) => {
+                let (archive, folder) = split_archive(text, &['/']).unwrap_or((text, ""));
+                Ok(vec![Mount {
+                    archive: archive.into(),
+                    places: vec![Place::new(folder, target.into())],
+                }])
+            }
             (None, paths) => {
                 let message = match paths.len() {
                     1 => "a directory to mount the tar file at is missing",
@@ -54,29 +66,64 @@ impl Args {
 }
 
 impl Mount {
-    /// Parse a tar file that can have the name to mount it by after it, like `alpha.tar=a`.
+    /// Parse `archive/folder=name`, where only the archive is required.
     fn parse(text: &str, directory: &Path) -> Result<Self, clap::Error> {
-        let (archive, name) = match text.rsplit_once('=') {
-            Some((archive, name)) if !Path::new(text).exists() => (archive, Some(name)),
-            _ => (text, None),
+        let (archive, rest) = split_archive(text, &['/', '='])
+            .or_else(|| Some(text.split_at(text.rfind('=')?))) // it doesn't exist
+            .unwrap_or((text, ""));
+        let archive = PathBuf::from(archive);
+        let places: Vec<_> = match rest.strip_prefix('=') {
+            Some(name) => vec![("", name)],
+            None => {
+                let named = rest.rmatch_indices('=');
+                let named = named.map(|(end, _)| (&rest[..end], &rest[end + 1..]));
+                let folder = rest.trim_end_matches('/');
+                let unnamed = (folder, default_name(&archive, folder));
+                iter::once(unnamed).chain(named).collect()
+            }
         };
-        if name == Some("") {
+        let places = places.into_iter().filter(|(_, name)| !name.is_empty());
+        let places: Vec<_> = places
+            .map(|(folder, name)| Place::new(folder, directory.join(name)))
+            .collect();
+        if places.is_empty() {
             let message = format!("a name is missing at the end of {text}");
             return Err(Args::command().error(ErrorKind::InvalidValue, message));
         }
-        let archive = PathBuf::from(archive);
-        Ok(Mount {
-            target: directory.join(name.unwrap_or_else(|| name_of(&archive))),
-            archive,
-        })
+        Ok(Mount { archive, places })
+    }
+
+    /// Get what is mounted at a place, for showing it.
+    pub fn path_to(&self, place: &Place) -> PathBuf {
+        let path = self.archive.join(&place.folder);
+        path.components().collect() // without a slash at the end
     }
 }
 
-fn name_of(archive: &Path) -> &str {
+impl Place {
+    fn new(folder: &str, target: PathBuf) -> Self {
+        let folder = folder.trim_matches('/').into();
+        Place { folder, target }
+    }
+}
+
+fn default_name<'a>(archive: &'a Path, folder: &'a str) -> &'a str {
+    if let Some((_, name)) = folder.rsplit_once('/') {
+        return name;
+    }
     let name = archive.file_name().and_then(|name| name.to_str());
-    let name = name.unwrap_or_default(); // is a directory, which can't be opened
+    let name = name.unwrap_or("."); // it's a directory, which can't be opened
     match name.strip_suffix(".tar") {
         Some(stem) if !stem.is_empty() => stem,
         _ => name,
     }
+}
+
+/// Split what's about the inside of an archive from its path, which has to exist, as that can have
+/// any of the separators too.
+fn split_archive<'a>(text: &'a str, separators: &[char]) -> Option<(&'a str, &'a str)> {
+    let ends = text.rmatch_indices(separators).map(|(end, _)| end);
+    let mut ends = iter::once(text.len()).chain(ends);
+    let end = ends.find(|end| Path::new(&text[..*end]).is_file())?;
+    Some(text.split_at(end))
 }

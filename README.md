@@ -49,12 +49,20 @@ cargo run -- --into data alpha.tar beta.tar gamma.tar
 
 # mounts them at data/alpha, data/b and /mnt/gamma
 cargo run -- --into data alpha.tar beta.tar=b gamma.tar=/mnt/gamma
+
+# mounts only the folder alpha-1.0 from alpha.tar at data/alpha
+cargo run -- --into data alpha.tar/alpha-1.0=alpha
 ```
 
 After `=`, write `$HOME` instead of `~`, which the shell wouldn't replace there.
 
+Without a name, a folder keeps the one that it has in the tar file. With a single tar file, `alpha.tar/alpha-1.0 out`
+works too.
+
 They are mounted by one process. Ctrl+C unmounts all of them, and unmounting one leaves the others. If one of them can't
 be read, none are mounted.
+
+With `--write`, you can change files in all of them, but list each tar file only once.
 
 Changing files:
 
