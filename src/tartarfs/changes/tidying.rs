@@ -14,6 +14,9 @@ use tracing::debug;
 /// How much is moved at most to make an archive smaller, as unmounting takes that much longer.
 const MOST_MOVED: u64 = 4 * 1024 * 1024 * 1024;
 
+/// How much is moved to get rid of any gaps, as that takes hardly any time.
+const CHEAP_TO_MOVE: u64 = 16 * 1024 * 1024;
+
 /// How much is copied before the old entries are erased, as the disk has to have room for both.
 const MOST_AT_A_TIME: u64 = 64 * 1024 * 1024;
 
@@ -25,19 +28,25 @@ struct Moving {
 
 impl Changes {
     /// Make the archive smaller if a large part of it is gaps, by moving the last entries to them.
-    /// If those are too large, copying them to the end first leaves one gap that has room for all.
+    /// If those are too large, copying them to the end first leaves one gap that has room for all,
+    /// which also gets rid of the last small gaps.
     pub(super) fn shrink(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
-        let is_changed = !self.state().items.is_empty();
-        if !is_changed || !has_large_gaps(archive) {
-            return Ok(());
+        if self.state().items.is_empty() {
+            return Ok(()); // since nothing has changed
         }
-        let moved = self.fill_from_end(archive, MOST_MOVED)?;
+        let mut most = CHEAP_TO_MOVE;
         if has_large_gaps(archive) {
-            let last = self.last_with_gaps(archive, (MOST_MOVED - moved) / 2);
-            self.move_to_end(archive, &last)?;
-            self.fill_from_end(archive, last.iter().map(|moving| moving.entry.size()).sum())?;
+            let moved = self.fill_from_end(archive, MOST_MOVED)?;
+            if has_large_gaps(archive) {
+                most = most.max((MOST_MOVED - moved) / 2);
+            }
         }
-        Ok(())
+        let last = self.last_with_gaps(archive, most);
+        let Some(first) = last.first().map(|moving| moving.entry.start) else {
+            return Ok(());
+        };
+        self.move_to_end(archive, &last)?;
+        self.fill_in_order(archive, first)
     }
 
     /// Move the last entries to gaps until one of them doesn't fit. Return how much was moved.
@@ -71,18 +80,59 @@ impl Changes {
                 return Ok(total);
             }
 
-            debug!("Moving {} entries to gaps", batch.len());
             batch.sort_unstable_by_key(|(place, _)| place.start);
-            archive.fill(&batch, |moving, writer| {
-                writer.copy_from(&self.archive_file, moving.entry.range())
-            })?;
-            let moved = batch.iter().map(|(place, moving)| (moving, place.start));
-            self.discard_moved(archive, moved)?;
+            self.move_to_gaps(archive, &batch)?;
             total += size;
         }
     }
 
-    /// Find the most entries at the end that have a large part of gaps among them.
+    /// Move entries to the gaps before them that end after a position, and keep their order.
+    fn fill_in_order(&self, archive: &mut ArchiveWriter, first: u64) -> io::Result<()> {
+        let mut entries = self.state().entries_to_move();
+        entries.retain(|moving| moving.entry.start >= first);
+        let mut entries = entries.into_iter().peekable();
+        loop {
+            let gaps = archive.gaps_in_order().into_iter();
+            let mut gaps = gaps.filter(|gap| gap.end > first).peekable();
+            let mut batch = Vec::new();
+            let mut size = 0;
+            while size < MOST_AT_A_TIME
+                && let (Some(moving), Some(gap)) = (entries.peek(), gaps.peek_mut())
+                && gap.start < moving.entry.start
+            {
+                let end = gap.start + moving.entry.size();
+                if end > gap.end {
+                    gaps.next();
+                    continue;
+                }
+                let place = gap.start..end;
+                gap.start = end;
+                size += moving.entry.size();
+                batch.extend(entries.next().map(|moving| (place, moving)));
+            }
+            if batch.is_empty() {
+                return Ok(());
+            }
+            self.move_to_gaps(archive, &batch)?;
+        }
+    }
+
+    /// Move entries to places that are in order.
+    fn move_to_gaps(
+        &self,
+        archive: &mut ArchiveWriter,
+        batch: &[(Range<u64>, Moving)],
+    ) -> io::Result<()> {
+        debug!("Moving {} entries to gaps", batch.len());
+        archive.fill(batch, |moving, writer| {
+            writer.copy_from(&self.archive_file, moving.entry.range())
+        })?;
+        let moved = batch.iter().map(|(place, moving)| (moving, place.start));
+        self.discard_moved(archive, moved)
+    }
+
+    /// Find the most entries at the end that have a large part of gaps among them, or any gaps if
+    /// moving them is cheap.
     fn last_with_gaps(&self, archive: &ArchiveWriter, most: u64) -> Vec<Moving> {
         let mut entries = self.state().entries_to_move();
         let mut first = entries.len();
@@ -97,7 +147,7 @@ impl Changes {
             if size > most {
                 break;
             }
-            if is_large_part(gaps_size, size + gaps_size) {
+            if size <= CHEAP_TO_MOVE || is_large_part(gaps_size, size + gaps_size) {
                 found = first;
             }
         }

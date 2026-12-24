@@ -1408,7 +1408,7 @@ fn test_fill_gaps_from_an_earlier_mount() -> io::Result<()> {
     let source_dir = TempDir::new()?;
     fs::create_dir(source_dir.path().join("data"))?;
     // the last one is large enough for the gaps not to be worth moving it
-    let sizes = [9, 5000, 9, 3_000_000, 12_000_000];
+    let sizes = [9, 5000, 9, 3_000_000, 18_000_000];
     let names = ["data/1", "data/2", "data/3", "data/4", "data/5"];
     for (name, size) in names.iter().zip(sizes) {
         fs::write(source_dir.path().join(name), "secret".repeat(size / 6 + 1))?;
@@ -1476,6 +1476,42 @@ fn test_shrink_when_unmounting() -> io::Result<()> {
         assert_eq!(count, expected.len() - 1, "something is left with {option}");
         assert_eq!(count_times(&mounted)?, times.saturating_sub(1), "{option}");
     }
+    Ok(())
+}
+
+#[test]
+fn test_remove_small_gaps_from_small_archives() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let source = |name: &str| source_dir.path().join(name);
+    let names = [
+        "1.txt",
+        "deleted",
+        "folder",
+        "folder/2.txt",
+        "link",
+        "3.txt",
+    ];
+    fs::create_dir(source("folder"))?;
+    fs::write(source("deleted"), "")?;
+    for name in ["1.txt", "folder/2.txt", "3.txt"] {
+        fs::write(source(name), name.repeat(100_000))?;
+    }
+    fs::hard_link(source("folder/2.txt"), source("link"))?;
+    let args = [&["--no-recursion"], &names[..]].concat();
+    let mounted = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
+    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+
+    fs::remove_file(mounted.mount_path.join("deleted"))?;
+
+    let expected = describe(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert!(describe(&mounted.mount_path)? == expected);
+    assert!(describe(mounted.extract()?.path())? == expected);
+    let mut archive = Archive::new(fs::File::open(&mounted.archive_path)?);
+    let paths = archive.entries()?.map(|entry| Ok(entry?.path()?.into()));
+    let paths: Vec<PathBuf> = paths.collect::<io::Result<_>>()?;
+    let left = names.into_iter().filter(|name| *name != "deleted");
+    assert_eq!(paths, left.map(PathBuf::from).collect::<Vec<_>>());
     Ok(())
 }
 
