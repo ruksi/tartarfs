@@ -232,6 +232,7 @@ impl Changes {
         }
 
         state.delete(inode);
+        state.mark_children_changed(parent);
         self.save_soon(&mut state);
         Ok(())
     }
@@ -265,6 +266,8 @@ impl Changes {
         state.unlink(inode);
         state.link(new_parent, new_name, inode);
         state.mark_moved(inode);
+        state.mark_children_changed(parent);
+        state.mark_children_changed(new_parent);
         self.save_soon(&mut state);
         Ok(())
     }
@@ -294,6 +297,7 @@ impl Changes {
         state.link(parent, name, inode);
         state.written += ENTRY_SIZE;
         state.mark_changed(inode);
+        state.mark_children_changed(parent);
         Ok(inode)
     }
 
@@ -367,6 +371,18 @@ impl State {
             if !matches!(item.place, Place::Deleted) {
                 self.unsaved.insert(inode);
             }
+        }
+    }
+
+    /// Note that something has come to a directory, or gone from it.
+    fn mark_children_changed(&mut self, directory: Inode) {
+        let Some(item) = self.item_mut(directory) else {
+            return;
+        };
+        item.attributes.mark_changed_now();
+        // an entry for the mount point also changes the directory that somebody extracts to
+        if directory != ROOT || item.entry.is_some() {
+            self.mark_changed(directory);
         }
     }
 

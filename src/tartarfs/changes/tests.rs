@@ -377,6 +377,9 @@ fn test_add_to_original_directories() -> io::Result<()> {
 
     fs::write(mounted.mount_path.join("one/new.txt"), "new")?;
 
+    let modified = |name| fs::metadata(mounted.mount_path.join(name))?.modified();
+    assert!(modified("one")? > old);
+    assert_eq!(modified("two")?, old);
     let mounted = mounted.remount()?;
     let extracted = mounted.extract()?;
     assert_eq!(fs::read(extracted.path().join("one/new.txt"))?, b"new");

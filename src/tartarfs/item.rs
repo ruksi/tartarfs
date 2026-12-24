@@ -164,6 +164,10 @@ impl ArchiveItem {
                 }
             }
         }
+        self.mark_changed_now();
+    }
+
+    pub fn mark_changed_now(&mut self) {
         self.mtime = in_whole_seconds(SystemTime::now());
         self.ctime = self.mtime;
     }

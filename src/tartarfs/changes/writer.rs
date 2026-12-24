@@ -76,13 +76,24 @@ impl Changes {
     }
 
     fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
-        let mut batch = self.take_batch(round);
+        let batch = self.take_batch(round);
         debug!("Saving {} items", batch.len());
         // deleted entries come later than some that take over their path now, and would hide them
         let deleted = mem::take(&mut self.state_mut().deleted);
         tail.discard(deleted)?;
-        self.save_changed_headers(tail, &mut batch)?;
-        self.append(tail, &batch)
+        let (saved, unsaved) = self.replace_headers(tail, batch)?;
+        self.append(tail, &unsaved)?;
+        if unsaved.is_empty() && !saved.is_empty() {
+            tail.sync()?;
+        }
+
+        let mut state = self.state_mut();
+        for saved in saved {
+            if state.items.get(&saved.inode).map(|item| item.version) == Some(saved.version) {
+                state.unsaved.remove(&saved.inode);
+            }
+        }
+        Ok(())
     }
 
     fn move_misplaced(&self, tail: &mut Tail) -> io::Result<()> {
@@ -117,34 +128,27 @@ impl Changes {
         tail.discard(outdated)
     }
 
-    /// Save the items that differ only in a block of their header, and leave the rest.
-    fn save_changed_headers(&self, tail: &Tail, batch: &mut Vec<Unsaved>) -> io::Result<()> {
+    /// Save the items that differ only in a block of their header, and return them and the rest.
+    fn replace_headers(
+        &self,
+        tail: &Tail,
+        batch: Vec<Unsaved>,
+    ) -> io::Result<(Vec<Unsaved>, Vec<Unsaved>)> {
         let mut saved = Vec::new();
-        for unsaved in mem::take(batch) {
-            let is_replaced = match unsaved.entry_with_same_content() {
+        let mut unsaved = Vec::new();
+        for item in batch {
+            let is_replaced = match item.entry_with_same_content() {
                 Some(entry) => {
-                    let header = unsaved.encode_header(&self.archive_file)?;
-                    tail.replace_header(entry, &header)?
+                    tail.replace_header(entry, &item.encode_header(&self.archive_file)?)?
                 }
                 None => false,
             };
             match is_replaced {
-                true => saved.push(unsaved),
-                false => batch.push(unsaved),
+                true => saved.push(item),
+                false => unsaved.push(item),
             }
         }
-        if saved.is_empty() {
-            return Ok(());
-        }
-
-        tail.sync()?;
-        let mut state = self.state_mut();
-        for unsaved in saved {
-            if state.items.get(&unsaved.inode).map(|item| item.version) == Some(unsaved.version) {
-                state.unsaved.remove(&unsaved.inode);
-            }
-        }
-        Ok(())
+        Ok((saved, unsaved))
     }
 
     fn take_batch(&self, round: &Round) -> Vec<Unsaved> {
