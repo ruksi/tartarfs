@@ -1,3 +1,4 @@
+use super::moves::{Moved, TakenPaths};
 use super::state::State;
 use super::tail::Tail;
 use super::unsaved::{Unsaved, Written};
@@ -47,6 +48,14 @@ struct Round {
     is_last: bool,
 }
 
+/// What the state had to save at one moment.
+struct Batch {
+    items: Vec<Unsaved>,
+    moved: Vec<Moved>,
+    uncovered: Vec<Location>, // to erase before the deleted ones
+    deleted: Vec<Location>,
+}
+
 impl Changes {
     pub(super) fn save_until_finished(
         &self,
@@ -78,16 +87,17 @@ impl Changes {
 
     fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
         self.save_detached(tail)?;
-        let (mut batch, uncovered, deleted) = self.take_batch(round);
-        debug!("Saving {} items", batch.len());
-        if let Err(e) = tail.discard(uncovered) {
-            self.state_mut().deleted.extend(deleted);
+        let mut batch = self.take_batch(round);
+        debug!("Saving {} items", batch.items.len());
+        if let Err(e) = tail.discard(batch.uncovered) {
+            self.state_mut().deleted.extend(batch.deleted);
             return Err(e);
         }
         // deleted entries come later than some that take over their path now, and would hide them
-        tail.discard(deleted)?;
-        self.replace_headers(tail, &mut batch)?;
-        self.append(tail, &batch)
+        tail.discard(batch.deleted)?;
+        let taken = TakenPaths::new(&batch.moved, &self.archive_file)?;
+        self.replace_headers(tail, &mut batch.items, taken)?;
+        self.append(tail, &batch.items)
     }
 
     /// Save the original files that have something else over them, before it can be deleted.
@@ -146,8 +156,12 @@ impl Changes {
     }
 
     /// Save the items that differ only in a block of their headers.
-    fn replace_headers(&self, tail: &Tail, batch: &mut [Unsaved]) -> io::Result<()> {
-        let mut taken = self.taken_paths()?;
+    fn replace_headers(
+        &self,
+        tail: &Tail,
+        batch: &mut [Unsaved],
+        mut taken: TakenPaths,
+    ) -> io::Result<()> {
         let mut waiting = HashMap::new();
         let mut ready = Vec::new();
         for (position, item) in batch.iter().enumerate() {
@@ -185,9 +199,7 @@ impl Changes {
         Ok(())
     }
 
-    /// Get the items to save, and the entries to erase in two parts, none of which belongs to those
-    /// items.
-    fn take_batch(&self, round: &Round) -> (Vec<Unsaved>, Vec<Location>, Vec<Location>) {
+    fn take_batch(&self, round: &Round) -> Batch {
         let mut state = self.state_mut();
         if round.is_last {
             state.forget_deleted();
@@ -197,13 +209,18 @@ impl Changes {
         let uncovered = mem::take(&mut state.uncovered);
         let deleted = mem::take(&mut state.deleted);
         let unsaved = state.unsaved.iter();
-        let batch = unsaved
+        let items = unsaved
             .filter(|inode| {
                 !state.is_open_for_writing(**inode) || round.includes_open_file(**inode)
             })
             .filter_map(|inode| state.unsaved(*inode))
             .collect();
-        (batch, uncovered, deleted)
+        Batch {
+            items,
+            moved: state.moved_items(),
+            uncovered,
+            deleted,
+        }
     }
 }
 

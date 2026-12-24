@@ -1,4 +1,4 @@
-use super::Changes;
+use super::state::State;
 use crate::inode::Inode;
 use crate::tartarfs::index::{path_inside_archive, Location};
 use std::collections::HashMap;
@@ -15,34 +15,45 @@ pub struct TakenPaths {
     owners: HashMap<PathBuf, Vec<Inode>>,
 }
 
-impl Changes {
-    pub fn taken_paths(&self) -> io::Result<TakenPaths> {
-        let state = self.state();
-        let moved = state.moved.iter().filter_map(|inode| {
-            let item = state.items.get(inode)?;
-            Some((*inode, item.entry.clone(), item.replaced.clone()))
-        });
-        let moved: Vec<_> = moved.collect();
-        drop(state);
+/// The entries that the archive has at such paths.
+pub struct Moved {
+    inode: Inode,
+    entry: Option<Location>,
+    replaced: Vec<Location>,
+}
 
-        let mut paths = HashMap::with_capacity(moved.len());
-        let mut owners: HashMap<_, Vec<_>> = HashMap::with_capacity(moved.len());
-        for (inode, entry, replaced) in moved {
-            for entry in &replaced {
-                let path = read_path(&self.archive_file, entry)?;
-                owners.entry(path).or_default().push(inode);
-            }
-            if let Some(entry) = entry {
-                let path = read_path(&self.archive_file, &entry)?;
-                owners.entry(path.clone()).or_default().push(inode);
-                paths.insert(inode, path);
-            }
-        }
-        Ok(TakenPaths { paths, owners })
+impl State {
+    pub fn moved_items(&self) -> Vec<Moved> {
+        let moved = self.moved.iter().filter_map(|inode| {
+            let item = self.items.get(inode)?;
+            Some(Moved {
+                inode: *inode,
+                entry: item.entry.clone(),
+                replaced: item.replaced.clone(),
+            })
+        });
+        moved.collect()
     }
 }
 
 impl TakenPaths {
+    pub fn new(moved: &[Moved], archive_file: &File) -> io::Result<Self> {
+        let mut paths = HashMap::with_capacity(moved.len());
+        let mut owners: HashMap<_, Vec<_>> = HashMap::with_capacity(moved.len());
+        for item in moved {
+            for entry in &item.replaced {
+                let path = read_path(archive_file, entry)?;
+                owners.entry(path).or_default().push(item.inode);
+            }
+            if let Some(entry) = &item.entry {
+                let path = read_path(archive_file, entry)?;
+                owners.entry(path.clone()).or_default().push(item.inode);
+                paths.insert(item.inode, path);
+            }
+        }
+        Ok(TakenPaths { paths, owners })
+    }
+
     pub fn is_free_for(&self, path: &Path, inode: Inode) -> bool {
         let owners = self.owners.get(path);
         owners.is_none_or(|owners| owners.iter().all(|owner| *owner == inode))
