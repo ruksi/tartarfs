@@ -4,6 +4,7 @@ use tar::Header;
 
 // small files are faster to read past than to seek over, and large ones the other way around
 const BUFFER_SIZE: usize = 64 * 1024;
+const SMALL_BUFFER_SIZE: usize = 2 * 1024;
 
 /// Reads an archive for the tar crate, and keeps what it has read ahead when it skips to a position
 /// inside that.
@@ -20,6 +21,17 @@ impl<'a> SkippingReader<'a> {
             position: 0,
             is_at_end: false,
         }
+    }
+
+    /// Read a few entries as if the archive started at a position.
+    pub fn starting_at(file: &'a File, position: u64) -> io::Result<Self> {
+        let mut reader = BufReader::with_capacity(SMALL_BUFFER_SIZE, file);
+        reader.seek(SeekFrom::Start(position))?;
+        Ok(SkippingReader {
+            reader,
+            position: 0,
+            is_at_end: false,
+        })
     }
 
     /// Whether the last read found nothing more.

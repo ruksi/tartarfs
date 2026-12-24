@@ -7,7 +7,7 @@ use crate::tartarfs::index::Location;
 use crate::tartarfs::skipping_reader::SkippingReader;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -375,8 +375,7 @@ impl ArchiveWriter {
 
     /// Get an entry that has no effect in the gap before a position.
     fn older_version_of_next(&self, position: u64) -> io::Result<Option<Vec<u8>>> {
-        let mut reader = SkippingReader::new(&self.archive_file);
-        reader.seek(SeekFrom::Start(position))?;
+        let reader = SkippingReader::starting_at(&self.archive_file, position)?;
         let mut for_link = None;
         for entry in Archive::new(reader).entries_with_seek()? {
             let entry = entry?;

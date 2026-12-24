@@ -644,10 +644,12 @@ fn test_rename_original_items() -> io::Result<()> {
         fs::write(source.join(name), format!("first {name}"))?;
     }
     symlink("../log", source.join("one/link"))?;
+    write_sparse_file(&source.join("disk.img"))?;
     let archive = source.join("files.tar");
     let tar = |args: &[&str]| Command::new("tar").current_dir(source).args(args).status();
     let archived = [
-        &["-cf", "files.tar", "--no-recursion", "one", "one/link"],
+        &["-cf", "files.tar", "--no-recursion", "--sparse"],
+        &["one", "one/link", "disk.img"][..],
         &files[..],
     ]
     .concat();
@@ -679,6 +681,7 @@ fn test_rename_original_items() -> io::Result<()> {
         rename("over.new", "over")?;
         rename("implied/1", "two/1")?;
         rename("moved", &long_name)?;
+        rename("disk.img", "renamed.img")?;
         fs::write(directory.join("log"), "new")?;
     }
     sync_files(&mounted.mount_path)?;

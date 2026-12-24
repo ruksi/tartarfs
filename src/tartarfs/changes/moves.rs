@@ -1,11 +1,11 @@
 use super::state::State;
 use crate::inode::Inode;
 use crate::tartarfs::index::{path_inside_archive, Location};
+use crate::tartarfs::skipping_reader::SkippingReader;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io;
 use std::ops::Bound;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use tar::Archive;
 
@@ -105,9 +105,8 @@ impl TakenPaths {
 }
 
 fn read_path(archive_file: &File, entry: &Location) -> io::Result<PathBuf> {
-    let mut header = vec![0; (entry.content - entry.start) as usize];
-    archive_file.read_exact_at(&mut header, entry.start)?;
-    let mut archive = Archive::new(&header[..]);
+    let reader = SkippingReader::starting_at(archive_file, entry.start)?;
+    let mut archive = Archive::new(reader);
     match archive.entries()?.next() {
         Some(entry) => Ok(path_inside_archive(&entry?.path()?)),
         None => Err(io::ErrorKind::InvalidData.into()),
