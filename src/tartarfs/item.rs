@@ -155,8 +155,14 @@ impl ArchiveItem {
 
     /// Note that a file has been written to.
     pub fn mark_written(&mut self, new_size: u64) {
-        if let Content::File { size, .. } = &mut self.content {
-            *size = new_size;
+        match &mut self.content {
+            Content::File { size, .. } => *size = new_size,
+            content => {
+                *content = Content::File {
+                    size: new_size,
+                    offset: 0, // until the archive has the new content
+                }
+            }
         }
         self.mtime = in_whole_seconds(SystemTime::now());
         self.ctime = self.mtime;

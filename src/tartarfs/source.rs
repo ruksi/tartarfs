@@ -87,16 +87,17 @@ impl Source {
 
     pub fn is_same_as(&self, other: &Self) -> bool {
         use Staged::{InMemory, OnDisk};
-        self.size == other.size
-            && match (&self.data, &other.data) {
-                (Data::Archived { offset: one }, Data::Archived { offset: other }) => one == other,
-                (Data::ArchivedPieces(one), Data::ArchivedPieces(other)) => Arc::ptr_eq(one, other),
-                (Data::Staged(InMemory(one)), Data::Staged(InMemory(other))) => {
-                    Arc::ptr_eq(one, other)
-                }
-                (Data::Staged(OnDisk(one)), Data::Staged(OnDisk(other))) => Arc::ptr_eq(one, other),
-                _ => false,
+        match (&self.data, &other.data) {
+            (Data::Archived { offset: one }, Data::Archived { offset: another }) => {
+                one == another && self.size == other.size
             }
+            (Data::ArchivedPieces(one), Data::ArchivedPieces(another)) => Arc::ptr_eq(one, another),
+            (Data::Staged(InMemory(one)), Data::Staged(InMemory(another))) => {
+                Arc::ptr_eq(one, another)
+            }
+            (Data::Staged(OnDisk(one)), Data::Staged(OnDisk(another))) => Arc::ptr_eq(one, another),
+            _ => false,
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-use super::{Changes, Item, State};
+use super::{Changes, State};
 use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::source::{Data, Source, Staged, MEMORY_LIMIT};
@@ -22,19 +22,19 @@ impl Changes {
         let mut state = self.changeable_state()?;
         let inode = self.insert(&mut state, parent, name, attributes)?;
         state.open(inode, true);
-        let item = state.file_mut(inode)?;
-        Ok(item.attributes.get_file_attributes(inode))
+        let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
+        Ok(attributes.get_file_attributes(inode))
     }
 
     pub fn open(&self, inode: Inode, is_for_writing: bool) -> Result<(), Errno> {
-        if is_for_writing && self.index.get(inode).is_some() {
-            return Err(Errno::EPERM);
-        }
         let mut state = match is_for_writing {
             true => self.changeable_state()?,
             false => self.state_mut(),
         };
-        state.attributes(inode).ok_or(Errno::ENOENT)?;
+        let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
+        if is_for_writing && attributes.links > 1 {
+            return Err(Errno::EPERM);
+        }
         state.open(inode, is_for_writing);
         Ok(())
     }
@@ -88,18 +88,19 @@ impl Changes {
     }
 
     fn edit(&self, inode: Inode, edit: Edit) -> Result<(), Errno> {
-        if self.index.get(inode).is_some() {
-            return Err(Errno::EPERM);
-        }
         loop {
             let mut state = self.changeable_state()?;
+            if state.attributes(inode).is_some_and(|item| item.links > 1) {
+                return Err(Errno::EPERM);
+            }
             let source = state.source(inode)?;
             let new_size = edit.new_size(source.size);
             if let Data::Staged(Staged::InMemory(_)) = source.data
                 && new_size <= MEMORY_LIMIT
             {
                 drop(source); // otherwise the content would be copied
-                if let Some(staged) = &mut state.file_mut(inode)?.staged {
+                let item = state.items.get_mut(&inode).ok_or(Errno::ENOENT)?;
+                if let Some(staged) = &mut item.staged {
                     edit.apply(staged)?;
                 }
                 self.mark_edited(&mut state, inode, &edit);
@@ -117,7 +118,7 @@ impl Changes {
             edit.apply(&mut staged)?;
             let mut state = self.changeable_state()?;
             if state.has_source(inode, &source) {
-                state.file_mut(inode)?.staged = Some(staged);
+                state.item_mut(inode).ok_or(Errno::ENOENT)?.staged = Some(staged);
                 self.mark_edited(&mut state, inode, &edit);
                 return Ok(());
             }
@@ -126,7 +127,8 @@ impl Changes {
 
     fn mark_edited(&self, state: &mut State, inode: Inode, edit: &Edit) {
         if let Some(item) = state.items.get_mut(&inode)
-            && let Content::File { size, .. } = item.attributes.content
+            && let Content::File { size, .. } | Content::SparseFile { size, .. } =
+                item.attributes.content
         {
             item.attributes.mark_written(edit.new_size(size));
         }
@@ -195,11 +197,6 @@ impl State {
     pub fn is_open_for_writing(&self, inode: Inode) -> bool {
         let handles = self.open_files.get(&inode);
         handles.is_some_and(|handles| handles.for_writing > 0)
-    }
-
-    fn file_mut(&mut self, inode: Inode) -> Result<&mut Item, Errno> {
-        // what the archive had when it was mounted isn't here, and never changes
-        self.items.get_mut(&inode).ok_or(Errno::EPERM)
     }
 
     pub fn source(&self, inode: Inode) -> Result<Source, Errno> {

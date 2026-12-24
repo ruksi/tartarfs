@@ -411,8 +411,6 @@ fn test_resize() -> io::Result<()> {
     drop(file);
     fs::write(&path, "written over")?;
 
-    let original = fs::write(mounted.mount_path.join("original/note.txt"), "");
-    assert_eq!(original.unwrap_err().kind(), ErrorKind::PermissionDenied);
     let mounted = mounted.remount()?;
     mounted.assert_is_file("numbers.bin", None, Some("written over"));
     Ok(())
@@ -652,14 +650,45 @@ fn test_write_more_than_can_wait() -> io::Result<()> {
 }
 
 #[test]
-fn test_original_files_never_change() -> io::Result<()> {
-    let mounted = TestSetup::writable(&padded_archive()?)?;
-    let path = mounted.mount_path.join("original/note.txt");
+fn test_change_original_files() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    fs::write(source_dir.path().join("note.txt"), "secret")?;
+    fs::write(source_dir.path().join("large.bin"), vec![b'a'; 3_000_000])?;
+    fs::write(source_dir.path().join("read.txt"), "unchanged")?;
+    write_sparse_file(&source_dir.path().join("disk.img"))?;
+    let args = ["--sparse", "note.txt", "large.bin", "read.txt", "disk.img"];
+    let mounted = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
+    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
 
-    let opened = fs::OpenOptions::new().append(true).open(&path);
+    let read_before = fs::File::open(mounted.mount_path.join("large.bin"))?;
+    for directory in [source_dir.path(), &mounted.mount_path] {
+        fs::write(directory.join("note.txt"), "public")?;
+        for (name, position) in [("large.bin", 2_000_000), ("disk.img", 131_000)] {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(directory.join(name))?;
+            file.write_all_at(&[b'b'; 2_000], position)?;
+            file.set_len(position + 200_000)?;
+        }
+    }
 
-    assert_eq!(opened.unwrap_err().kind(), ErrorKind::PermissionDenied);
-    mounted.assert_is_file("original/note.txt", None, Some("hello"));
+    let mut read_after = vec![0; 10];
+    read_before.read_exact_at(&mut read_after, 2_000_000)?;
+    assert_eq!(read_after, [b'b'; 10]);
+    drop(read_before);
+    let assert_same = |directory: &Path| -> io::Result<()> {
+        for name in ["note.txt", "large.bin", "read.txt", "disk.img"] {
+            let expected = fs::read(source_dir.path().join(name))?;
+            assert!(fs::read(directory.join(name))? == expected, "{name}");
+        }
+        Ok(())
+    };
+    assert_same(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert_same(&mounted.mount_path)?;
+    assert_same(mounted.extract()?.path())?;
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    assert!(!archive.contains("secret"), "old content is left");
     Ok(())
 }
 
