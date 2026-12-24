@@ -6,6 +6,9 @@ use tar::{EntryType, Header};
 /// The keys of attributes that can be under the names of different programs.
 const PREFIXES: [&str; 2] = ["SCHILY.xattr.", "LIBARCHIVE.xattr."];
 
+/// How much longer the key of a comment is than the one of a time.
+const EXTRA_SIZE: usize = "comment".len() - "mtime".len();
+
 /// What an entry has in addition to its header, like extended attributes, in the pax format.
 #[derive(Clone, Default)]
 pub struct Records {
@@ -109,6 +112,25 @@ impl Records {
                 _ => true,
             }
         });
+    }
+
+    /// The same entry with empty comments in place of the exact time, so that it stays as long.
+    pub fn encode_without_mtime(&self) -> Vec<u8> {
+        let mut others = self.clone();
+        for record in &mut others.records {
+            let size = record.value().len();
+            if record.key() == b"mtime" && size > EXTRA_SIZE {
+                *record = Record::new("comment", &vec![b' '; size - EXTRA_SIZE]);
+            }
+        }
+        others.encode()
+    }
+
+    /// Leave out empty comments, which nothing needs in another place.
+    pub fn remove_empty_comments(&mut self) {
+        let is_empty = |record: &Record| record.value().iter().all(|byte| *byte == b' ');
+        self.records
+            .retain(|record| record.key() != b"comment" || !is_empty(record));
     }
 
     /// The entry with all the records, if there are any.

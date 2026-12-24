@@ -48,6 +48,15 @@ fn saved_versions(archive_path: &Path, path: &str) -> io::Result<Vec<String>> {
     Ok(versions)
 }
 
+/// Where an archive has the content of each entry.
+fn content_positions(archive_path: &Path) -> io::Result<Vec<u64>> {
+    let mut archive = Archive::new(fs::File::open(archive_path)?);
+    let entries = archive.entries()?;
+    entries
+        .map(|entry| Ok(entry?.raw_file_position()))
+        .collect()
+}
+
 /// Everything in a directory, with the content or target of each and the first of its names.
 fn describe(directory: &Path) -> io::Result<Vec<(PathBuf, String)>> {
     let mut first_names = HashMap::new();
@@ -335,6 +344,43 @@ fn test_edit_in_place() -> io::Result<()> {
 }
 
 #[test]
+fn test_edit_files_with_exact_times_in_place() -> io::Result<()> {
+    let content = "large".repeat(300_000);
+    let mut builder = Builder::new(Vec::new());
+    for name in ["edited.bin", "last.log"] {
+        let mut header = Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_mtime(1_000_000_000);
+        header.set_size(content.len() as u64);
+        builder.append_pax_extensions([("mtime", &b"1000000000.25"[..])])?;
+        builder.append_data(&mut header, name, content.as_bytes())?;
+    }
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    let positions = content_positions(&mounted.archive_path)?;
+
+    for (name, position) in [("edited.bin", 10), ("last.log", content.len() as u64)] {
+        let path = mounted.mount_path.join(name);
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.write_all_at(b"changed", position)?;
+        file.sync_all()?;
+    }
+
+    assert_eq!(content_positions(&mounted.archive_path)?, positions);
+    let expected = describe(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert_eq!(content_positions(&mounted.archive_path)?, positions);
+    let extracted = mounted.extract()?;
+    assert!(describe(&mounted.mount_path)? == expected);
+    assert!(describe(extracted.path())? == expected);
+    for name in ["edited.bin", "last.log"] {
+        let time = fs::metadata(mounted.mount_path.join(name))?.modified()?;
+        assert!(time > SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_001));
+        assert_eq!(fs::metadata(extracted.path().join(name))?.modified()?, time);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_grow_in_place() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = |name: &str| mounted.mount_path.join(name);
@@ -444,6 +490,8 @@ fn test_change_attributes_of_every_type() -> io::Result<()> {
     let source_dir = TempDir::new()?;
     let source = |name: &str| source_dir.path().join(name);
     fs::write(source("note.txt"), "hello")?;
+    fs::hard_link(source("note.txt"), source("other name.txt"))?;
+    fs::create_dir(source("directory"))?;
     fs::write(source(&long_name), "long")?;
     symlink("note.txt", source("link"))?;
     write_sparse_file(&source("disk.img"))?;
@@ -464,15 +512,18 @@ fn test_change_attributes_of_every_type() -> io::Result<()> {
         let mut args = vec![
             &option,
             "--sort=name",
+            "directory",
             "disk.img",
             "link",
             "note.txt",
+            "other name.txt",
             "pipe",
         ];
         args.extend((format != "ustar").then_some("--sparse"));
         args.extend((format != "ustar").then_some(&*long_name));
         let mounted = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
         let old_owner = owner(&mounted.archive_path)?;
+        let positions = content_positions(&mounted.archive_path)?;
         let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
         for name in mounted.list("") {
             let path = mounted.mount_path.join(name);
@@ -484,6 +535,8 @@ fn test_change_attributes_of_every_type() -> io::Result<()> {
         }
 
         let mounted = mounted.remount()?;
+        let new_positions = content_positions(&mounted.archive_path)?;
+        assert_eq!(new_positions, positions, "{format}");
         let extracted = mounted.extract()?;
         for directory in [&mounted.mount_path, extracted.path()] {
             for name in mounted.list("") {
@@ -571,9 +624,23 @@ fn test_change_files_with_extended_attributes() -> io::Result<()> {
     ];
     assert_has(&archive, &expected, "after changing the mode");
 
+    let before = archive;
+    fs::File::open(path("renamed.txt"))?.set_modified(SystemTime::now())?;
+    let archive = saved()?;
+    let no_time = "comment=           \n";
+    let expected = [(color, 2), (capability, 1), (time, 1), (no_time, 1)];
+    assert_has(&archive, &expected, "after changing the time");
+    assert_eq!(positions(&archive), positions(&before), "a file was copied");
+
     fs::write(path("renamed.txt"), "edited")?;
     let archive = saved()?;
-    let expected = [(color, 2), (capability, 0), (new_acl, 1), (time, 1)];
+    let expected = [
+        (color, 2),
+        (capability, 0),
+        (new_acl, 1),
+        (time, 1),
+        (no_time, 0),
+    ];
     assert_has(&archive, &expected, "after editing");
     let expected = describe(&mounted.mount_path)?;
     let mounted = mounted.remount()?;

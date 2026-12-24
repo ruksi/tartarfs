@@ -292,6 +292,18 @@ impl ArchiveWriter {
         Ok(changed.len() <= 1)
     }
 
+    /// Change the records before a header if they differ in one block. Return whether they did.
+    pub fn replace_records(&mut self, entry: &Location, records: &[u8]) -> io::Result<bool> {
+        let changed = self.changed_blocks_from(entry.start, records)?;
+        let [(position, block)] = changed[..] else {
+            return Ok(false);
+        };
+        self.archive_file.write_all_at(block, position)?;
+        self.has_unsynced_headers = true;
+        self.is_changed = true;
+        Ok(true)
+    }
+
     pub fn has_separators_for(&self, entry: &Location) -> bool {
         self.separators_for(entry).next().is_some()
     }
@@ -363,19 +375,26 @@ impl ArchiveWriter {
         entry: &Location,
         header: &'a [u8],
     ) -> io::Result<Option<Vec<(u64, &'a [u8])>>> {
-        if entry.content - entry.start != header.len() as u64 {
-            return Ok(None);
+        match entry.content - entry.start == header.len() as u64 {
+            true => self.changed_blocks_from(entry.start, header).map(Some),
+            false => Ok(None),
         }
-        let mut old_header = vec![0; header.len()];
-        self.archive_file
-            .read_exact_at(&mut old_header, entry.start)?;
-        let blocks = old_header.chunks(BLOCK_SIZE).zip(header.chunks(BLOCK_SIZE));
-        let positions = (entry.start..).step_by(BLOCK_SIZE);
+    }
+
+    fn changed_blocks_from<'a>(
+        &self,
+        start: u64,
+        blocks: &'a [u8],
+    ) -> io::Result<Vec<(u64, &'a [u8])>> {
+        let mut old_blocks = vec![0; blocks.len()];
+        self.archive_file.read_exact_at(&mut old_blocks, start)?;
+        let blocks = old_blocks.chunks(BLOCK_SIZE).zip(blocks.chunks(BLOCK_SIZE));
+        let positions = (start..).step_by(BLOCK_SIZE);
         let changed = positions
             .zip(blocks)
             .filter(|(_, (old, new))| old != new)
             .map(|(position, (_, new))| (position, new));
-        Ok(Some(changed.collect()))
+        Ok(changed.collect())
     }
 
     pub fn sync(&mut self) -> io::Result<()> {

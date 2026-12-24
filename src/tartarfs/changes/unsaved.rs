@@ -103,8 +103,42 @@ impl Unsaved {
             }
     }
 
-    /// Make the entry of a large file longer if most of the content is there already, and if there's
-    /// space after it. Return whether that was done.
+    /// Whether the entry of a large file can be longer, as most of the content is there already and
+    /// there's space after it.
+    fn can_grow(&self, entry: &Location, archive: &ArchiveWriter) -> bool {
+        let new_end = entry.content + self.size().next_multiple_of(BLOCK_SIZE as u64);
+        let is_growing = self.size() > MEMORY_LIMIT && new_end > entry.end;
+        let staged = self.staged.as_ref();
+        !self.needs_new_entry
+            && is_growing
+            && staged.is_some_and(|staged| is_mostly_kept(staged, self.size()))
+            && archive.has_space_after(entry, new_end)
+    }
+
+    /// Leave an outdated time only in the header, where the new one can take its place in the same
+    /// step as everything else. Return whether the archive has to be synced before that.
+    pub fn remove_old_mtime(
+        &self,
+        archive: &mut ArchiveWriter,
+        archive_file: &File,
+    ) -> io::Result<bool> {
+        let entry = self.entry.as_ref();
+        let Some(entry) = entry.filter(|e| self.fits_in(e) || self.can_grow(e, archive)) else {
+            return Ok(false);
+        };
+        let mut is_changed = false;
+        let links = self.links.iter().filter_map(|link| link.entry.as_ref());
+        for entry in links.chain([entry]) {
+            let old_header = OldHeader::read(entry, archive_file)?;
+            let item = &self.version.attributes;
+            if let Some(records) = old_header.records_without_old_mtime(item) {
+                is_changed |= archive.replace_records(entry, &records)?;
+            }
+        }
+        Ok(is_changed)
+    }
+
+    /// Make the entry of a file longer if that's possible. Return whether it was.
     ///
     /// If it stops halfway, what hasn't been synced of the file can be damaged. That can't happen
     /// with a new entry, but writing one takes longer the more of the content stays the same.
@@ -112,16 +146,11 @@ impl Unsaved {
         let (Some(entry), Some(staged)) = (&self.entry, &self.staged) else {
             return Ok(false);
         };
-        let old_size = entry.end - entry.content;
-        let new_end = entry.content + self.size().next_multiple_of(BLOCK_SIZE as u64);
-        let is_growing = self.size() > MEMORY_LIMIT && new_end > entry.end;
-        if self.needs_new_entry
-            || !is_growing
-            || !is_mostly_kept(staged, self.size())
-            || !archive.has_space_after(entry, new_end)
-        {
+        if !self.can_grow(entry, archive) {
             return Ok(false);
         }
+        let old_size = entry.end - entry.content;
+        let new_end = entry.content + self.size().next_multiple_of(BLOCK_SIZE as u64);
         let old_header = self.old_header(archive_file)?;
         let header = self.encode_header(old_header.as_ref())?;
         if !archive.can_replace_header(entry, &header)? {
@@ -371,9 +400,7 @@ impl Unsaved {
         archive_file: &File,
     ) -> io::Result<Vec<u8>> {
         let (path, target) = (self.archived(&link.path), self.archived(&self.path));
-        let entry = link.entry.as_ref();
-        let old = entry.map(|entry| OldHeader::read(entry, archive_file));
-        let old = old.transpose()?;
+        let old = self.read_old_header(link.entry.as_ref(), archive_file)?;
         let item = &self.version.attributes;
         Ok(encode_hard_link(
             &path,
@@ -396,10 +423,19 @@ impl Unsaved {
     }
 
     fn old_header(&self, archive_file: &File) -> io::Result<Option<OldHeader>> {
-        let entry = self.entry.as_ref();
-        entry
-            .map(|entry| OldHeader::read(entry, archive_file))
-            .transpose()
+        self.read_old_header(self.entry.as_ref(), archive_file)
+    }
+
+    fn read_old_header(
+        &self,
+        entry: Option<&Location>,
+        archive_file: &File,
+    ) -> io::Result<Option<OldHeader>> {
+        let read = match self.needs_new_entry {
+            true => OldHeader::read_for_new_entry,
+            false => OldHeader::read,
+        };
+        entry.map(|entry| read(entry, archive_file)).transpose()
     }
 
     /// How much the archive will have of the content, which is less than all for sparse files.

@@ -237,21 +237,25 @@ impl Changes {
         }
 
         while !ready.is_empty() {
+            let mut needs_sync = false;
+            for position in &ready {
+                needs_sync |= batch[*position].remove_old_mtime(archive, &self.archive_file)?;
+            }
+
             let mut renamed = Vec::new();
             for position in &ready {
                 renamed.extend(batch[*position].entries_to_free(archive, &self.archive_file)?);
             }
             archive.free(&renamed)?;
 
-            let mut has_longer_content = false;
             for position in &ready {
                 let item = &mut batch[*position];
                 if item.grow(archive, &self.archive_file)? {
                     self.state_mut().mark_grown(item);
                 }
-                has_longer_content |= item.replace_content(archive, &self.archive_file)?;
+                needs_sync |= item.replace_content(archive, &self.archive_file)?;
             }
-            if has_longer_content {
+            if needs_sync {
                 archive.sync()?;
             }
 

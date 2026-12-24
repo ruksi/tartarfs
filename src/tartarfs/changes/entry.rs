@@ -178,6 +178,13 @@ impl OldHeader {
         })
     }
 
+    /// Read what a new entry can have from an old one.
+    pub fn read_for_new_entry(entry: &Location, archive_file: &File) -> io::Result<Self> {
+        let mut old_header = OldHeader::read(entry, archive_file)?;
+        old_header.records.remove_empty_comments();
+        Ok(old_header)
+    }
+
     pub fn size(&self) -> Option<u64> {
         self.header.entry_size().ok()
     }
@@ -192,6 +199,15 @@ impl OldHeader {
 
     fn mtime(&self) -> Option<u64> {
         self.records.mtime().or(self.header.mtime().ok())
+    }
+
+    /// The records without an outdated time, if there is one that the header has too.
+    pub fn records_without_old_mtime(&self, item: &ArchiveItem) -> Option<Vec<u8>> {
+        let exact = self.records.mtime()?;
+        let rounded = self.header.mtime().ok()?;
+        let is_same = rounded.checked_sub(exact).is_some_and(|rest| rest <= 1);
+        let is_outdated = exact != item.mtime_in_seconds();
+        (is_same && is_outdated).then(|| self.records.encode_without_mtime())
     }
 
     /// The records that are still right for a new header.
