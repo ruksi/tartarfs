@@ -81,7 +81,7 @@ impl TartarFS {
     }
 
     /// Get what saves the changes, which has to be finished after unmounting.
-    pub(crate) fn saver(&self) -> impl Fn() -> io::Result<()> + Send + Sync + 'static {
+    pub(crate) fn saver(&self) -> impl Fn() -> io::Result<()> + Clone + Send + Sync + 'static {
         let changes = self.changes.clone();
         move || changes.as_ref().map_or(Ok(()), |changes| changes.finish())
     }

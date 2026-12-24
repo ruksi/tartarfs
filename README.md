@@ -41,6 +41,16 @@ fusermount3 -u out
 umount out
 ```
 
+Mounting several tar files:
+
+```bash
+# mounts them at data/alpha, data/beta and data/gamma
+cargo run -- --into data alpha.tar beta.tar gamma.tar
+```
+
+They are mounted by one process. Ctrl+C unmounts all of them, and unmounting one leaves the others. If one of them can't
+be read, none are mounted.
+
 Changing files:
 
 ```bash

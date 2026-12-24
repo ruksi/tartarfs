@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -14,7 +14,7 @@ const MOUNT: &str = "out";
 /// The program running in a workspace of its own, using relative paths.
 struct Cli {
     child: Child,
-    mount_path: PathBuf,
+    mount_paths: Vec<PathBuf>,
     workspace: TempDir,
 }
 
@@ -28,57 +28,61 @@ impl Cli {
     }
 
     fn start_with(options: &[&str], mount: &str, archive: Option<&[u8]>) -> io::Result<Self> {
-        Self::start_command(mount, archive, |command| command.args(options))
+        let archive = archive.map(|content| (ARCHIVE, content));
+        let args = [&[ARCHIVE, mount], options].concat();
+        Self::start_command(&args, &[mount], archive.as_slice(), |command| command)
     }
 
     fn start_command(
-        mount: &str,
-        archive: Option<&[u8]>,
+        args: &[&str],
+        mounts: &[&str],
+        archives: &[(&str, &[u8])],
         configure: impl FnOnce(&mut Command) -> &mut Command,
     ) -> io::Result<Self> {
         let workspace = TempDir::new()?;
-        if let Some(archive) = archive {
-            fs::write(workspace.path().join(ARCHIVE), archive)?;
+        for (name, content) in archives {
+            fs::write(workspace.path().join(name), content)?;
         }
+        let directory = workspace.path().canonicalize()?;
+        let mount_paths = mounts.iter().map(|mount| directory.join(mount));
         let mut command = Command::new(env!("CARGO_BIN_EXE_tartarfs"));
         command
-            .args([ARCHIVE, mount])
+            .args(args)
             .current_dir(&workspace)
             .stdout(Stdio::piped());
         let child = configure(&mut command).spawn()?;
         Ok(Self {
             child,
-            mount_path: workspace
-                .path()
-                .canonicalize()?
-                .join(mount)
-                .components()
+            mount_paths: mount_paths
+                .map(|path| path.components().collect())
                 .collect(),
             workspace,
         })
     }
 
-    fn read_from_archive(&self, path: &str) -> io::Result<Vec<u8>> {
+    fn read_from(&self, archive: &str, path: &str) -> io::Result<Vec<u8>> {
         let output = Command::new("tar")
-            .args(["--extract", "--to-stdout", "--file", ARCHIVE, path])
+            .args(["--extract", "--to-stdout", "--file", archive, path])
             .current_dir(&self.workspace)
             .output()?;
-        assert!(output.status.success(), "{path} is not in the archive");
+        assert!(output.status.success(), "{path} is not in {archive}");
         Ok(output.stdout)
     }
 
-    fn is_mounted(&self) -> io::Result<bool> {
+    fn mounted(&self) -> io::Result<Vec<&Path>> {
         let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-        Ok(mounts
-            .lines()
-            .any(|line| line.split(' ').nth(4) == self.mount_path.to_str()))
+        let mounts: Vec<_> = mounts.lines().map(|line| line.split(' ').nth(4)).collect();
+        let paths = self.mount_paths.iter().map(PathBuf::as_path);
+        Ok(paths
+            .filter(|path| mounts.contains(&path.to_str()))
+            .collect())
     }
 
-    /// Wait until the archive is mounted, or return false if the program exits instead.
+    /// Wait until everything is mounted, or return false if the program exits instead.
     fn wait_for_mount(&self) -> io::Result<bool> {
         let mounts = File::open("/proc/self/mountinfo")?;
         let stdout = self.child.stdout.as_ref().expect("stdout is piped");
-        while !self.is_mounted()? {
+        while self.mounted()?.len() < self.mount_paths.len() {
             // the kernel reports changed mounts as POLLPRI, and an exit closes stdout
             let mut events = [(mounts.as_raw_fd(), libc::POLLPRI), (stdout.as_raw_fd(), 0)].map(
                 |(fd, events)| libc::pollfd {
@@ -111,11 +115,8 @@ impl Cli {
     }
 
     /// Unmount lazily, as a desktop can be looking at a new mount.
-    fn unmount(&self) -> io::Result<()> {
-        let status = Command::new("fusermount")
-            .arg("-uz")
-            .arg(&self.mount_path)
-            .status()?;
+    fn unmount(&self, path: &Path) -> io::Result<()> {
+        let status = Command::new("fusermount").arg("-uz").arg(path).status()?;
         assert!(status.success(), "failed to unmount");
         Ok(())
     }
@@ -132,8 +133,8 @@ impl Drop for Cli {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if self.is_mounted().unwrap_or(true) {
-            let _ = self.unmount();
+        for path in self.mounted().unwrap_or_default() {
+            let _ = self.unmount(path);
         }
     }
 }
@@ -159,7 +160,10 @@ fn test_unreadable_archives_are_refused() -> io::Result<()> {
 
         assert!(!cli.wait_for_mount()?, "{case} archive was mounted");
         assert!(!cli.child.wait()?.success(), "{case} archive succeeded");
-        assert!(!cli.mount_path.exists(), "{case} archive left a directory");
+        assert!(
+            !cli.mount_paths[0].exists(),
+            "{case} archive left a directory"
+        );
     }
     Ok(())
 }
@@ -179,11 +183,11 @@ fn test_mounted_until_interrupted() -> io::Result<()> {
     assert!(cli.wait_for_mount()?);
 
     assert!(!cli.exits_within(Duration::from_secs(2))?, "exited early");
-    assert_eq!(fs::read(cli.mount_path.join("greeting.txt"))?, b"hello");
+    assert_eq!(fs::read(cli.mount_paths[0].join("greeting.txt"))?, b"hello");
 
     cli.signal(libc::SIGINT)?;
     assert!(cli.child.wait()?.success());
-    assert!(!cli.is_mounted()?, "left the archive mounted");
+    assert!(cli.mounted()?.is_empty(), "left the archive mounted");
     Ok(())
 }
 
@@ -192,7 +196,7 @@ fn test_exits_when_unmounted() -> io::Result<()> {
     let mut cli = Cli::start(Some(&archive_with_file(b"hello")?))?;
     assert!(cli.wait_for_mount()?);
 
-    cli.unmount()?;
+    cli.unmount(&cli.mount_paths[0])?;
 
     assert!(cli.child.wait()?.success());
     Ok(())
@@ -207,7 +211,7 @@ fn test_unmounts_when_terminated() -> io::Result<()> {
         cli.signal(signal)?;
 
         assert!(cli.child.wait()?.success(), "failed on signal {signal}");
-        assert!(!cli.is_mounted()?, "signal {signal} left it mounted");
+        assert!(cli.mounted()?.is_empty(), "signal {signal} left it mounted");
     }
     Ok(())
 }
@@ -216,17 +220,17 @@ fn test_unmounts_when_terminated() -> io::Result<()> {
 fn test_saves_additions_before_exiting() -> io::Result<()> {
     let stops: [(&str, fn(&Cli) -> io::Result<()>); 2] = [
         ("interrupted", |cli| cli.signal(libc::SIGINT)),
-        ("unmounted", Cli::unmount),
+        ("unmounted", |cli| cli.unmount(&cli.mount_paths[0])),
     ];
     for (case, stop) in stops {
         let mut cli = Cli::start_with(&["--write"], MOUNT, Some(&archive_with_file(b"hello")?))?;
         assert!(cli.wait_for_mount()?);
-        fs::write(cli.mount_path.join("new.txt"), "new")?;
+        fs::write(cli.mount_paths[0].join("new.txt"), "new")?;
 
         stop(&cli)?;
 
         assert!(cli.child.wait()?.success(), "failed when {case}");
-        assert_eq!(cli.read_from_archive("new.txt")?, b"new");
+        assert_eq!(cli.read_from(ARCHIVE, "new.txt")?, b"new");
     }
     Ok(())
 }
@@ -235,13 +239,58 @@ fn test_saves_additions_before_exiting() -> io::Result<()> {
 fn test_saves_open_files_when_interrupted() -> io::Result<()> {
     let mut cli = Cli::start_with(&["--write"], MOUNT, Some(&archive_with_file(b"hello")?))?;
     assert!(cli.wait_for_mount()?);
-    let mut file = File::create(cli.mount_path.join("new.txt"))?;
+    let mut file = File::create(cli.mount_paths[0].join("new.txt"))?;
     file.write_all(b"unfinished")?;
 
     cli.signal(libc::SIGINT)?;
 
     assert!(cli.child.wait()?.success());
-    assert_eq!(cli.read_from_archive("new.txt")?, b"unfinished");
+    assert_eq!(cli.read_from(ARCHIVE, "new.txt")?, b"unfinished");
+    Ok(())
+}
+
+#[test]
+fn test_several_archives() -> io::Result<()> {
+    let archive = archive_with_file(b"hello")?;
+    let archives = [("alpha.tar", &archive[..]), ("beta.tar", &archive)];
+    let args = ["--write", "--into", "data", "alpha.tar", "beta.tar"];
+    let mounts = ["data/alpha", "data/beta"];
+    let stops: [(&str, fn(&Cli) -> io::Result<()>); 2] = [
+        ("interrupted", |cli| cli.signal(libc::SIGINT)),
+        ("unmounted", |cli| cli.unmount(&cli.mount_paths[0])),
+    ];
+    for (case, stop) in stops {
+        let mut cli = Cli::start_command(&args, &mounts, &archives, |command| command)?;
+        assert!(cli.wait_for_mount()?);
+        fs::write(cli.mount_paths[0].join("new.txt"), "alpha")?;
+        cli.unmount(&cli.mount_paths[1])?;
+        assert!(!cli.exits_within(Duration::from_secs(1))?, "exited early");
+        assert_eq!(fs::read(cli.mount_paths[0].join("new.txt"))?, b"alpha");
+
+        stop(&cli)?;
+
+        assert!(cli.child.wait()?.success(), "failed when {case}");
+        assert!(cli.mounted()?.is_empty(), "left mounted when {case}");
+        assert_eq!(cli.read_from("alpha.tar", "new.txt")?, b"alpha");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_conflicting_archives_are_refused() -> io::Result<()> {
+    let archive = archive_with_file(b"hello")?;
+    let archives = [("alpha.tar", &archive[..]), ("beta.tar", b"not a tar")];
+    for args in [
+        &["alpha.tar", "beta.tar"][..],
+        &["alpha.tar", "./alpha.tar"],
+    ] {
+        let args = [&["--into", "data"], args].concat();
+        let mut cli = Cli::start_command(&args, &["data/alpha"], &archives, |command| command)?;
+
+        assert!(!cli.wait_for_mount()?, "mounted {args:?}");
+        assert!(!cli.child.wait()?.success(), "succeeded with {args:?}");
+        assert!(!cli.workspace.path().join("data").exists());
+    }
     Ok(())
 }
 
@@ -250,19 +299,20 @@ fn test_mounted_over_the_directory_of_the_archive() -> io::Result<()> {
     let large = vec![b'x'; 5_000_000];
     let mut cli = Cli::start_with(&["--write"], ".", Some(&archive_with_file(b"hello")?))?;
     assert!(cli.wait_for_mount()?);
-    fs::write(cli.mount_path.join("large.bin"), &large)?;
+    fs::write(cli.mount_paths[0].join("large.bin"), &large)?;
 
     cli.signal(libc::SIGINT)?;
 
     assert!(cli.child.wait()?.success());
-    assert!(cli.read_from_archive("large.bin")? == large);
+    assert!(cli.read_from(ARCHIVE, "large.bin")? == large);
     Ok(())
 }
 
 #[test]
 fn test_fails_when_additions_do_not_fit() -> io::Result<()> {
     let archive = archive_with_file(b"hello")?;
-    let mut cli = Cli::start_command(MOUNT, Some(&archive), |command| {
+    let args = [ARCHIVE, MOUNT, "--write"];
+    let mut cli = Cli::start_command(&args, &[MOUNT], &[(ARCHIVE, &archive)], |command| {
         // the archive can't grow over this, like when the disk is full
         let limit = libc::rlimit {
             rlim_cur: 50_000,
@@ -277,11 +327,10 @@ fn test_fails_when_additions_do_not_fit() -> io::Result<()> {
                 }
             })
         }
-        .arg("--write")
     })?;
     assert!(cli.wait_for_mount()?);
 
-    let file = File::create(cli.mount_path.join("large.bin"))?;
+    let file = File::create(cli.mount_paths[0].join("large.bin"))?;
     file.write_all_at(&[b'x'; 100_000], 0)?;
     let synced = file.sync_all();
     let written = file.write_all_at(b"more", 0);
@@ -301,7 +350,7 @@ fn test_creates_a_missing_archive() -> io::Result<()> {
         let mut cli = Cli::start_with(&["--write"], MOUNT, None)?;
         assert!(cli.wait_for_mount()?);
         for name in names {
-            fs::write(cli.mount_path.join(name), "new")?;
+            fs::write(cli.mount_paths[0].join(name), "new")?;
         }
 
         cli.signal(libc::SIGINT)?;

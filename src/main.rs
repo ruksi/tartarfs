@@ -1,6 +1,5 @@
 use clap::Parser;
 use std::process::ExitCode;
-use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter};
 
 fn main() -> ExitCode {
@@ -9,13 +8,5 @@ fn main() -> ExitCode {
         .with_timer(fmt::time::UtcTime::rfc_3339())
         .init();
 
-    let args = tartarfs::cli::Args::parse();
-    info!("Archive: {}", args.archive_path);
-    info!("Mount: {}", args.mount_path);
-
-    if let Err(e) = tartarfs::cli::run(args) {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
-    }
-    ExitCode::SUCCESS
+    tartarfs::cli::run(tartarfs::cli::Args::parse())
 }
