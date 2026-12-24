@@ -230,6 +230,41 @@ fn test_add_pipes() -> io::Result<()> {
 }
 
 #[test]
+fn test_move_and_add_devices() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::Block);
+    header.set_mode(0o640);
+    header.set_size(0);
+    header.set_device_major(259)?;
+    header.set_device_minor(70_000)?;
+    builder.append_data(&mut header, "disk", io::empty())?;
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+    let long_name = "long".repeat(50);
+    let moved = mounted.mount_path.join(&long_name);
+    fs::rename(mounted.mount_path.join("disk"), &moved)?;
+    // anybody can add a device with this number, the others need root
+    let added = mounted.mount_path.join("added");
+    let made_device = Command::new("mknod")
+        .arg(&added)
+        .args(["c", "0", "0"])
+        .status()?;
+    assert!(made_device.success());
+
+    let mounted = mounted.remount()?;
+    assert_eq!(mounted.list(""), ["added", &long_name]);
+    let metadata = fs::symlink_metadata(moved)?;
+    assert!(metadata.file_type().is_block_device());
+    assert_eq!(metadata.rdev(), libc::makedev(259, 70_000));
+    assert_eq!(metadata.mode() & 0o777, 0o640);
+    let metadata = fs::symlink_metadata(added)?;
+    assert!(metadata.file_type().is_char_device());
+    assert_eq!(metadata.rdev(), 0);
+    Ok(())
+}
+
+#[test]
 fn test_write_in_any_order() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = mounted.mount_path.join("note.txt");
