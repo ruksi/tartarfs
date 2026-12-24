@@ -1003,7 +1003,7 @@ fn test_delete_original_items() -> io::Result<()> {
     assert_left(&mounted.mount_path)?;
     assert_left(mounted.extract()?.path())?;
     let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
-    assert_eq!(archive.matches("secret").count(), 2, "both of 6.txt");
+    assert_eq!(archive.matches("secret").count(), 1, "only 6.txt is left");
 
     let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
     fs::remove_file(mounted.mount_path.join("6.txt"))?;
@@ -1110,10 +1110,13 @@ fn test_reuse_the_space_of_older_versions() -> io::Result<()> {
 #[test]
 fn test_fill_gaps_from_an_earlier_mount() -> io::Result<()> {
     let source_dir = TempDir::new()?;
-    for (name, size) in [("1", 9), ("2", 5000), ("3", 9), ("4", 3_000_000), ("5", 9)] {
+    // the last one is large enough for the gaps not to be worth moving it
+    let sizes = [9, 5000, 9, 3_000_000, 12_000_000];
+    for (name, size) in ["1", "2", "3", "4", "5"].iter().zip(sizes) {
         fs::write(source_dir.path().join(name), "secret".repeat(size / 6 + 1))?;
     }
-    let args = ["--format=pax", "--pax-option=comment=kept", "."];
+    let args = ["--format=pax", "--pax-option=comment=kept"];
+    let args = [&args[..], &["1", "2", "3", "4", "5"]].concat();
     let mounted = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
     let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
     for name in ["2", "4"] {
@@ -1138,6 +1141,43 @@ fn test_fill_gaps_from_an_earlier_mount() -> io::Result<()> {
     assert!(has_comment(&archive_after), "a comment is gone");
     assert_eq!(describe(&mounted.mount_path)?, expected);
     assert_eq!(describe(mounted.extract()?.path())?, expected);
+    Ok(())
+}
+
+#[test]
+fn test_shrink_when_unmounting() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let source = |name: &str| source_dir.path().join(name);
+    let names = ["deleted", "1.txt", "disk.img", "2.txt", "link", "symlink"];
+    fs::write(source("deleted"), "x".repeat(1_900_000))?;
+    write_sparse_file(&source("disk.img"))?;
+    for name in ["1.txt", "2.txt"] {
+        fs::write(source(name), name.repeat(100_000))?;
+    }
+    fs::hard_link(source("disk.img"), source("link"))?;
+    symlink("1.txt", source("symlink"))?;
+
+    // the gap is large enough for disk.img only if that's sparse
+    for option in ["--format=pax", "--sparse"] {
+        let mounted =
+            TestSetup::from_gnu_tar(source_dir.path(), &[&[option], &names[..]].concat())?;
+        let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+        let count_times = |mounted: &TestSetup| -> io::Result<usize> {
+            let archive = fs::read(&mounted.archive_path)?;
+            Ok(archive.windows(7).filter(|text| text == b" mtime=").count())
+        };
+        let times = count_times(&mounted)?;
+        fs::remove_file(mounted.mount_path.join("deleted"))?;
+        let expected = describe(&mounted.mount_path)?;
+
+        let mounted = mounted.remount()?;
+        assert!(describe(&mounted.mount_path)? == expected, "{option}");
+        assert!(describe(mounted.extract()?.path())? == expected, "{option}");
+        let mut archive = Archive::new(fs::File::open(&mounted.archive_path)?);
+        let count = archive.entries()?.count();
+        assert_eq!(count, expected.len() - 1, "something is left with {option}");
+        assert_eq!(count_times(&mounted)?, times.saturating_sub(1), "{option}");
+    }
     Ok(())
 }
 

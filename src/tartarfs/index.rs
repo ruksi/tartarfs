@@ -34,6 +34,10 @@ impl Location {
     pub fn range(&self) -> Range<u64> {
         self.start..self.end
     }
+
+    pub fn size(&self) -> u64 {
+        self.end - self.start
+    }
 }
 
 /// The items of an archive as a tree, where an inode is a position in the list, counted from 1.

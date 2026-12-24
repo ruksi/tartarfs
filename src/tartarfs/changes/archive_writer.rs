@@ -101,9 +101,17 @@ impl ArchiveWriter {
         Ok(())
     }
 
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
     pub fn gaps(&self) -> Gaps {
-        let ranges = join_adjacent(self.blanks.iter());
-        Gaps::new(ranges.into_iter().map(|(start, end)| start..end))
+        Gaps::new(self.gaps_in_order().into_iter())
+    }
+
+    pub fn gaps_in_order(&self) -> Vec<Range<u64>> {
+        let joined = join_adjacent(self.blanks.iter()).into_iter();
+        joined.map(|(start, end)| start..end).collect()
     }
 
     /// Write entries to places in the gaps, which have to be in order. Those that are next to each

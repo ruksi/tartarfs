@@ -7,6 +7,7 @@ use crate::tartarfs::source::Staged;
 use fuser::Errno;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::iter;
 use std::mem;
 use std::path::PathBuf;
 
@@ -172,6 +173,16 @@ impl State {
             let children = self.children(inode);
             moved.extend(children.map(|(name, child)| (child, inode, name.to_owned())));
         }
+    }
+
+    /// Where the last entry ends that a directory with a changed item has replaced. It could be a
+    /// file, which would replace everything that comes before it in the directory.
+    pub fn end_of_hidden_above(&self, inode: Inode) -> u64 {
+        let names = self.items.get(&inode).map(|item| &item.names);
+        let parents = names.into_iter().flatten().map(|name| name.parent);
+        let above = parents.flat_map(|parent| iter::successors(Some(parent), |i| self.parent(*i)));
+        let hidden = above.flat_map(|directory| self.hidden_entries(directory));
+        hidden.map(|entry| entry.end).max().unwrap_or(0)
     }
 
     /// Every entry that the archive has for an item, with the directory that it's in.

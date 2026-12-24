@@ -11,7 +11,7 @@ use std::io;
 use std::mem;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 /// How long new items can wait for others to be saved with, which is as long as ext4 waits.
 const SAVE_DELAY: Duration = Duration::from_secs(5);
@@ -65,9 +65,8 @@ impl Changes {
         loop {
             let round = wait_for_round(&requests, retry_at);
             let mut result = self.save_round(&mut archive, &round);
-            if round.is_last {
-                result = result.and_then(|()| self.move_misplaced(&mut archive));
-                result = result.and_then(|()| archive.split_long_gaps());
+            if round.is_last && result.is_ok() {
+                result = self.finish_archive(&mut archive);
             }
             let error = result.as_ref().err().map(error_number);
             self.state_mut().save_error = error;
@@ -85,12 +84,22 @@ impl Changes {
         }
     }
 
+    /// Have the archive as it should stay.
+    fn finish_archive(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
+        if let Err(e) = self.shrink(archive) {
+            // it has everything already
+            warn!("Failed to make the archive smaller: {}", e);
+        }
+        self.move_misplaced(archive)?;
+        archive.split_long_gaps()
+    }
+
     fn save_round(&self, archive: &mut ArchiveWriter, round: &Round) -> io::Result<()> {
         self.save_detached(archive)?;
         let mut batch = self.take_batch(round);
         debug!("Saving {} items", batch.items.len());
         // deleted entries come later than some that take over their path now, and would hide them
-        self.discard_in_order(archive, batch.uncovered, batch.deleted)?;
+        self.discard_in_order(archive, [batch.uncovered, batch.deleted])?;
         let mut taken = TakenPaths::new(&batch.moved, &self.archive_file)?;
         self.replace_headers(archive, &mut batch.items, &mut taken)?;
         let others = self.fill_gaps(archive, batch.items, &taken)?;
@@ -186,21 +195,23 @@ impl Changes {
             }
         }
         drop(state);
-        self.discard_in_order(archive, hiding, others)
+        self.discard_in_order(archive, [hiding, others])
     }
 
-    /// Erase entries in two steps, as the disk could otherwise get the second ones first.
-    pub(super) fn discard_in_order(
+    /// Erase entries in steps, as the disk could otherwise get the later ones first.
+    pub(super) fn discard_in_order<const COUNT: usize>(
         &self,
         archive: &mut ArchiveWriter,
-        first: Vec<Location>,
-        others: Vec<Location>,
+        steps: [Vec<Location>; COUNT],
     ) -> io::Result<()> {
-        if let Err(e) = archive.discard(first) {
-            self.state_mut().deleted.extend(others);
-            return Err(e);
+        let mut steps = steps.into_iter();
+        for entries in steps.by_ref() {
+            if let Err(e) = archive.discard(entries) {
+                self.state_mut().deleted.extend(steps.flatten());
+                return Err(e);
+            }
         }
-        archive.discard(others)
+        Ok(())
     }
 
     /// Save the items that differ only in a block of their headers and a part of their content.

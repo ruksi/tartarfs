@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::ops::Range;
+use std::ops::{Range, RangeBounds};
 
 /// The space between entries that new ones can take.
 pub struct Gaps {
@@ -19,10 +19,14 @@ impl Gaps {
         self.by_size.is_empty()
     }
 
-    /// Take the start of the smallest gap that is large enough and not before a position.
-    pub fn take(&mut self, size: u64, first: u64) -> Option<Range<u64>> {
+    pub fn size(&self) -> u64 {
+        self.by_size.iter().map(|(size, _)| size).sum()
+    }
+
+    /// Take the start of the smallest gap that is large enough and starts at one of some positions.
+    pub fn take(&mut self, size: u64, starts: impl RangeBounds<u64>) -> Option<Range<u64>> {
         let mut large_enough = self.by_size.range((size, 0)..);
-        let (gap_size, start) = *large_enough.find(|(_, start)| *start >= first)?;
+        let (gap_size, start) = *large_enough.find(|(_, start)| starts.contains(start))?;
         self.by_size.remove(&(gap_size, start));
         if gap_size > size {
             self.by_size.insert((gap_size - size, start + size));

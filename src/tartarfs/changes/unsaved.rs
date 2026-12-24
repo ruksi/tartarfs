@@ -3,14 +3,13 @@ use super::entry::{encode_hard_link, encode_header, BLOCK_SIZE};
 use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use super::moves::TakenPaths;
-use super::state::{Item, State, Version};
+use super::state::{State, Version};
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::item::Content;
 use crate::tartarfs::source::{Staged, MEMORY_LIMIT};
 use std::fs::File;
 use std::io::{self, Write};
-use std::iter;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
@@ -79,22 +78,13 @@ impl State {
             path_start: self.original.path_start(),
             entry: item.entry.clone(),
             hidden: item.hidden.clone(),
-            hidden_above: self.end_of_hidden_above(item),
+            hidden_above: self.end_of_hidden_above(inode),
             replaced: item.replaced.clone(),
             links: links.collect::<Option<_>>()?,
             needs_new_entry: item.needs_new_entry,
             staged,
             has_grown: false,
         })
-    }
-
-    /// Where the last entry ends that a directory with the item has replaced. It could be a file,
-    /// which would replace everything that comes before it in the directory.
-    fn end_of_hidden_above(&self, item: &Item) -> u64 {
-        let parents = item.names.iter().map(|name| name.parent);
-        let above = parents.flat_map(|parent| iter::successors(Some(parent), |i| self.parent(*i)));
-        let hidden = above.flat_map(|directory| self.hidden_entries(directory));
-        hidden.map(|entry| entry.end).max().unwrap_or(0)
     }
 }
 
@@ -233,7 +223,7 @@ impl Unsaved {
         for link in self.links.iter().filter(|link| self.needs_new_link(link)) {
             size += self.encode_link(link, old_header.as_ref()).len() as u64;
         }
-        Ok(gaps.take(size, first_place))
+        Ok(gaps.take(size, first_place..))
     }
 
     /// Where the new entries could be at the earliest, so that erasing one of the older entries is
