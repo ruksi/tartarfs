@@ -5,6 +5,7 @@ mod getattr;
 mod link;
 mod lookup;
 mod mkdir;
+mod mknod;
 mod open;
 mod opendir;
 mod read;

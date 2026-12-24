@@ -6,7 +6,11 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{
+    chown, symlink, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -188,6 +192,32 @@ fn test_add_symlinks() -> io::Result<()> {
     let mounted = mounted.remount()?;
     assert_same(&mounted.mount_path)?;
     assert_same(mounted.extract()?.path())
+}
+
+#[test]
+fn test_add_pipes() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let pipe = mounted.mount_path.join("pipe");
+    let made_pipe = Command::new("mkfifo")
+        .arg("--mode=600")
+        .arg(&pipe)
+        .status()?;
+    assert!(made_pipe.success());
+    let directory = fs::File::open(&mounted.mount_path)?;
+    // the kernel only takes socket paths of up to 108 bytes, temporary directories can be longer
+    let short_path = format!("/proc/self/fd/{}/socket", directory.as_raw_fd());
+    let socket = UnixListener::bind(short_path);
+    assert_eq!(socket.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    drop(directory);
+
+    let mounted = mounted.remount()?;
+    assert_eq!(mounted.list(""), ["original", "pipe"]);
+    for path in [pipe, mounted.extract()?.path().join("pipe")] {
+        let metadata = fs::symlink_metadata(path)?;
+        assert!(metadata.file_type().is_fifo());
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+    }
+    Ok(())
 }
 
 #[test]

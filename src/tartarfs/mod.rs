@@ -134,6 +134,11 @@ impl Filesystem for TartarFS {
     }
 
     #[rustfmt::skip]
+    fn mknod(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, rdev: u32, owner: Owner, reply: ReplyEntry) {
+        self.mknod_impl(parent.0, name, mode, rdev, owner, reply);
+    }
+
+    #[rustfmt::skip]
     fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, owner: Owner, reply: ReplyEntry) {
         self.mkdir_impl(req, parent.0, name, mode, owner, reply);
     }
