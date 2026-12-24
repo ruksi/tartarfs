@@ -35,14 +35,28 @@ impl EntryWriter<'_> {
     }
 
     pub fn copy_from(&mut self, file: &File, range: Range<u64>) -> io::Result<()> {
-        self.flush()?;
-        let mut data = vec![0; BUFFER_SIZE];
-        for start in range.clone().step_by(BUFFER_SIZE) {
-            let count = (range.end - start).min(BUFFER_SIZE as u64) as usize;
-            file.read_exact_at(&mut data[..count], start)?;
-            self.write_all(&data[..count])?;
+        let missing = (BLOCK_SIZE - self.first_block.len()) as u64;
+        let start = range.end.min(range.start + missing);
+        let mut first = vec![0; (start - range.start) as usize];
+        file.read_exact_at(&mut first, range.start)?;
+        self.write_all(&first)?;
+
+        for start in (start..range.end).step_by(BUFFER_SIZE) {
+            let count = (range.end - start).min(BUFFER_SIZE as u64);
+            let filled = self.buffer.len();
+            self.buffer.resize(filled + count as usize, 0);
+            file.read_exact_at(&mut self.buffer[filled..], start)?;
+            self.position += count;
+            self.flush_if_full()?;
         }
         Ok(())
+    }
+
+    fn flush_if_full(&mut self) -> io::Result<()> {
+        match self.buffer.len() >= BUFFER_SIZE {
+            true => self.flush(),
+            false => Ok(()),
+        }
     }
 
     /// Fill the last block, as every entry starts at a new one.
@@ -64,9 +78,7 @@ impl Write for EntryWriter<'_> {
             data.len()
         };
         self.position += count as u64;
-        if self.buffer.len() >= BUFFER_SIZE {
-            self.flush()?;
-        }
+        self.flush_if_full()?;
         Ok(count)
     }
 
