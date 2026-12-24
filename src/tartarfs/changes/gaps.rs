@@ -1,3 +1,4 @@
+use super::blanks::MIN_COMMENT_SIZE;
 use std::collections::BTreeSet;
 use std::ops::{Range, RangeBounds};
 
@@ -24,8 +25,11 @@ impl Gaps {
     }
 
     /// Take the start of the smallest gap that is large enough and starts at one of some positions.
+    /// The rest has to have room for a comment.
     pub fn take(&mut self, size: u64, starts: impl RangeBounds<u64>) -> Option<Range<u64>> {
-        let mut large_enough = self.by_size.range((size, 0)..);
+        let exact = self.by_size.range((size, 0)..=(size, u64::MAX));
+        let larger = self.by_size.range((size + MIN_COMMENT_SIZE, 0)..);
+        let mut large_enough = exact.chain(larger);
         let (gap_size, start) = *large_enough.find(|(_, start)| starts.contains(start))?;
         self.by_size.remove(&(gap_size, start));
         if gap_size > size {

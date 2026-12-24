@@ -1,26 +1,28 @@
-use super::entry::MAX_COMMENT_SIZE;
-use std::collections::BTreeMap;
+use super::entry::{BLOCK_SIZE, MAX_COMMENT_SIZE};
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::ops::Range;
 
-/// How many comments can follow each other. Python calls itself for every one of them, and gives up
-/// at about 330, or earlier if the program is deep in calls already.
-const MOST_COMMENTS: usize = 100;
+const BLOCK: u64 = BLOCK_SIZE as u64;
 
-/// How many comments there are between separators, so that more can follow the last ones.
-const COMMENTS_AT_ONCE: usize = MOST_COMMENTS / 2;
+/// How large the smallest comment is that every version of libarchive reads, as it needs some text.
+pub const MIN_COMMENT_SIZE: u64 = 2 * BLOCK;
 
 /// Where ranges end by where they start.
 pub type Ranges = BTreeMap<u64, u64>;
 
-/// The parts of an archive that have nothing for anyone: comments that erased entries have become,
-/// and separators between them, which are older versions of entries that come later.
+/// The parts of an archive that have nothing for anyone. Most are comments, which can't follow each
+/// other: libarchive reads only one of them before each entry, and Python calls itself for every
+/// one. That's why there are separators in between, and where a gap has room for a header only.
 #[derive(Default)]
 pub struct Blanks {
     parts: Ranges,
     separators: BTreeMap<u64, Later>, // by where they start
+    starts_by_later: BTreeSet<(u64, u64)>,
+    unchecked: BTreeSet<u64>, // blocks that could have a better separator
 }
 
-/// What a separator is an older version of.
+/// What a separator is another version of.
 #[derive(Copy, Clone)]
 pub struct Later {
     pub header: u64,
@@ -28,32 +30,48 @@ pub struct Later {
 }
 
 impl Blanks {
+    /// Add a comment, which has no text if it's only a block.
     pub fn add_comment(&mut self, range: Range<u64>) {
+        self.remove_separator(range.start);
+        if !has_room_for_comment(&range) {
+            self.unchecked.insert(range.start);
+        }
         self.parts.insert(range.start, range.end);
     }
 
-    pub fn add_separator(&mut self, range: Range<u64>, later: Later) {
-        self.parts.insert(range.start, range.end);
-        self.separators.insert(range.start, later);
+    pub fn add_separator(&mut self, start: u64, later: Later) {
+        self.remove_separator(start);
+        if later.is_temporary {
+            self.unchecked.insert(start);
+        }
+        self.starts_by_later.insert((later.header, start));
+        self.separators.insert(start, later);
+        self.parts.insert(start, start + BLOCK);
     }
 
-    /// Have other parts in some ranges. Return the ones that were there.
-    pub fn replace(&mut self, ranges: &Ranges, blanks: Blanks) -> Blanks {
-        let mut old = Blanks::default();
+    fn remove_separator(&mut self, start: u64) {
+        self.unchecked.remove(&start);
+        if let Some(later) = self.separators.remove(&start) {
+            self.starts_by_later.remove(&(later.header, start));
+        }
+    }
+
+    /// Have other parts in some ranges.
+    pub fn replace(&mut self, ranges: &Ranges, blanks: Blanks) {
         for (start, end) in ranges {
-            let parts = self.parts.extract_if(start..end, |_, _| true);
-            old.parts.extend(parts);
-            let separators = self.separators.extract_if(start..end, |_, _| true);
-            old.separators.extend(separators);
+            let removed: Vec<_> = self.parts.extract_if(start..end, |_, _| true).collect();
+            for (start, _) in removed {
+                self.remove_separator(start);
+            }
         }
         self.parts.extend(blanks.parts);
         self.separators.extend(blanks.separators);
-        old
+        self.starts_by_later.extend(blanks.starts_by_later);
+        self.unchecked.extend(blanks.unchecked);
     }
 
     pub fn cut(&mut self, end: u64) {
-        self.parts.split_off(&end);
-        self.separators.split_off(&end);
+        self.replace(&Ranges::from([(end, u64::MAX)]), Blanks::default());
     }
 
     pub fn parts(&self) -> &Ranges {
@@ -62,7 +80,15 @@ impl Blanks {
 
     /// The parts that follow each other as one.
     pub fn gaps(&self) -> Ranges {
-        join_adjacent(self.parts.iter())
+        join_adjacent(&self.parts)
+    }
+
+    pub fn gap_around(&self, part_start: u64) -> Range<u64> {
+        let mut gap = part_start..self.end_of_parts(part_start, u64::MAX);
+        while let Some(start) = start_of_last(&self.parts, gap.start) {
+            gap.start = start;
+        }
+        gap
     }
 
     /// Where the parts end that it takes to get from one position to another, as far as they go.
@@ -76,118 +102,165 @@ impl Blanks {
         position
     }
 
-    pub fn has_separators(&self) -> bool {
-        !self.separators.is_empty()
+    pub fn separator_at(&self, start: u64) -> Option<Later> {
+        self.separators.get(&start).copied()
     }
 
-    pub fn is_in_separator(&self, position: u64) -> bool {
-        let part = self.parts.range(..=position).next_back();
-        part.is_some_and(|(start, end)| position < *end && self.separators.contains_key(start))
+    /// Where the separators are that are versions of an entry.
+    pub fn separators_for(&self, entry: Range<u64>) -> impl Iterator<Item = u64> {
+        let starts = self.starts_by_later.range((entry.start, 0)..(entry.end, 0));
+        starts.map(|(_, start)| *start)
     }
 
-    /// Add the gaps next to outdated ranges to them, where there would otherwise be too many
-    /// comments after each other, or separators without the later version.
-    pub fn widen(&self, outdated: Ranges) -> Ranges {
-        let mut all = self.parts.clone();
-        all.extend(&outdated);
-        let mut widened = Ranges::new();
-        for (start, end) in join_adjacent(all.iter()) {
-            let mut inside = outdated.range(start..end).peekable();
-            if inside.peek().is_none() {
-                continue;
-            }
-            let mut separators = self.separators.range(start..end);
-            let is_later_inside = separators.any(|(_, later)| (start..end).contains(&later.header));
-            if is_later_inside || self.is_long(all.range(start..end)) {
-                widened.insert(start, end);
-            } else {
-                widened.extend(inside);
-            }
-        }
-        widened
+    pub fn separators_for_all(&self, entries: &Ranges) -> impl Iterator<Item = u64> {
+        let entries = entries.iter();
+        entries.flat_map(|(start, end)| self.separators_for(*start..*end))
     }
 
-    /// Whether some parts of a gap have too many comments after each other. Those that are too
-    /// large for one comment count as if they were divided already.
-    fn is_long<'a>(&self, parts: impl Iterator<Item = (&'a u64, &'a u64)>) -> bool {
-        let mut count = 0;
-        for (start, end) in parts {
-            if self.separators.contains_key(start) {
-                count = 0;
-                continue;
-            }
-            let more = divide(*start..*end, None).len();
-            if count + more.min(COMMENTS_AT_ONCE) > MOST_COMMENTS {
-                return true;
-            }
-            count = match more <= COMMENTS_AT_ONCE {
-                true => count + more,
-                false => COMMENTS_AT_ONCE,
-            };
-        }
-        false
+    /// Take the blocks that could have a better separator than when they were added.
+    pub fn take_unchecked(&mut self) -> BTreeSet<u64> {
+        mem::take(&mut self.unchecked)
     }
 
-    /// The gaps with separators that are older versions of something in some ranges.
-    pub fn gaps_before(&self, later: &Ranges) -> Ranges {
-        let gaps = self.gaps();
-        let separators = self.separators.iter();
-        separators
-            .filter(|(_, separator)| is_inside(later, separator.header))
-            .filter_map(|(start, _)| gaps.range(..=start).next_back())
-            .map(|(start, end)| (*start, *end))
-            .collect()
+    /// All the blocks that a separator can be in.
+    pub fn blocks(&self) -> BTreeSet<u64> {
+        let parts = self.parts.iter();
+        let blocks = parts.filter(|(start, end)| !has_room_for_comment(&(**start..**end)));
+        blocks.map(|(start, _)| *start).collect()
     }
 
-    /// The gaps with too many comments after each other or with temporary separators.
-    pub fn unfinished_gaps(&self) -> Vec<Unfinished> {
-        if self.parts.len() <= MOST_COMMENTS && self.separators.is_empty() {
-            return Vec::new();
-        }
-        let unfinished = self.gaps().into_iter().filter_map(|(start, end)| {
-            let mut separators = self.separators.range(start..end);
-            let is_long = self.is_long(self.parts.range(start..end));
-            if !is_long && !separators.any(|(_, later)| later.is_temporary) {
-                return None;
-            }
-            let count = self.parts.range(start..end).count();
-            Some(Unfinished {
-                gap: start..end,
-                is_long,
-                can_merge: is_long && count > divide(start..end, None).len(),
-            })
+    /// Whether two comments would follow each other if a new one started or ended at a position.
+    pub fn has_comment_until(&self, end: u64) -> bool {
+        start_of_last(&self.parts, end).is_some_and(|start| has_room_for_comment(&(start..end)))
+    }
+
+    pub fn has_comment_from(&self, start: u64) -> bool {
+        let end = self.parts.get(&start);
+        end.is_some_and(|end| has_room_for_comment(&(start..*end)))
+    }
+
+    /// Where comments follow each other, which archives can have from elsewhere.
+    pub fn adjacent_comments(&self) -> Ranges {
+        let comments = self.parts.iter();
+        let comments = comments.filter(|(start, end)| {
+            has_room_for_comment(&(**start..**end))
+                && (self.has_comment_until(**start) || self.has_comment_from(**end))
         });
-        unfinished.collect()
+        join_adjacent(&comments.map(|(start, end)| (*start, *end)).collect())
+    }
+
+    /// Add the parts next to outdated ranges to them that have separators for an entry in one of
+    /// the ranges.
+    pub fn widen_to_separators(&self, ranges: Ranges, outdated: &Ranges) -> Ranges {
+        let mut ranges = ranges;
+        loop {
+            let widened = ranges.iter().map(|(start, end)| {
+                let outdated = outdated.range(start..end);
+                let separators =
+                    outdated.flat_map(|(start, end)| self.separators_for(*start..*end));
+                let separators: BTreeSet<_> = separators.collect();
+                (
+                    self.first_next_to(*start, &separators),
+                    self.end_of_last_next_to(*end, &separators),
+                )
+            });
+            let widened = join_adjacent(&widened.collect());
+            if widened == ranges {
+                return ranges;
+            }
+            ranges = widened;
+        }
+    }
+
+    /// Where the first of some separators starts that there are only parts after until a position.
+    fn first_next_to(&self, position: u64, separators: &BTreeSet<u64>) -> u64 {
+        let mut first = position;
+        let mut start = position;
+        while separators.range(..start).next().is_some()
+            && let Some(before) = start_of_last(&self.parts, start)
+        {
+            start = before;
+            if separators.contains(&start) {
+                first = start;
+            }
+        }
+        first
+    }
+
+    /// Where the last of some separators ends that there are only parts before from a position on.
+    fn end_of_last_next_to(&self, position: u64, separators: &BTreeSet<u64>) -> u64 {
+        let mut last_end = position;
+        let mut start = position;
+        while separators.range(start..).next().is_some()
+            && let Some(end) = self.parts.get(&start)
+        {
+            if separators.contains(&start) {
+                last_end = *end;
+            }
+            start = *end;
+        }
+        last_end
+    }
+
+    /// Add the parts next to ranges to them, up to a comment that it can be one with.
+    pub fn widen(&self, ranges: &Ranges) -> Ranges {
+        let widened = ranges.iter().map(|(start, end)| {
+            let (mut start, mut end) = (*start, *end);
+            while let Some(before) = start_of_last(&self.parts, start)
+                && start - before < MAX_COMMENT_SIZE
+            {
+                let is_comment = has_room_for_comment(&(before..start));
+                start = before;
+                if is_comment {
+                    break;
+                }
+            }
+            while let Some(after) = self.parts.get(&end)
+                && after - end < MAX_COMMENT_SIZE
+            {
+                let is_comment = has_room_for_comment(&(end..*after));
+                end = *after;
+                if is_comment {
+                    break;
+                }
+            }
+            (start, end)
+        });
+        join_adjacent(&widened.collect())
     }
 }
 
-/// A gap that should be written again.
-pub struct Unfinished {
-    pub gap: Range<u64>,
-    pub is_long: bool,
-    pub can_merge: bool, // so that it takes fewer comments
-}
-
-/// Divide a range into comments, and separators if there are too many. Return which is which.
-pub fn divide(range: Range<u64>, separator_size: Option<u64>) -> Vec<(Range<u64>, bool)> {
+/// Divide a range into comments with blocks for separators between them. Those are also needed next
+/// to comments that come right before or after the range.
+pub fn divide(
+    range: Range<u64>,
+    is_after_comment: bool,
+    is_before_comment: bool,
+) -> Vec<Range<u64>> {
     let mut parts = Vec::new();
     let mut start = range.start;
-    while start < range.end {
-        let is_after_many = parts.len() % (COMMENTS_AT_ONCE + 1) == COMMENTS_AT_ONCE;
-        let separator_size =
-            separator_size.filter(|size| is_after_many && start + size < range.end);
-        let end = range
-            .end
-            .min(start + separator_size.unwrap_or(MAX_COMMENT_SIZE));
-        parts.push((start..end, separator_size.is_some()));
-        start = end;
+    let mut needs_separator = is_after_comment;
+    let end = match is_before_comment && range.end - range.start > BLOCK {
+        true => range.end - BLOCK,
+        false => range.end,
+    };
+    while start < end {
+        let size = match needs_separator {
+            true => BLOCK,
+            false => MAX_COMMENT_SIZE.min(end - start),
+        };
+        parts.push(start..start + size);
+        needs_separator = size > BLOCK;
+        start += size;
+    }
+    if end < range.end {
+        parts.push(end..range.end);
     }
     parts
 }
 
-/// Whether a range takes more comments than there should be without separators.
-pub fn needs_separators(range: &Range<u64>) -> bool {
-    range.end - range.start > COMMENTS_AT_ONCE as u64 * MAX_COMMENT_SIZE
+pub fn has_room_for_comment(range: &Range<u64>) -> bool {
+    range.end - range.start >= MIN_COMMENT_SIZE
 }
 
 pub fn is_inside(ranges: &Ranges, position: u64) -> bool {
@@ -195,8 +268,14 @@ pub fn is_inside(ranges: &Ranges, position: u64) -> bool {
     range.is_some_and(|(_, end)| position < *end)
 }
 
+/// Where the last range before a position starts, if it ends there.
+pub fn start_of_last(ranges: &Ranges, end: u64) -> Option<u64> {
+    let (start, range_end) = ranges.range(..end).next_back()?;
+    (*range_end == end).then_some(*start)
+}
+
 /// Join ranges that follow each other or overlap.
-pub fn join_adjacent<'a>(ranges: impl Iterator<Item = (&'a u64, &'a u64)>) -> Ranges {
+pub fn join_adjacent(ranges: &Ranges) -> Ranges {
     let mut joined = Ranges::new();
     for (start, end) in ranges {
         match joined.last_entry() {

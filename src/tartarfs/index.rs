@@ -1,3 +1,4 @@
+use super::changes::{encode_other_version, is_placeholder, repeat_directory};
 use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
 use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
@@ -8,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
 use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use tar::{Archive, Entry, EntryType};
 use tracing::debug;
@@ -40,6 +42,13 @@ impl Location {
     }
 }
 
+/// Headers that tartarfs has put between comments, by the entry that each is another version of.
+#[derive(Default)]
+struct Separators {
+    of_names: HashMap<(Inode, OsString), Vec<Location>>,
+    of_directories: HashMap<Inode, Vec<Location>>,
+}
+
 /// The items of an archive as a tree, where an inode is a position in the list, counted from 1.
 pub struct Index {
     items: Vec<ArchiveItem>,
@@ -50,6 +59,8 @@ pub struct Index {
     leftovers: Vec<Location>,
     comments: Vec<Range<u64>>, // entries that are about the whole archive
     half_erased: Vec<Location>,
+    placeholders: HashMap<Inode, Location>, // that have an inode as nothing has replaced them yet
+    separators: Separators,
     path_start: Option<&'static str>,
     end: u64,
 }
@@ -68,6 +79,8 @@ impl Index {
             leftovers: Vec::new(),
             comments: Vec::new(),
             half_erased: Vec::new(),
+            placeholders: HashMap::new(),
+            separators: Separators::default(),
             path_start: None,
             end: 0,
         };
@@ -90,7 +103,7 @@ impl Index {
                 index.comments.push(location.range());
             } else {
                 refuse_pax_sparse_file(&mut entry)?;
-                index.add_entry(&entry, location, archive_file)?;
+                index.add_entry(&mut entry, location, archive_file)?;
             }
         }
 
@@ -132,8 +145,30 @@ impl Index {
 
     /// Entries that would get in the way of changes, like hard links that something else is
     /// extracted over.
-    pub fn leftovers(&self) -> &[Location] {
-        &self.leftovers
+    pub fn leftovers(&self) -> impl Iterator<Item = &Location> {
+        let unneeded = self.separators().filter(|(_, later)| later.is_none());
+        self.leftovers
+            .iter()
+            .chain(unneeded.map(|(entry, _)| entry))
+    }
+
+    /// Headers that tartarfs has put between comments, and the entry that each is another version
+    /// of. There's none if something else has replaced that.
+    pub fn separators(&self) -> impl Iterator<Item = (&Location, Option<&Location>)> {
+        let of_names = self
+            .separators
+            .of_names
+            .iter()
+            .map(|((parent, name), entries)| {
+                let content = self
+                    .child(*parent, name)
+                    .and_then(|inode| self.entry(inode));
+                (entries, self.link(*parent, name).or(content))
+            });
+        let of_directories = self.separators.of_directories.iter();
+        let of_directories = of_directories.map(|(inode, entries)| (entries, self.entry(*inode)));
+        let separators = of_names.chain(of_directories);
+        separators.flat_map(|(entries, later)| entries.iter().map(move |entry| (entry, later)))
     }
 
     /// Files with hard links that would break if another entry was deleted. Either something else
@@ -205,18 +240,17 @@ impl Index {
 
     fn add_entry(
         &mut self,
-        entry: &Entry<impl Read>,
+        entry: &mut Entry<impl Read>,
         location: Location,
         archive_file: &File,
     ) -> io::Result<()> {
-        let path = entry.path()?;
+        let path = entry.path()?.into_owned();
         debug!("Found archive item: {}", path.display());
 
         let names = names_inside_archive(&path);
         let Some((name, ancestors)) = names.split_last() else {
-            self.update_directory(ROOT, ArchiveItem::from_entry(entry, archive_file)?);
-            self.set_entry(ROOT, location);
-            return Ok(());
+            let item = ArchiveItem::from_entry(entry, archive_file)?;
+            return self.add_directory(ROOT, item, location, entry, archive_file);
         };
         self.path_start.get_or_insert(match path.starts_with(".") {
             true => "./",
@@ -232,19 +266,92 @@ impl Index {
             if is_link {
                 self.detached.insert(inode);
             }
+            self.take_placeholder(parent, name);
             self.add_link(parent, name, inode, location);
-        } else {
-            let item = ArchiveItem::from_entry(entry, archive_file)?;
-            let inode = self.insert(parent, name, item);
-            self.set_entry(inode, location);
+            return Ok(());
         }
+
+        let item = ArchiveItem::from_entry(entry, archive_file)?;
+        if let Content::Directory(_) = item.content {
+            self.take_placeholder(parent, name);
+            let inode = self.directory(parent, name);
+            return self.add_directory(inode, item, location, entry, archive_file);
+        }
+        self.take_placeholder(parent, name);
+        let inode = self.insert(parent, name, item);
+        if location.content - location.start == BLOCK_SIZE && is_placeholder(entry.header()) {
+            self.placeholders.insert(inode, location.clone());
+        }
+        self.entries[inode.0 as usize - 1] = Some(location);
         Ok(())
     }
 
-    fn set_entry(&mut self, inode: Inode, location: Location) {
-        if let Some(older) = self.entries[inode.0 as usize - 1].replace(location) {
-            self.hidden.entry(inode).or_default().push(older);
+    /// Set aside what tartarfs has written before another version of a file. If it has content,
+    /// that was being erased.
+    fn take_placeholder(&mut self, parent: Inode, name: &OsStr) {
+        let Some(inode) = self.child(parent, name) else {
+            return;
+        };
+        if self.get(inode).is_none_or(|item| item.links > 1) {
+            return;
         }
+        if let Some(placeholder) = self.placeholders.remove(&inode) {
+            self.entries[inode.0 as usize - 1] = None;
+            if placeholder.end > placeholder.content {
+                self.half_erased.push(placeholder);
+            } else {
+                let key = (parent, name.to_owned());
+                self.separators
+                    .of_names
+                    .entry(key)
+                    .or_default()
+                    .push(placeholder);
+            }
+        }
+    }
+
+    /// Add the entry of a directory, unless it's one that tartarfs has repeated.
+    fn add_directory(
+        &mut self,
+        inode: Inode,
+        item: ArchiveItem,
+        location: Location,
+        entry: &mut Entry<impl Read>,
+        archive_file: &File,
+    ) -> io::Result<()> {
+        let older = self.entry(inode).cloned();
+        let mut separator = None;
+        if let Some(older) = &older {
+            if location.size() == BLOCK_SIZE
+                && repeat_directory(older, archive_file)?.as_deref()
+                    == Some(entry.header().as_bytes())
+            {
+                separator = Some(location.clone());
+            } else if older.size() == BLOCK_SIZE
+                && encode_other_version(entry, 0) == Some(read_block(older, archive_file)?)
+            {
+                separator = Some(older.clone());
+            }
+        }
+        let is_older_better = separator
+            .as_ref()
+            .is_some_and(|s| s.start == location.start);
+        match separator {
+            Some(separator) => {
+                let separators = self.separators.of_directories.entry(inode);
+                separators.or_default().push(separator);
+            }
+            None => {
+                if let Some(older) = older {
+                    self.hidden.entry(inode).or_default().push(older);
+                }
+            }
+        }
+        if !is_older_better {
+            self.update_directory(inode, item);
+            self.entries[inode.0 as usize - 1] = Some(location);
+        }
+        Ok(())
     }
 
     /// Find what a hard link points to, and whether that is another hard link.
@@ -274,14 +381,6 @@ impl Index {
 
     /// Add an item in place of any older one with the same name, like extracting them in order.
     fn insert(&mut self, parent: Inode, name: &OsStr, item: ArchiveItem) -> Inode {
-        if let Content::Directory(_) = item.content
-            && let Some(inode) = self.child(parent, name)
-            && self.children(inode).is_some()
-        {
-            self.update_directory(inode, item);
-            return inode;
-        }
-
         self.items.push(item);
         self.entries.push(None);
         let inode = Inode(self.items.len() as u64);
@@ -366,6 +465,12 @@ impl Index {
     fn get_mut(&mut self, inode: Inode) -> &mut ArchiveItem {
         &mut self.items[inode.0 as usize - 1]
     }
+}
+
+fn read_block(entry: &Location, archive_file: &File) -> io::Result<Vec<u8>> {
+    let mut block = vec![0; BLOCK_SIZE as usize];
+    archive_file.read_exact_at(&mut block, entry.start)?;
+    Ok(block)
 }
 
 fn end_of_entry(entry: &Entry<impl Read>, archive_file: &File) -> io::Result<u64> {

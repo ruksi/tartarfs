@@ -1,15 +1,21 @@
-use super::blanks::{divide, is_inside, join_adjacent, needs_separators, Blanks, Later, Ranges};
-use super::entry::{encode_comment, encode_label, BLOCK_SIZE};
+use super::blanks::{
+    divide, has_room_for_comment, is_inside, join_adjacent, start_of_last, Blanks, Later, Ranges,
+};
+use super::entry::{
+    can_come_twice, encode_comment, encode_label, update_other_version, BLOCK_SIZE,
+};
 use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
-use super::separators::Separator;
+use super::separators::{Search, Separator};
 use crate::tartarfs::index::Location;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Write};
+use std::mem;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::sync::Arc;
 use tar::Header;
 
@@ -17,6 +23,10 @@ const BUFFER_SIZE: usize = 1024 * 1024;
 
 /// Two empty blocks, which mark the end of an archive.
 const END_MARKER: [u8; 2 * BLOCK_SIZE] = [0; 2 * BLOCK_SIZE];
+
+/// How many separators are changed together with the directory that they repeat. More of them are
+/// better off as versions of a file, which don't change with it.
+const MOST_CHANGED_TOGETHER: usize = 16;
 
 /// Writes to an archive so that it stays valid even if the computer stops halfway.
 pub struct ArchiveWriter {
@@ -27,6 +37,8 @@ pub struct ArchiveWriter {
     comments: Ranges, // that others have written
     blanks: Blanks,
     grown: HashMap<u64, u64>, // where entries end now by where they start
+    has_unsynced_headers: bool,
+    is_changed: bool,
 }
 
 impl ArchiveWriter {
@@ -34,9 +46,20 @@ impl ArchiveWriter {
         archive_file: Arc<File>,
         end: u64,
         comments: impl Iterator<Item = Range<u64>>,
+        separators: impl Iterator<Item = (u64, u64)>,
     ) -> io::Result<Self> {
         refuse_data_after_end(&archive_file, end)?;
         let mut blanks = Blanks::default();
+        for (start, header) in separators {
+            let is_temporary = false;
+            blanks.add_separator(
+                start,
+                Later {
+                    header,
+                    is_temporary,
+                },
+            );
+        }
         let mut others = Ranges::new();
         for comment in comments {
             if is_blank(&archive_file, &comment)? {
@@ -45,15 +68,19 @@ impl ArchiveWriter {
                 others.insert(comment.start, comment.end);
             }
         }
+        let outdated = blanks.adjacent_comments();
+        blanks.replace(&outdated, Blanks::default());
         let is_new = archive_file.metadata()?.len() == 0;
         let archive = ArchiveWriter {
             archive_file,
             end,
-            outdated: Ranges::new(),
+            outdated,
             outdated_links: Ranges::new(),
             comments: others,
             blanks,
             grown: HashMap::new(),
+            has_unsynced_headers: false,
+            is_changed: false,
         };
         if is_new {
             archive.cut(end)?;
@@ -89,8 +116,9 @@ impl ArchiveWriter {
         // until this block is written, the archive ends at the empty block that it replaces
         self.archive_file
             .write_all_at(writer.first_block(), self.end)?;
-        self.archive_file.sync_data()?;
+        self.sync()?;
         self.end = end;
+        self.is_changed = true;
         Ok(())
     }
 
@@ -135,7 +163,7 @@ impl ArchiveWriter {
             (start, self.blanks.end_of_parts(start, end))
         });
         let filled: Ranges = ranges.collect();
-        let old_blanks = self.open_gaps(&filled)?;
+        self.open_gaps(&filled)?;
 
         let mut first_blocks = Vec::with_capacity(filled.len());
         let mut rests = Blanks::default();
@@ -145,11 +173,8 @@ impl ArchiveWriter {
                 write_entry(entry, &mut writer)?;
                 assert_eq!(writer.position(), place.end, "the size is wrong");
             }
-            if writer.position() < *end {
-                rests.add_comment(writer.position()..*end);
-                cover_rest(&mut writer, *end, &old_blanks)?;
-            }
             writer.flush()?;
+            self.cover_rest(writer.position()..*end, &mut rests)?;
             first_blocks.push((*start, writer.first_block().to_vec()));
         }
         self.write_first_blocks(first_blocks)?;
@@ -208,20 +233,19 @@ impl ArchiveWriter {
             false => self.blanks.end_of_parts(entry.end, new_end),
         };
         let space = Ranges::from([(entry.end, space_end)]);
-        let old_blanks = match is_last {
-            true => Blanks::default(),
-            false => self.open_gaps(&space)?,
-        };
+        if !is_last {
+            self.open_gaps(&space)?;
+        }
 
         let mut writer = EntryWriter::new(&self.archive_file, entry.end);
         write_rest(&mut writer)?;
         assert_eq!(writer.position(), new_end, "the size is wrong");
         if is_last {
             writer.write_all(&END_MARKER)?;
-        } else if new_end < space_end {
-            cover_rest(&mut writer, space_end, &old_blanks)?;
         }
         writer.flush()?;
+        let mut rest = Blanks::default();
+        self.cover_rest(new_end..space_end, &mut rest)?;
         let first_block = writer.first_block().to_vec();
         if is_last {
             self.archive_file.set_len(writer.position())?;
@@ -235,10 +259,6 @@ impl ArchiveWriter {
         }
         self.write_first_blocks(vec![(entry.end, first_block)])?;
         if !is_last {
-            let mut rest = Blanks::default();
-            if new_end < space_end {
-                rest.add_comment(new_end..space_end);
-            }
             self.close_gaps(&space, rest);
         }
         Ok(())
@@ -251,28 +271,75 @@ impl ArchiveWriter {
             return Ok(false);
         };
         if let [(position, block)] = changed[..] {
-            if !self.can_stay_later(position, block)? {
-                let changing = Ranges::from([(entry.start, entry.end)]);
-                self.write_gaps_again(&self.blanks.gaps_before(&changing), &changing)?;
+            if self.needs_other_separators(entry, header)? {
+                self.free(&[entry.range()])?;
             }
+            self.update_separators(entry, block)?;
             self.archive_file.write_all_at(block, position)?;
+            self.has_unsynced_headers = true;
+            self.is_changed = true;
         }
         Ok(changed.len() <= 1)
     }
 
-    /// Whether separators still have no effect if an entry that comes later gets another block.
-    /// Python uses the attributes of a directory that come first, so those have to be the same.
-    fn can_stay_later(&self, position: u64, block: &[u8]) -> io::Result<bool> {
-        if !self.blanks.has_separators() {
-            return Ok(true);
+    pub fn has_separators_for(&self, entry: &Location) -> bool {
+        self.separators_for(entry).next().is_some()
+    }
+
+    fn separators_for(&self, entry: &Location) -> impl Iterator<Item = u64> {
+        self.blanks.separators_for(entry.range())
+    }
+
+    /// Whether the separators for an entry can't stay as they are if one block of its header
+    /// changes.
+    pub fn needs_other_separators(&self, entry: &Location, header: &[u8]) -> io::Result<bool> {
+        if !self.has_separators_for(entry) {
+            return Ok(false);
         }
-        let mut old_block = Header::new_old();
-        self.archive_file
-            .read_exact_at(old_block.as_mut_bytes(), position)?;
-        let mut header = Header::new_old();
-        header.as_mut_bytes().copy_from_slice(block);
-        let is_directory = old_block.entry_type().is_dir();
-        Ok(!is_directory && old_block.path_bytes() == header.path_bytes())
+        let changed = self.changed_blocks(entry, header)?.unwrap_or_default();
+        let [(position, block)] = changed[..] else {
+            return Ok(false);
+        };
+        if position != entry.content - BLOCK_SIZE as u64 {
+            return Ok(true); // a part of a long path
+        }
+        let header = header_from(block);
+        let is_same_path = self.header_at(position)?.path_bytes() == header.path_bytes();
+        let is_directory = header.entry_type().is_dir();
+        let has_many = self
+            .separators_for(entry)
+            .nth(MOST_CHANGED_TOGETHER)
+            .is_some();
+        Ok(!is_same_path || is_directory && (has_many || !can_come_twice(&header)))
+    }
+
+    /// Have separators that repeat a directory with the attributes of its new header.
+    fn update_separators(&self, entry: &Location, block: &[u8]) -> io::Result<()> {
+        let header = header_from(block);
+        if !header.entry_type().is_dir() {
+            return Ok(());
+        }
+        for position in self.separators_for(entry) {
+            let mut other = self.header_at(position)?;
+            update_other_version(&mut other, &header);
+            self.archive_file.write_all_at(other.as_bytes(), position)?;
+        }
+        Ok(())
+    }
+
+    /// Have no separators for entries that are about to change.
+    pub fn free(&mut self, entries: &[Range<u64>]) -> io::Result<()> {
+        let mut changing = self.outdated.clone();
+        changing.extend(entries.iter().map(|range| (range.start, range.end)));
+        let changing = join_adjacent(&changing);
+        let separators = self.blanks.separators_for_all(&changing).collect();
+        self.replace_separators(separators, &changing)
+    }
+
+    fn header_at(&self, position: u64) -> io::Result<Header> {
+        let mut block = [0; BLOCK_SIZE];
+        self.archive_file.read_exact_at(&mut block, position)?;
+        Ok(header_from(&block))
     }
 
     pub fn can_replace_header(&self, entry: &Location, header: &[u8]) -> io::Result<bool> {
@@ -301,8 +368,18 @@ impl ArchiveWriter {
         Ok(Some(changed.collect()))
     }
 
-    pub fn sync(&self) -> io::Result<()> {
-        self.archive_file.sync_data()
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.archive_file.sync_data()?;
+        self.has_unsynced_headers = false;
+        Ok(())
+    }
+
+    /// Have the headers on the disk that separators could be versions of.
+    fn sync_headers(&mut self) -> io::Result<()> {
+        match self.has_unsynced_headers {
+            true => self.sync(),
+            false => Ok(()),
+        }
     }
 
     /// Remove entries from the end, and turn the others into comments, which programs skip.
@@ -314,6 +391,8 @@ impl ArchiveWriter {
                 self.outdated_links.insert(entry.start, end);
             }
         }
+
+        self.outdated = join_adjacent(&self.outdated);
 
         // Python can't read an archive that has a comment last, so remove those too
         let mut end = self.end;
@@ -328,7 +407,7 @@ impl ArchiveWriter {
         if !self.outdated.is_empty() {
             self.erase_outdated()?;
         }
-        self.split_long_gaps()
+        self.finish_separators()
     }
 
     /// Remove everything after a position at once.
@@ -336,8 +415,15 @@ impl ArchiveWriter {
         if end == self.end {
             return Ok(());
         }
+        let mut changing = self.outdated.clone();
+        changing.insert(end, self.end);
+        let separators = self.blanks.separators_for_all(&changing);
+        let separators = separators.filter(|start| *start < end).collect();
+        self.replace_separators(separators, &join_adjacent(&changing))?;
+
         self.cut(end)?;
         self.end = end;
+        self.is_changed = true;
         self.outdated.split_off(&end);
         self.outdated_links.split_off(&end);
         self.comments.split_off(&end);
@@ -349,54 +435,35 @@ impl ArchiveWriter {
         // an archive with hard links to something that's missing can't be extracted, so links are
         // gone before everything else, and the separators that need them before that
         let outdated = self.outdated.clone();
-        let gaps = self.blanks.widen(join_adjacent(outdated.iter()));
-        let before_links = self.blanks.gaps_before(&self.outdated_links);
-        let mut others = self.blanks.gaps_before(&outdated);
-        others.retain(|start, _| !is_inside(&gaps, *start) || before_links.contains_key(start));
-        self.write_gaps_again(&others, &outdated)?;
-        self.write_labels(&self.outdated_links)?;
+        let gaps = self.blanks.widen(&outdated);
+        let gaps = self.blanks.widen_to_separators(gaps, &outdated);
+        let separators = outdated.iter().flat_map(|(start, end)| {
+            let gap = gaps.range(..=start).next_back();
+            let gap = gap.map_or(0..0, |(start, end)| *start..*end);
+            let is_link = is_inside(&self.outdated_links, *start);
+            let separators = self.blanks.separators_for(*start..*end);
+            separators.filter(move |start| is_link || !gap.contains(start))
+        });
+        self.replace_separators(separators.collect(), &outdated)?;
+        self.write_labels(&self.outdated_links.clone())?;
+
         self.open_gaps(&gaps)?;
-        let blanks = self.write_blanks(&gaps, &outdated)?;
+        let blanks = self.write_blanks(&gaps)?;
         self.blanks.replace(&gaps, blanks);
         self.outdated.clear();
         self.outdated_links.clear();
         Ok(())
     }
 
-    /// Keep the archive readable with Python, by merging comments and putting separators between
-    /// them.
-    pub fn split_long_gaps(&mut self) -> io::Result<()> {
-        let nothing = Ranges::new();
-        let mut gaps = Ranges::new();
-        for unfinished in self.blanks.unfinished_gaps() {
-            let gap = unfinished.gap;
-            let separator = self.separator_before(gap.end, &nothing)?;
-            let is_better = separator.is_some_and(|new| new.is_beside || unfinished.is_long);
-            if unfinished.can_merge || is_better {
-                gaps.insert(gap.start, gap.end);
-            }
-        }
-        self.write_gaps_again(&gaps, &nothing)
-    }
-
-    /// Write gaps again whose separators are older versions of something that is about to change, as
-    /// they would show without that.
-    fn write_gaps_again(&mut self, gaps: &Ranges, changing: &Ranges) -> io::Result<()> {
-        if gaps.is_empty() {
-            return Ok(());
-        }
-        self.open_gaps(gaps)?;
-        let blanks = self.write_blanks(gaps, changing)?;
-        self.close_gaps(gaps, blanks);
-        Ok(())
-    }
-
     /// Have programs skip gaps while they are written to, as every comment has to be valid text.
-    /// The gaps count as outdated until that's done. Return what they consisted of.
-    fn open_gaps(&mut self, gaps: &Ranges) -> io::Result<Blanks> {
+    /// The gaps count as outdated until that's done.
+    fn open_gaps(&mut self, gaps: &Ranges) -> io::Result<()> {
         self.outdated.extend(gaps);
+        self.outdated = join_adjacent(&self.outdated);
         self.write_labels(gaps)?;
-        Ok(self.blanks.replace(gaps, Blanks::default()))
+        self.blanks.replace(gaps, Blanks::default());
+        self.is_changed = true;
+        Ok(())
     }
 
     fn close_gaps(&mut self, gaps: &Ranges, blanks: Blanks) {
@@ -404,50 +471,193 @@ impl ArchiveWriter {
         self.outdated.retain(|start, _| !gaps.contains_key(start));
     }
 
-    fn separator_before(&self, position: u64, changing: &Ranges) -> io::Result<Option<Separator>> {
-        Separator::before(position, &self.archive_file, &self.blanks, changing)
+    /// Hide everything in some ranges at once, behind headers that have it as their content.
+    fn write_labels(&mut self, ranges: &Ranges) -> io::Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        self.sync_headers()?;
+        for (start, end) in ranges {
+            let content_size = end - start - BLOCK_SIZE as u64;
+            let separator = self
+                .search(&self.outdated)
+                .older_version(*end, content_size)?;
+            let label = match separator {
+                Some(separator) => separator.header,
+                None => encode_label(end - start)?,
+            };
+            self.archive_file.write_all_at(&label, *start)?;
+        }
+        self.sync()
+    }
+
+    fn search<'a>(&'a self, changing: &'a Ranges) -> Search<'a> {
+        Search {
+            archive_file: &self.archive_file,
+            blanks: &self.blanks,
+            changing,
+        }
+    }
+
+    /// Have separators in some blocks that don't need entries which are about to change.
+    fn replace_separators(&mut self, starts: BTreeSet<u64>, changing: &Ranges) -> io::Result<()> {
+        let separators = self.find_separators(&starts, |archive, gap_end| {
+            archive.search(changing).older_version(gap_end, 0)
+        })?;
+        self.write_separators(separators)
+    }
+
+    /// Have better separators where the best one couldn't be used before.
+    fn finish_separators(&mut self) -> io::Result<()> {
+        let starts = self.blanks.take_unchecked();
+        let nothing = Ranges::new();
+        let mut separators = self.find_separators(&starts, |archive, gap_end| {
+            archive.search(&nothing).older_version(gap_end, 0)
+        })?;
+        separators.retain(|(start, separator)| {
+            let is_beside = separator
+                .as_ref()
+                .is_some_and(|separator| separator.is_beside);
+            is_beside || separator.is_some() && self.blanks.separator_at(*start).is_none()
+        });
+        self.write_separators(separators)
+    }
+
+    /// Have the separators that an archive should stay with. Those are directories if it has any, as
+    /// an older version of a file is the one that programs keep if they are told not to replace
+    /// files.
+    pub fn finish_all_separators(
+        &mut self,
+        directory_entry: impl Fn(&Path) -> Option<Location>,
+        directories: impl Fn() -> Vec<Location>,
+    ) -> io::Result<()> {
+        let blocks = self.blanks.blocks();
+        if !self.is_changed || blocks.is_empty() {
+            return Ok(());
+        }
+        let nothing = Ranges::new();
+        let search = self.search(&nothing);
+        let any_directory = search.repeated_directory(directories())?;
+        let separators = self.find_separators(&blocks, |archive, gap_end| {
+            let search = archive.search(&nothing);
+            let closest = search.repeated_directory_of_next(gap_end, &directory_entry)?;
+            match closest.or_else(|| any_directory.clone()) {
+                Some(separator) => Ok(Some(separator)),
+                None => search.older_version(gap_end, 0),
+            }
+        })?;
+        self.write_separators(separators)
+    }
+
+    /// Find separators for blocks, which are the same in all of a gap.
+    fn find_separators(
+        &self,
+        starts: &BTreeSet<u64>,
+        find: impl Fn(&Self, u64) -> io::Result<Option<Separator>>,
+    ) -> io::Result<Vec<(u64, Option<Separator>)>> {
+        let mut found = Vec::with_capacity(starts.len());
+        let mut gap = 0..0;
+        let mut separator = None;
+        for start in starts {
+            if !gap.contains(start) {
+                gap = self.blanks.gap_around(*start);
+                separator = find(self, gap.end)?;
+            }
+            found.push((*start, separator.clone()));
+        }
+        Ok(found)
+    }
+
+    /// Write separators, or comments without any text where there's none.
+    fn write_separators(&mut self, separators: Vec<(u64, Option<Separator>)>) -> io::Result<()> {
+        let mut is_written = false;
+        for (start, separator) in separators {
+            let old_header = self.blanks.separator_at(start).map(|later| later.header);
+            let new_header = separator
+                .as_ref()
+                .map(|separator| separator.header_of_later);
+            if !is_written {
+                self.sync_headers()?;
+            }
+            if old_header != new_header {
+                let header = match &separator {
+                    Some(separator) => &separator.header,
+                    None => &encode_comment(BLOCK_SIZE as u64)?,
+                };
+                self.archive_file.write_all_at(header, start)?;
+                is_written = true;
+            }
+            add_block(&mut self.blanks, start, separator.as_ref());
+        }
+        if is_written {
+            self.is_changed = true;
+            self.sync()?;
+        }
+        Ok(())
     }
 
     /// Write over ranges that have labels so that the archive is valid at every step, and none of
     /// the entries that were there can be seen half erased.
-    fn write_blanks(&self, ranges: &Ranges, changing: &Ranges) -> io::Result<Blanks> {
+    fn write_blanks(&self, ranges: &Ranges) -> io::Result<Blanks> {
         let mut blanks = Blanks::default();
         let mut first_blocks = Vec::with_capacity(ranges.len());
-        for (range_start, range_end) in ranges {
-            let range = *range_start..*range_end;
-            let separator = match needs_separators(&range) {
-                true => self.separator_before(range.end, changing)?,
-                false => None,
-            };
-            self.erase(range.start + BLOCK_SIZE as u64..range.end)?;
-            let separator_size = separator.as_ref().map(Separator::size);
-            for (part, is_separator) in divide(range.clone(), separator_size) {
-                if let Some(separator) = separator.as_ref().filter(|_| is_separator) {
-                    self.archive_file
-                        .write_all_at(&separator.entry, part.start)?;
-                    let later = Later {
-                        header: separator.header_of_later,
-                        is_temporary: !separator.is_beside,
-                    };
-                    blanks.add_separator(part, later);
-                    continue;
-                }
-                let comment = encode_comment(part.end - part.start)?;
-                let (header, text) = comment.split_at(BLOCK_SIZE);
-                if !text.is_empty() {
-                    self.archive_file
-                        .write_all_at(text, part.start + BLOCK_SIZE as u64)?;
-                    self.archive_file.write_all_at(b"\n", part.end - 1)?;
-                }
-                match part.start == range.start {
-                    true => first_blocks.push((part.start, header.to_owned())),
-                    false => self.archive_file.write_all_at(header, part.start)?,
-                }
-                blanks.add_comment(part);
-            }
+        for (start, end) in ranges {
+            self.erase(start + BLOCK_SIZE as u64..*end)?;
+            let is_after_comment = self.blanks.has_comment_until(*start)
+                || start_of_last(&self.comments, *start).is_some();
+            let is_before_comment =
+                self.blanks.has_comment_from(*end) || self.comments.contains_key(end);
+            let parts = divide(*start..*end, is_after_comment, is_before_comment);
+            let first_block = self.write_parts(parts, *end, &mut blanks)?;
+            first_blocks.push((*start, first_block));
         }
         self.write_first_blocks(first_blocks)?;
         Ok(blanks)
+    }
+
+    /// Write comments and separators to where there's nothing but the text of comments already.
+    /// Return the first block, which is left for last.
+    fn write_parts(
+        &self,
+        parts: Vec<Range<u64>>,
+        end: u64,
+        blanks: &mut Blanks,
+    ) -> io::Result<Vec<u8>> {
+        let separator = match parts.iter().all(has_room_for_comment) {
+            true => None,
+            false => self.search(&self.outdated).older_version(end, 0)?,
+        };
+        let mut first_block = Vec::new();
+        for part in parts {
+            let mut blocks = match &separator {
+                Some(separator) if !has_room_for_comment(&part) => separator.header.clone(),
+                _ => encode_comment(part.end - part.start)?,
+            };
+            if has_room_for_comment(&part) {
+                self.archive_file.write_all_at(b"\n", part.end - 1)?;
+                blanks.add_comment(part.clone());
+            } else {
+                add_block(blanks, part.start, separator.as_ref());
+            }
+            let mut start = part.start;
+            if first_block.is_empty() {
+                let others = blocks.split_off(BLOCK_SIZE);
+                first_block = mem::replace(&mut blocks, others);
+                start += BLOCK_SIZE as u64;
+            }
+            self.archive_file.write_all_at(&blocks, start)?;
+        }
+        Ok(first_block)
+    }
+
+    /// Have a comment on what new entries have left of an old one, which nothing shows until they
+    /// are finished.
+    fn cover_rest(&self, rest: Range<u64>, blanks: &mut Blanks) -> io::Result<()> {
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let first_block = self.write_parts(vec![rest.clone()], rest.end, blanks)?;
+        self.archive_file.write_all_at(&first_block, rest.start)
     }
 
     /// Show what has been written, which has to be on the disk before.
@@ -455,17 +665,6 @@ impl ArchiveWriter {
         self.archive_file.sync_data()?;
         for (start, block) in first_blocks {
             self.archive_file.write_all_at(&block, start)?;
-        }
-        self.archive_file.sync_data()
-    }
-
-    fn write_labels(&self, ranges: &Ranges) -> io::Result<()> {
-        if ranges.is_empty() {
-            return Ok(());
-        }
-        for (start, end) in ranges {
-            let label = encode_label(end - start)?;
-            self.archive_file.write_all_at(&label, *start)?;
         }
         self.archive_file.sync_data()
     }
@@ -505,17 +704,23 @@ impl ArchiveWriter {
     }
 }
 
-/// Write a comment over what new entries have left of the last part of a gap.
-fn cover_rest(writer: &mut EntryWriter, end: u64, old_blanks: &Blanks) -> io::Result<()> {
-    let is_in_separator = old_blanks.is_in_separator(writer.position());
-    let comment = encode_comment(end - writer.position())?;
-    writer.write_all(&comment)?;
-    if is_in_separator && comment.len() > BLOCK_SIZE {
-        // otherwise the rest and the end of the comment that was there are right for this one
-        writer.write_all(&vec![0; (end - writer.position() - 1) as usize])?;
-        writer.write_all(b"\n")?;
+fn add_block(blanks: &mut Blanks, start: u64, separator: Option<&Separator>) {
+    match separator {
+        Some(separator) => {
+            let later = Later {
+                header: separator.header_of_later,
+                is_temporary: !separator.is_beside,
+            };
+            blanks.add_separator(start, later);
+        }
+        None => blanks.add_comment(start..start + BLOCK_SIZE as u64),
     }
-    Ok(())
+}
+
+fn header_from(block: &[u8]) -> Header {
+    let mut header = Header::new_old();
+    header.as_mut_bytes().copy_from_slice(block);
+    header
 }
 
 /// Whether a comment is one that an erased entry has become.
@@ -528,11 +733,6 @@ fn is_blank(archive_file: &File, comment: &Range<u64>) -> io::Result<bool> {
     let mut start = vec![0; expected.len()];
     archive_file.read_exact_at(&mut start, comment.start)?;
     Ok(start == expected)
-}
-
-fn start_of_last(ranges: &Ranges, end: u64) -> Option<u64> {
-    let (start, range_end) = ranges.range(..end).next_back()?;
-    (*range_end == end).then_some(*start)
 }
 
 /// Another archive can follow the end of the first one, and adding entries would write over it.

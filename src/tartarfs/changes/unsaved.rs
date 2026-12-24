@@ -166,6 +166,36 @@ impl Unsaved {
         Ok(old_size < Some(self.size()))
     }
 
+    /// The entries that will get a header which separators before them don't go with.
+    pub fn entries_to_free(
+        &self,
+        archive: &ArchiveWriter,
+        archive_file: &File,
+    ) -> io::Result<Vec<Range<u64>>> {
+        let Some(entry) = self.entry.as_ref().filter(|entry| self.fits_in(entry)) else {
+            return Ok(Vec::new());
+        };
+        let links = self.links.iter().filter_map(|link| link.entry.as_ref());
+        if !links.chain([entry]).any(|e| archive.has_separators_for(e)) {
+            return Ok(Vec::new());
+        }
+
+        let old_header = self.old_header(archive_file)?;
+        let mut found = Vec::new();
+        if archive.needs_other_separators(entry, &self.encode_header(old_header.as_ref())?)? {
+            found.push(entry.range());
+        }
+        for link in &self.links {
+            if let Some(entry) = link.entry.as_ref()
+                && let header = self.encode_link(link, old_header.as_ref(), archive_file)?
+                && archive.needs_other_separators(entry, &header)?
+            {
+                found.push(entry.range());
+            }
+        }
+        Ok(found)
+    }
+
     /// Save the item without writing all of its content again, if that's enough. Return whether it
     /// was.
     pub fn replace_header(

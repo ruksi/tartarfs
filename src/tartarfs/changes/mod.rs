@@ -23,6 +23,8 @@ use super::item::{ArchiveItem, Content};
 use crate::inode::Inode;
 use archive_writer::ArchiveWriter;
 pub use attributes::NewAttributes;
+use entry::BLOCK_SIZE;
+pub use entry::{encode_other_version, is_placeholder, repeat_directory};
 use fuser::{Errno, FileAttr};
 use original::Original;
 use state::{Item, State};
@@ -63,7 +65,12 @@ impl Changes {
         staging_directory: PathBuf,
     ) -> io::Result<Arc<Self>> {
         let comments = index.comments().iter().cloned();
-        let archive = ArchiveWriter::new(Arc::clone(&archive_file), index.end(), comments)?;
+        let separators = index.separators().filter_map(|(separator, later)| {
+            let header = later?.content - BLOCK_SIZE as u64;
+            Some((separator.start, header))
+        });
+        let archive =
+            ArchiveWriter::new(Arc::clone(&archive_file), index.end(), comments, separators)?;
         let (requests, received) = mpsc::channel();
         let changes = Arc::new(Changes {
             archive_file,

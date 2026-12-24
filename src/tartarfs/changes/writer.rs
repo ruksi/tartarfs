@@ -91,7 +91,10 @@ impl Changes {
             warn!("Failed to make the archive smaller: {}", e);
         }
         self.move_misplaced(archive)?;
-        archive.split_long_gaps()
+        archive.finish_all_separators(
+            |path| self.state().directory_entry(path),
+            || self.state().directory_entries(),
+        )
     }
 
     fn save_round(&self, archive: &mut ArchiveWriter, round: &Round) -> io::Result<()> {
@@ -233,6 +236,12 @@ impl Changes {
         }
 
         while !ready.is_empty() {
+            let mut renamed = Vec::new();
+            for position in &ready {
+                renamed.extend(batch[*position].entries_to_free(archive, &self.archive_file)?);
+            }
+            archive.free(&renamed)?;
+
             let mut has_longer_content = false;
             for position in &ready {
                 let item = &mut batch[*position];

@@ -1,23 +1,30 @@
 use super::records::{Changed, Records};
 use crate::tartarfs::index::{Location, ERASED_LABEL, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
+use crate::tartarfs::skipping_reader::SkippingReader;
 use fuser::FileType;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
-use tar::{Entry, EntryType, Header};
+use tar::{Archive, Entry, EntryType, Header};
 
 pub const BLOCK_SIZE: usize = 512;
 
 /// The largest that every version of libarchive reads.
 pub const MAX_COMMENT_SIZE: u64 = 1024 * 1024;
 
+/// The mode of headers that something else is extracted over.
+const PLACEHOLDER_MODE: u32 = 0o600;
+
+const NAME_SIZE: usize = 100;
+const PREFIX_SIZE: usize = 155;
+
 /// What GNU tar calls the entries for long names.
 const LONG_NAME: &[u8] = b"././@LongLink";
 
-/// The header of a volume label, which programs skip whatever its content is. Python and 7-Zip
-/// don't, so it's only for the time that writing a comment takes.
+/// The header of a volume label, which GNU tar skips whatever its content is. Other programs don't,
+/// so it's only for the time that erasing something takes, and only if no other header would do.
 pub fn encode_label(size: u64) -> io::Result<Vec<u8>> {
     let header = skipped_header(EntryType::new(VOLUME_LABEL), ERASED_LABEL, size)?;
     Ok(header.as_bytes().to_vec())
@@ -35,25 +42,106 @@ pub fn encode_comment(size: u64) -> io::Result<Vec<u8>> {
     Ok(comment)
 }
 
-/// An entry that has no effect anywhere before another one, which is extracted over it. There's
-/// none for some types, as Python can't extract them over anything.
-pub fn encode_older_version(entry: &Entry<impl Read>) -> Option<Vec<u8>> {
-    let header = match entry.header().entry_type() {
-        EntryType::Regular | EntryType::GNUSparse | EntryType::Symlink | EntryType::Link => {
-            let mut header = Header::new_gnu();
-            header.set_mode(0o600);
-            header.set_size(0);
-            header
+/// A header that has no effect anywhere before another entry, which is extracted over it, with room
+/// for content that isn't used. One for a directory has no effect after it either. There's none for
+/// some types, as Python can't extract them over anything.
+pub fn encode_other_version(entry: &mut Entry<impl Read>, content_size: u64) -> Option<Vec<u8>> {
+    let has_other_owner = has_owner_records(entry);
+    let path = entry.path_bytes();
+    let mut header = Header::new_ustar();
+    match entry.header().entry_type() {
+        EntryType::Regular | EntryType::GNUSparse | EntryType::Symlink | EntryType::Link
+            if !path.ends_with(b"/") =>
+        {
+            header.set_mode(PLACEHOLDER_MODE);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
         }
-        // GNU tar can't add anything to a read-only directory that comes twice, and Python uses
-        // the attributes that came first
-        EntryType::Directory if entry.header().mode().ok()? & 0o300 == 0o300 => {
-            entry.header().clone()
+        EntryType::Directory
+            if content_size == 0 && !has_other_owner && can_come_twice(entry.header()) =>
+        {
+            header.set_entry_type(EntryType::Directory);
+            copy_attributes(entry.header(), &mut header);
         }
         _ => return None,
-    };
-    let path = entry.path_bytes();
-    Some(encode_entry(header, &path, b"", &Records::default()))
+    }
+
+    let (prefix, name) = split_path(&path)?;
+    let ustar = header.as_ustar_mut()?;
+    ustar.prefix[..prefix.len()].copy_from_slice(prefix);
+    ustar.name[..name.len()].copy_from_slice(name);
+    header.set_size(content_size);
+    header.set_cksum();
+    Some(header.as_bytes().to_vec())
+}
+
+/// The header to have a directory in the archive again with, unless other programs would extract it
+/// wrong then.
+pub fn repeat_directory(entry: &Location, archive_file: &File) -> io::Result<Option<Vec<u8>>> {
+    let mut archive = Archive::new(SkippingReader::starting_at(archive_file, entry.start));
+    let directory = archive.entries_with_seek()?.next().transpose()?;
+    Ok(directory.and_then(|mut directory| encode_other_version(&mut directory, 0)))
+}
+
+/// Whether an entry has an owner whose number doesn't fit in the header.
+fn has_owner_records(entry: &mut Entry<impl Read>) -> bool {
+    let records = entry.pax_extensions().ok().flatten().into_iter().flatten();
+    let mut keys = records.flatten().map(|record| record.key_bytes());
+    keys.any(|key| key == b"uid" || key == b"gid")
+}
+
+/// Whether a header is like the ones that tartarfs writes before other versions of files.
+pub fn is_placeholder(header: &Header) -> bool {
+    let is_from_start_of_time = header.mtime().is_ok_and(|time| time == 0);
+    let is_for_root = header.uid().ok() == Some(0) && header.gid().ok() == Some(0);
+    let is_ustar = header.as_ustar().is_some() && owner_names(header) == Default::default();
+    header.entry_type() == EntryType::Regular
+        && header.mode().ok() == Some(PLACEHOLDER_MODE)
+        && is_from_start_of_time
+        && is_for_root
+        && is_ustar
+}
+
+/// Have another version of a directory with the attributes of a new header.
+pub fn update_other_version(other: &mut Header, new: &Header) {
+    copy_attributes(new, other);
+    other.set_cksum();
+}
+
+/// Whether an archive can have a directory more than once, as GNU tar can't add anything to one that
+/// it has made read-only already.
+pub fn can_come_twice(directory: &Header) -> bool {
+    directory.mode().is_ok_and(|mode| mode & 0o300 == 0o300)
+}
+
+fn copy_attributes(from: &Header, to: &mut Header) {
+    let (old, new) = (from.as_old(), to.as_old_mut());
+    new.mode = old.mode;
+    new.uid = old.uid;
+    new.gid = old.gid;
+    new.mtime = old.mtime;
+    let (user, group) = owner_names(from);
+    if let Some(ustar) = to.as_ustar_mut() {
+        (ustar.uname, ustar.gname) = (user, group);
+    }
+}
+
+fn owner_names(header: &Header) -> ([u8; 32], [u8; 32]) {
+    let names = header.as_gnu().map(|gnu| (gnu.uname, gnu.gname));
+    let names = names.or_else(|| header.as_ustar().map(|ustar| (ustar.uname, ustar.gname)));
+    names.unwrap_or_default()
+}
+
+/// Split a path into the fields that a header has for it, which programs join with a slash.
+fn split_path(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    if path.len() <= NAME_SIZE {
+        return Some((b"", path));
+    }
+    let longest = PREFIX_SIZE.min(path.len() - 2);
+    let shortest = (path.len() - NAME_SIZE - 1).max(1);
+    let middle = (shortest..=longest).find(|position| path[*position] == b'/')?;
+    Some((&path[..middle], &path[middle + 1..]))
 }
 
 fn skipped_header(entry_type: EntryType, name: &str, entry_size: u64) -> io::Result<Header> {
@@ -226,7 +314,7 @@ fn encode_entry(mut header: Header, path: &[u8], link_target: &[u8], records: &R
 /// doesn't have it.
 fn set_name(
     encoded: &mut Vec<u8>,
-    field: &mut [u8; 100],
+    field: &mut [u8; NAME_SIZE],
     name: &[u8],
     long_type: EntryType,
     has_record: bool,
@@ -263,10 +351,7 @@ fn set_attributes(header: &mut Header, item: &ArchiveItem, old: Option<&OldHeade
 
 /// Programs prefer the names of the owners to their numbers.
 fn copy_owner_names(old: &OldHeader, item: &ArchiveItem, to: &mut Header) {
-    let from = &old.header;
-    let names = from.as_gnu().map(|gnu| (gnu.uname, gnu.gname));
-    let names = names.or_else(|| from.as_ustar().map(|ustar| (ustar.uname, ustar.gname)));
-    let (user, group) = names.unwrap_or_default();
+    let (user, group) = owner_names(&old.header);
     let is_same_user = old.uid() == Some(item.uid.into());
     let is_same_group = old.gid() == Some(item.gid.into());
     if let Some(gnu) = to.as_gnu_mut() {

@@ -70,6 +70,10 @@ impl Original {
         self.index.children(inode)
     }
 
+    pub fn entry(&self, inode: Inode) -> Option<&Location> {
+        self.index.entry(inode)
+    }
+
     pub fn hidden_entries(&self, inode: Inode) -> &[Location] {
         self.index.hidden_entries(inode)
     }
@@ -116,7 +120,7 @@ impl State {
             return;
         }
         let index = Arc::clone(&self.original.index);
-        self.uncovered.extend_from_slice(index.leftovers());
+        self.uncovered.extend(index.leftovers().cloned());
         for inode in index.detached() {
             if let Some(item) = self.item_mut(inode) {
                 item.detach_links();

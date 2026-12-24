@@ -1102,6 +1102,13 @@ fn test_delete_more_than_fits_in_a_few_comments() -> io::Result<()> {
     let mut builder = Builder::new(Vec::new());
     let mut header = Header::new_gnu();
     header.set_mode(0o400);
+    header.set_size(0);
+    builder.append_data(&mut header, "empty", io::empty())?;
+    let mut read_only = Header::new_gnu();
+    read_only.set_entry_type(EntryType::Directory);
+    read_only.set_mode(0o500);
+    read_only.set_size(0);
+    builder.append_data(&mut read_only, "read-only/", io::empty())?;
     header.set_size(large);
     builder.append_data(&mut header, "large.bin", io::repeat(1).take(large))?;
     for number in 100..300 {
@@ -1122,6 +1129,8 @@ fn test_delete_more_than_fits_in_a_few_comments() -> io::Result<()> {
 
     fs::remove_file(path("large.bin"))?;
     assert_saved("after deleting")?;
+    fs::remove_file(path("empty"))?;
+    assert_saved("after deleting what is before the gap")?;
     fs::rename(path("100"), path("renamed"))?;
     assert_saved("after renaming the next one")?;
     fs::remove_file(path("101"))?;
@@ -1179,30 +1188,119 @@ fn test_split_a_long_gap_between_a_file_and_its_link() -> io::Result<()> {
 }
 
 #[test]
-fn test_erasing_that_was_interrupted() -> io::Result<()> {
-    let mut builder = Builder::new(padded_archive()?[..2_560 - 1_024].to_vec());
-    let mut header = Header::new_ustar();
-    header.set_entry_type(EntryType::new(b'V'));
-    header.set_path(ERASED_LABEL)?;
-    header.set_size(3_000_000);
-    header.set_cksum();
-    builder.append(&header, "secret".repeat(500_000).as_bytes())?;
+fn test_erase_what_takes_only_one_block() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
     let mut header = Header::new_gnu();
     header.set_mode(0o644);
-    header.set_size(5);
-    builder.append_data(&mut header, "later.txt", &b"later"[..])?;
+    let mut add = |path: &str, content: &str| {
+        header.set_entry_type(match path.ends_with('/') {
+            true => EntryType::Directory,
+            false => EntryType::Regular,
+        });
+        header.set_mode(if path.ends_with('/') { 0o755 } else { 0o644 });
+        header.set_size(content.len() as u64);
+        builder.append_data(&mut header, path, content.as_bytes())
+    };
+    let long_name = format!("{}/{}", "a".repeat(60), "b".repeat(90));
+    add("file", "content")?;
+    add("before a file", "")?;
+    add("next", "content")?;
+    add("before a directory", "")?;
+    add("directory/", "")?;
+    add("directory/before a long name", "")?;
+    add(&long_name, "content")?;
+    add("before links", "")?;
+    let mut link = Header::new_gnu();
+    link.set_mode(0o644);
+    link.set_entry_type(EntryType::Link);
+    link.set_size(0);
+    builder.append_link(&mut link, "link", "file")?;
+    header.set_entry_type(EntryType::Regular);
+    header.set_mode(0o644);
+    builder.append_data(&mut header, "last", io::empty())?;
     let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    let assert_saved = |mounted: &TestSetup, step: &str| -> io::Result<()> {
+        sync_files(&mounted.mount_path)?;
+        let extracted = describe(mounted.extract()?.path())?;
+        assert_eq!(extracted, describe(&mounted.mount_path)?, "{step}");
 
-    assert_eq!(mounted.list(""), ["later.txt", "original"]);
+        // Python uses the first attributes of a directory, and GNU tar the last ones
+        let mut attributes = Vec::new();
+        for entry in Archive::new(fs::File::open(&mounted.archive_path)?).entries()? {
+            let entry = entry?;
+            if entry.path()? == Path::new("directory") {
+                attributes.push((entry.header().mode()?, entry.header().mtime()?));
+            }
+        }
+        attributes.dedup();
+        assert_eq!(attributes.len(), 1, "{attributes:?} {step}");
+        Ok(())
+    };
+
+    let deleted = [
+        "before a file",
+        "before a directory",
+        "directory/before a long name",
+        "before links",
+    ];
+    for name in deleted {
+        fs::remove_file(path(name))?;
+        assert_saved(&mounted, name)?;
+    }
+    fs::rename(path("next"), path("renamed"))?;
+    assert_saved(&mounted, "after renaming a file")?;
+    let new_name = format!("{}c", &long_name[..long_name.len() - 1]);
+    fs::rename(path(&long_name), path(&new_name))?;
+    assert_saved(&mounted, "after changing the end of a long name")?;
+    for mode in [0o700, 0o500, 0o755] {
+        fs::set_permissions(path("directory"), fs::Permissions::from_mode(mode))?;
+        assert_saved(&mounted, "after changing a directory")?;
+    }
+    fs::remove_file(path("last"))?;
+    assert_saved(&mounted, "after deleting the last file")?;
+    fs::write(path("new"), "content")?;
+    assert_saved(&mounted, "after adding a file")?;
+
+    let expected = describe(&mounted.mount_path)?;
     let mounted = mounted.remount()?;
+    assert_eq!(describe(&mounted.mount_path)?, expected);
+    assert_saved(&mounted, "after unmounting")
+}
 
-    assert_eq!(mounted.list(""), ["later.txt", "original"]);
-    mounted.assert_is_file("later.txt", None, Some("later"));
-    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
-    assert!(!archive.contains("secret"), "deleted content is left");
-    assert!(!archive.contains(ERASED_LABEL), "the label is left");
-    let used = fs::metadata(&mounted.archive_path)?.blocks() * 512;
-    assert!(used < 1_000_000, "deleted content still takes space");
+#[test]
+fn test_erasing_that_was_interrupted() -> io::Result<()> {
+    let label = (b'V', ERASED_LABEL, 0o644);
+    let older_version = (b'0', "later.txt", 0o600);
+    for (entry_type, path, mode) in [label, older_version] {
+        let mut builder = Builder::new(padded_archive()?[..2_560 - 1_024].to_vec());
+        let mut header = Header::new_ustar();
+        header.set_entry_type(EntryType::new(entry_type));
+        header.set_path(path)?;
+        header.set_mode(mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_size(3_000_000);
+        header.set_cksum();
+        builder.append(&header, "secret".repeat(500_000).as_bytes())?;
+        let mut header = Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(5);
+        builder.append_data(&mut header, "later.txt", &b"later"[..])?;
+        let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+        assert_eq!(mounted.list(""), ["later.txt", "original"]);
+        let mounted = mounted.remount()?;
+
+        assert_eq!(mounted.list(""), ["later.txt", "original"]);
+        mounted.assert_is_file("later.txt", None, Some("later"));
+        let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+        assert!(!archive.contains("secret"), "deleted content is left");
+        assert!(!archive.contains(ERASED_LABEL), "the label is left");
+        let used = fs::metadata(&mounted.archive_path)?.blocks() * 512;
+        assert!(used < 1_000_000, "deleted content still takes space");
+    }
     Ok(())
 }
 
@@ -1240,16 +1338,18 @@ fn test_reuse_the_space_of_older_versions() -> io::Result<()> {
 #[test]
 fn test_fill_gaps_from_an_earlier_mount() -> io::Result<()> {
     let source_dir = TempDir::new()?;
+    fs::create_dir(source_dir.path().join("data"))?;
     // the last one is large enough for the gaps not to be worth moving it
     let sizes = [9, 5000, 9, 3_000_000, 12_000_000];
-    for (name, size) in ["1", "2", "3", "4", "5"].iter().zip(sizes) {
+    let names = ["data/1", "data/2", "data/3", "data/4", "data/5"];
+    for (name, size) in names.iter().zip(sizes) {
         fs::write(source_dir.path().join(name), "secret".repeat(size / 6 + 1))?;
     }
     let args = ["--format=pax", "--pax-option=comment=kept"];
-    let args = [&args[..], &["1", "2", "3", "4", "5"]].concat();
+    let args = [&args[..], &["--no-recursion", "data"], &names].concat();
     let mounted = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
     let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
-    for name in ["2", "4"] {
+    for name in ["data/2", "data/4"] {
         fs::remove_file(mounted.mount_path.join(name))?;
     }
     let archive = fs::read(mounted.remount()?.archive_path)?;
@@ -1258,7 +1358,7 @@ fn test_fill_gaps_from_an_earlier_mount() -> io::Result<()> {
     let long_name = "long".repeat(50);
     let sizes = [100, 2_000_000, 4000, 400_000, 0, 500_000];
     for (number, size) in sizes.into_iter().enumerate() {
-        let path = mounted.mount_path.join(format!("{long_name}{number}"));
+        let path = mounted.mount_path.join(format!("data/{long_name}{number}"));
         fs::write(path, number.to_string().repeat(size))?;
     }
 

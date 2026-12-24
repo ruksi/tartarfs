@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::iter;
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct State {
     pub original: Original,
@@ -101,6 +101,24 @@ impl State {
     pub fn is_directory(&self, inode: Inode) -> bool {
         self.attributes(inode)
             .is_some_and(|item| matches!(item.content, Content::Directory(_)))
+    }
+
+    /// The entry that the archive has for a directory at a path inside it.
+    pub fn directory_entry(&self, path: &Path) -> Option<Location> {
+        let mut names = path.iter();
+        let inode = names.try_fold(ROOT, |parent, name| self.child(parent, name))?;
+        let entry = match self.items.get(&inode) {
+            Some(item) => item.entry.as_ref(),
+            None => self.original.entry(inode),
+        };
+        entry.filter(|_| self.is_directory(inode)).cloned()
+    }
+
+    /// The entries that the archive has for all directories, in order.
+    pub fn directory_entries(&self) -> Vec<Location> {
+        let entries = self.entries_in_order().into_iter();
+        let directories = entries.filter(|(_, inode, _)| self.is_directory(*inode));
+        directories.map(|(entry, _, _)| entry.clone()).collect()
     }
 
     /// The older versions of an item, which only the newest one keeps out of sight.

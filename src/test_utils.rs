@@ -99,11 +99,21 @@ impl TestSetup {
         let mut archive = tar::Archive::new(fs::File::open(&self.archive_path)?);
         let mut comments_in_a_row = 0;
         for entry in archive.entries()? {
-            match entry?.header().entry_type().is_pax_global_extensions() {
-                true => comments_in_a_row += 1,
-                false => comments_in_a_row = 0,
+            let entry = entry?;
+            if entry.header().entry_type().is_pax_global_extensions() {
+                assert_ne!(
+                    entry.size(),
+                    0,
+                    "libarchive 3.8.9 can't read empty comments"
+                );
+                comments_in_a_row += 1;
+            } else {
+                comments_in_a_row = 0;
             }
-            assert!(comments_in_a_row <= 128, "too many comments for Python");
+            assert!(
+                comments_in_a_row <= 1,
+                "libarchive reads one comment before each entry"
+            );
         }
         assert_eq!(
             comments_in_a_row, 0,
