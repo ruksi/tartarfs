@@ -140,14 +140,24 @@ impl Changes {
             }
         }
 
-        while let Some(position) = ready.pop() {
-            let item = &mut batch[position];
-            if item.replace_header(tail, &self.archive_file)?
-                && let Some(path) = taken.release(item.inode)
-                && let Some(next) = waiting.get(&path)
-                && taken.is_free_for(&path, batch[*next].inode)
-            {
-                ready.extend(waiting.remove(&path));
+        while !ready.is_empty() {
+            let mut free = Vec::new();
+            for position in ready.drain(..) {
+                let item = &mut batch[position];
+                if item.replace_header(tail, &self.archive_file)? {
+                    free.extend(taken.release(item.inode));
+                }
+            }
+            for path in free {
+                if let Some(next) = waiting.get(&path)
+                    && taken.is_free_for(&path, batch[*next].inode)
+                {
+                    ready.extend(waiting.remove(&path));
+                }
+            }
+            if !ready.is_empty() {
+                // the disk could otherwise get these before the ones that they wait for
+                tail.sync()?;
             }
         }
         for position in waiting.into_values() {
