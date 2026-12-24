@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 use tar::{Archive, Builder, EntryType, Header};
 use tempfile::TempDir;
+use walkdir::WalkDir;
 
 /// An archive like the ones from GNU tar, with empty blocks after its end marker.
 fn padded_archive() -> io::Result<Vec<u8>> {
@@ -512,15 +513,12 @@ fn test_delete() -> io::Result<()> {
     }
 
     let not_empty = fs::remove_dir(mounted.mount_path.join("directory"));
-    let original = fs::remove_file(mounted.mount_path.join("original/note.txt"));
     fs::remove_dir_all(mounted.mount_path.join("directory"))?;
     fs::remove_file(mounted.mount_path.join("two.bin"))?;
     fs::remove_file(mounted.mount_path.join("four.txt"))?;
 
     let not_empty = not_empty.unwrap_err().kind();
     assert_eq!(not_empty, ErrorKind::DirectoryNotEmpty);
-    let original = original.unwrap_err().kind();
-    assert_eq!(original, ErrorKind::PermissionDenied);
     assert_eq!(mounted.list(""), ["original", "three.txt"]);
     let mounted = mounted.remount()?;
     assert_eq!(mounted.list(""), ["original", "three.txt"]);
@@ -530,6 +528,75 @@ fn test_delete() -> io::Result<()> {
     assert_eq!(fs::read_dir(&extracted)?.count(), 2);
     let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
     assert!(!archive.contains("secret"), "deleted content is left");
+    Ok(())
+}
+
+#[test]
+fn test_delete_original_items() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let source = |name: &str| source_dir.path().join(name);
+    for name in ["directory/nested", "implied", "emptied"] {
+        fs::create_dir_all(source(name))?;
+    }
+    let files = [
+        "directory/nested/1.txt",
+        "directory/2.txt",
+        "implied/3.txt",
+        "emptied/4.txt",
+        "5.txt",
+        "6.txt",
+    ];
+    for name in files {
+        fs::write(source(name), format!("secret {name}"))?;
+    }
+    // has another version of the same files later, and a header for the whole archive
+    let args = ["--format=pax", "--pax-option=comment=1", "directory"];
+    let mounted = TestSetup::from_gnu_tar(
+        source_dir.path(),
+        &[&args[..], &files, &["--hard-dereference"], &files].concat(),
+    )?;
+    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+
+    let open_file = fs::File::open(path("5.txt"))?;
+    fs::remove_dir_all(path("directory"))?;
+    for name in ["implied/3.txt", "emptied/4.txt", "5.txt"] {
+        fs::remove_file(path(name))?;
+    }
+    fs::write(path("directory"), "a file now")?;
+    fs::File::open(&mounted.mount_path)?.sync_all()?;
+
+    assert_eq!(io::read_to_string(open_file)?, "secret 5.txt");
+    let assert_left = |directory: &Path| -> io::Result<()> {
+        let mut left: Vec<_> = WalkDir::new(directory)
+            .min_depth(1)
+            .into_iter()
+            .map(|entry| Ok(entry?.path().strip_prefix(directory).unwrap().to_owned()))
+            .collect::<io::Result<_>>()?;
+        left.sort();
+        assert_eq!(
+            left,
+            ["6.txt", "directory", "emptied", "implied"].map(Path::new)
+        );
+        assert_eq!(fs::read(directory.join("directory"))?, b"a file now");
+        Ok(())
+    };
+    assert_left(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert_left(&mounted.mount_path)?;
+    assert_left(mounted.extract()?.path())?;
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    assert_eq!(archive.matches("secret").count(), 2, "both of 6.txt");
+
+    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+    fs::remove_file(mounted.mount_path.join("6.txt"))?;
+    for name in ["emptied", "implied"] {
+        fs::remove_dir(mounted.mount_path.join(name))?;
+    }
+    fs::remove_file(mounted.mount_path.join("directory"))?;
+    let mounted = mounted.remount()?;
+    assert_eq!(fs::read_dir(mounted.extract()?.path())?.count(), 0);
+    assert_eq!(fs::read(&mounted.archive_path)?, [0; 1024]);
     Ok(())
 }
 

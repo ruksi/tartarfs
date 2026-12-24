@@ -96,6 +96,12 @@ impl TestSetup {
 
     /// Extract the archive with GNU tar, which must have nothing to complain about.
     pub fn extract(&self) -> std::io::Result<TempDir> {
+        let mut archive = tar::Archive::new(fs::File::open(&self.archive_path)?);
+        if let Some(last) = archive.entries()?.last() {
+            let is_comment = last?.header().entry_type().is_pax_global_extensions();
+            assert!(!is_comment, "Python can't read an archive that ends so");
+        }
+
         let target_dir = TempDir::new()?;
         let output = Command::new("tar")
             .arg("--extract")

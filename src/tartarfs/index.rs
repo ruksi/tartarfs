@@ -1,6 +1,7 @@
 use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
 use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -37,6 +38,8 @@ impl Location {
 pub struct Index {
     items: Vec<ArchiveItem>,
     entries: Vec<Option<Location>>, // the newest one of each item
+    hidden: HashMap<Inode, Vec<Range<u64>>>, // older ones that an item is extracted over
+    comments: Vec<Range<u64>>,      // entries that are about the whole archive
     half_erased: Vec<Range<u64>>,
     end: u64,
 }
@@ -49,6 +52,8 @@ impl Index {
                 ..ArchiveItem::implied_directory()
             }],
             entries: vec![None],
+            hidden: HashMap::new(),
+            comments: Vec::new(),
             half_erased: Vec::new(),
             end: 0,
         };
@@ -61,7 +66,9 @@ impl Index {
                 if entry.path()? == Path::new(ERASED_LABEL) {
                     index.half_erased.push(start..index.end);
                 }
-            } else if !entry_type.is_pax_global_extensions() {
+            } else if entry_type.is_pax_global_extensions() {
+                index.comments.push(start..index.end);
+            } else {
                 refuse_pax_sparse_file(&mut entry)?;
                 let location = Location {
                     start,
@@ -93,6 +100,10 @@ impl Index {
         self.end
     }
 
+    pub fn comments(&self) -> &[Range<u64>] {
+        &self.comments
+    }
+
     /// Where erasing entries was interrupted.
     pub fn half_erased(&self) -> &[Range<u64>] {
         &self.half_erased
@@ -121,6 +132,10 @@ impl Index {
         self.entries.get(inode.0 as usize - 1)?.as_ref()
     }
 
+    pub fn hidden_entries(&self, inode: Inode) -> &[Range<u64>] {
+        self.hidden.get(&inode).map_or(&[], |entries| entries)
+    }
+
     fn add_entry(
         &mut self,
         entry: &Entry<impl Read>,
@@ -133,7 +148,7 @@ impl Index {
         let names = names_inside_archive(&path);
         let Some((name, ancestors)) = names.split_last() else {
             self.update_directory(ROOT, ArchiveItem::from_entry(entry, archive_file)?);
-            self.entries[ROOT.0 as usize - 1] = Some(location);
+            self.set_entry(ROOT, location);
             return Ok(());
         };
 
@@ -147,9 +162,15 @@ impl Index {
         } else {
             let item = ArchiveItem::from_entry(entry, archive_file)?;
             let inode = self.insert(parent, name, item);
-            self.entries[inode.0 as usize - 1] = Some(location);
+            self.set_entry(inode, location);
         }
         Ok(())
+    }
+
+    fn set_entry(&mut self, inode: Inode, location: Location) {
+        if let Some(older) = self.entries[inode.0 as usize - 1].replace(location) {
+            self.hidden.entry(inode).or_default().push(older.range());
+        }
     }
 
     fn find(&self, path: &Path) -> io::Result<Inode> {
@@ -196,7 +217,25 @@ impl Index {
         let replaced = children.insert(name.to_owned(), inode);
         self.get_mut(inode).links += 1;
         if let Some(replaced) = replaced {
-            self.get_mut(replaced).links -= 1;
+            self.hide(replaced, inode);
+        }
+    }
+
+    /// Take away a name of an item, and of everything in it, that another item has now.
+    fn hide(&mut self, replaced: Inode, by: Inode) {
+        let mut hidden = Vec::new();
+        let mut unlinked = vec![replaced];
+        while let Some(inode) = unlinked.pop() {
+            let item = self.get_mut(inode);
+            item.links -= 1;
+            if item.links == 0 {
+                unlinked.extend(self.children(inode).into_iter().flat_map(|c| c.values()));
+                hidden.extend(self.hidden.remove(&inode).into_iter().flatten());
+                hidden.extend(self.entries[inode.0 as usize - 1].take().map(|e| e.range()));
+            }
+        }
+        if !hidden.is_empty() {
+            self.hidden.entry(by).or_default().extend(hidden);
         }
     }
 

@@ -25,14 +25,18 @@ pub struct Tail {
 }
 
 impl Tail {
-    pub fn new(archive_file: Arc<File>, end: u64) -> io::Result<Self> {
+    pub fn new(
+        archive_file: Arc<File>,
+        end: u64,
+        comments: impl Iterator<Item = Range<u64>>,
+    ) -> io::Result<Self> {
         refuse_data_after_end(&archive_file, end)?;
         let is_new = archive_file.metadata()?.len() == 0;
         let tail = Tail {
             archive_file,
             end,
             outdated: Ranges::new(),
-            comments: Ranges::new(),
+            comments: comments.map(|range| (range.start, range.end)).collect(),
         };
         if is_new {
             tail.cut(end)?;
@@ -111,18 +115,22 @@ impl Tail {
         {
             end = start;
         }
+        let removed = self.outdated.split_off(&end);
+        self.comments.split_off(&end);
+
+        // from the start, as an older version of a file would show again if it was left for last
+        if !self.outdated.is_empty() {
+            let joined = join_adjacent(&self.outdated);
+            if let Err(e) = self.write_comments(&joined) {
+                self.outdated.extend(removed);
+                return Err(e);
+            }
+            self.outdated.clear();
+            self.comments.extend(joined);
+        }
         if end < self.end {
             self.cut(end)?;
             self.end = end;
-            self.outdated.split_off(&end);
-            self.comments.split_off(&end);
-        }
-
-        if !self.outdated.is_empty() {
-            let joined = join_adjacent(&self.outdated);
-            self.write_comments(&joined)?;
-            self.outdated.clear();
-            self.comments.extend(joined);
         }
         Ok(())
     }

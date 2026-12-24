@@ -20,11 +20,7 @@ impl State {
     }
 
     fn symlinks_in(&self, directory: Inode) -> impl Iterator<Item = Inode> {
-        let original = self.original.index.children(directory).into_iter();
-        let original = original.flat_map(|children| children.values().copied());
-        let added = self.children.get(&directory).into_iter();
-        let added = added.flat_map(|children| children.names.keys().copied());
-        original.chain(added).filter(|inode| {
+        self.children(directory).into_iter().filter(|inode| {
             let item = self.attributes(*inode);
             item.is_some_and(|item| matches!(item.content, Content::Symlink { .. }))
         })
@@ -59,10 +55,10 @@ impl State {
         let changed = self.items.iter();
         let changed =
             changed.filter_map(|(inode, item)| Some((item.entry.as_ref()?.start, *inode)));
-        let original = (1..=self.original.index.len() as u64).map(Inode);
+        let original = self.original.entries();
         let original = original
-            .filter(|inode| !self.items.contains_key(inode) && self.original.has(*inode))
-            .filter_map(|inode| Some((self.original.index.entry(inode)?.start, inode)));
+            .filter(|(inode, _)| !self.items.contains_key(inode))
+            .map(|(inode, entry)| (entry.start, inode));
         let mut entries: Vec<_> = original.chain(changed).collect();
         entries.sort_unstable();
         entries.into_iter().map(|(_, inode)| inode).collect()

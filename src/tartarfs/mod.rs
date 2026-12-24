@@ -82,17 +82,17 @@ impl TartarFS {
     }
 
     fn child(&self, parent: Inode, name: &OsStr) -> Option<Inode> {
-        self.index
-            .child(parent, name)
-            .or_else(|| self.changes.as_ref()?.child(parent, name))
+        match &self.changes {
+            Some(changes) => changes.child(parent, name),
+            None => self.index.child(parent, name),
+        }
     }
 
     fn attributes(&self, inode: Inode) -> Option<FileAttr> {
-        let added = self
-            .changes
-            .as_ref()
-            .and_then(|changes| changes.attributes(inode));
-        added.or_else(|| Some(self.index.get(inode)?.get_file_attributes(inode)))
+        match &self.changes {
+            Some(changes) => changes.attributes(inode),
+            None => Some(self.index.get(inode)?.get_file_attributes(inode)),
+        }
     }
 
     pub(crate) fn mount_config(&self) -> Config {
