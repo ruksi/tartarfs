@@ -121,26 +121,20 @@ impl Tail {
         {
             end = start;
         }
-        let removed = self.outdated.split_off(&end);
-        self.comments.split_off(&end);
-
-        // from the start, as an older version of a file would show again if it was left for last
-        if !self.outdated.is_empty() {
-            let joined = join_adjacent(&self.outdated);
+        let joined = join_adjacent(self.outdated.range(..end));
+        if !joined.is_empty() {
             // an archive with hard links to something that's missing can't be extracted
-            let written = self.write_labels(&self.outdated_links);
-            if let Err(e) = written.and_then(|()| self.write_comments(&joined)) {
-                self.outdated.extend(removed);
-                return Err(e);
-            }
-            self.outdated.clear();
-            self.comments.extend(joined);
+            self.write_labels(&self.outdated_links)?;
+            self.write_comments(&joined)?;
         }
         if end < self.end {
             self.cut(end)?;
             self.end = end;
         }
+        self.outdated.clear();
         self.outdated_links.clear();
+        self.comments.split_off(&end);
+        self.comments.extend(joined);
         Ok(())
     }
 
@@ -201,7 +195,7 @@ fn start_of_last(ranges: &Ranges, end: u64) -> Option<u64> {
     (*range_end == end).then_some(*start)
 }
 
-fn join_adjacent(ranges: &Ranges) -> Ranges {
+fn join_adjacent<'a>(ranges: impl Iterator<Item = (&'a u64, &'a u64)>) -> Ranges {
     let mut joined = Ranges::new();
     for (start, end) in ranges {
         match joined.last_entry() {

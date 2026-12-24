@@ -100,7 +100,7 @@ impl State {
             return;
         }
         let index = Arc::clone(&self.original.index);
-        self.deleted.extend_from_slice(index.leftovers());
+        self.uncovered.extend_from_slice(index.leftovers());
         for inode in index.detached() {
             if let Some(item) = self.item_mut(inode) {
                 item.detach_links();

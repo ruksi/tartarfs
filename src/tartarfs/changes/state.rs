@@ -23,6 +23,7 @@ pub struct State {
     pub unsaved: BTreeSet<Inode>,
     pub moved: HashSet<Inode>, // the archive has them at a path that others can take
     pub deleted: Vec<Location>, // entries that the archive still has
+    pub uncovered: Vec<Location>, // older ones that would show without the deleted ones
     pub requested: Option<Urgency>,
     pub written: u64, // since saving was last started, in bytes
     pub save_error: Option<Errno>,
@@ -143,7 +144,7 @@ impl State {
                     Some(position) => item.replaced.extend(item.names[position].link.take()),
                 }
                 let hidden = mem::take(&mut item.hidden);
-                self.deleted.extend(hidden);
+                self.uncovered.extend(hidden);
                 self.moved.insert(inode);
             }
             self.mark_changed(inode);
@@ -224,7 +225,8 @@ impl State {
             item.attributes.mark_status_changed();
             let hidden = mem::take(&mut item.hidden);
             let is_deleted = item.is_deleted();
-            self.deleted.extend(link.into_iter().chain(hidden));
+            self.deleted.extend(link);
+            self.uncovered.extend(hidden);
             self.moved.insert(inode);
             self.mark_changed(inode);
             if is_deleted {

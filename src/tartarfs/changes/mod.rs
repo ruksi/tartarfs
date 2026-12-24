@@ -75,6 +75,7 @@ impl Changes {
                 unsaved: BTreeSet::new(),
                 moved: HashSet::new(),
                 deleted: index.half_erased().to_vec(),
+                uncovered: Vec::new(),
                 requested: None,
                 written: 0,
                 save_error: None,
