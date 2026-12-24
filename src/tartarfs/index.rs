@@ -402,7 +402,7 @@ pub fn path_inside_archive(path: &Path) -> PathBuf {
 
 /// The names to look a path up by, without what GNU tar leaves out of names unless told not to:
 /// a leading `/` and everything up to the last `..`.
-fn names_inside_archive(path: &Path) -> Vec<&OsStr> {
+pub fn names_inside_archive(path: &Path) -> Vec<&OsStr> {
     let mut names = Vec::new();
     for component in path.components() {
         match component {

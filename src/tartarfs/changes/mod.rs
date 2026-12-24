@@ -1,5 +1,6 @@
 mod archive_writer;
 mod attributes;
+mod blanks;
 mod directories;
 mod entry;
 mod entry_writer;
@@ -8,6 +9,7 @@ mod gaps;
 mod listing;
 mod moves;
 mod original;
+mod separators;
 mod state;
 #[cfg(test)]
 mod tests;

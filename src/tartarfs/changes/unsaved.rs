@@ -171,7 +171,7 @@ impl Unsaved {
     /// was.
     pub fn replace_header(
         &mut self,
-        archive: &ArchiveWriter,
+        archive: &mut ArchiveWriter,
         archive_file: &File,
     ) -> io::Result<bool> {
         let entry = self.entry.as_ref().filter(|entry| self.fits_in(entry));

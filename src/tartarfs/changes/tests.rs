@@ -1,3 +1,4 @@
+use super::entry::{encode_comment, MAX_COMMENT_SIZE};
 use crate::tartarfs::index::ERASED_LABEL;
 use crate::test_utils::{write_sparse_file, TestSetup};
 use crate::TartarFS;
@@ -1031,20 +1032,71 @@ fn test_delete_more_than_fits_in_a_few_comments() -> io::Result<()> {
         builder.append_data(&mut header, &content, content.as_bytes())?;
     }
     let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
     let directory = fs::File::open(&mounted.mount_path)?;
+    let assert_saved = |step: &str| -> io::Result<()> {
+        sync_files(&mounted.mount_path)?;
+        directory.sync_all()?;
+        let extracted = describe(mounted.extract()?.path())?;
+        assert!(extracted == describe(&mounted.mount_path)?, "{step}");
+        Ok(())
+    };
 
-    fs::remove_file(mounted.mount_path.join("large.bin"))?;
-    for number in (101..299).rev() {
-        fs::remove_file(mounted.mount_path.join(number.to_string()))?;
+    fs::remove_file(path("large.bin"))?;
+    assert_saved("after deleting")?;
+    fs::rename(path("100"), path("renamed"))?;
+    assert_saved("after renaming the next one")?;
+    fs::remove_file(path("101"))?;
+    assert_saved("after deleting the next one")?;
+    for number in (103..299).rev() {
+        fs::remove_file(path(&number.to_string()))?;
         directory.sync_all()?;
     }
+    assert_saved("after deleting many")?;
+    fs::write(path("new.bin"), vec![2; 100 * 1024 * 1024])?;
+    assert_saved("after filling the gap")?;
+    let size = fs::metadata(&mounted.archive_path)?.len();
+    assert!(size < large + 1024 * 1024, "the gap wasn't filled: {size}");
 
     drop(directory);
     let expected = describe(&mounted.mount_path)?;
     let mounted = mounted.remount()?;
-    assert_eq!(describe(&mounted.mount_path)?, expected);
+    assert!(describe(&mounted.mount_path)? == expected, "mounted again");
+    assert!(
+        describe(mounted.extract()?.path())? == expected,
+        "extracted"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_split_a_long_gap_between_a_file_and_its_link() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(3);
+    builder.append_data(&mut header, "file", &b"old"[..])?;
+    let comment = encode_comment(MAX_COMMENT_SIZE)?;
+    for _ in 0..130 {
+        let archive = builder.get_mut();
+        let end = archive.len() + MAX_COMMENT_SIZE as usize;
+        archive.extend(&comment);
+        archive.resize(end - 1, 0);
+        archive.push(b'\n');
+    }
+    let mut link = Header::new_gnu();
+    link.set_entry_type(EntryType::Link);
+    link.set_size(0);
+    builder.append_link(&mut link, "link", "file")?;
+    builder.append_data(&mut header, "file", &b"new"[..])?;
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+    let mounted = mounted.remount()?;
     let extracted = mounted.extract()?;
-    assert_eq!(describe(extracted.path())?, expected);
+    for directory in [&mounted.mount_path, extracted.path()] {
+        assert_eq!(fs::read_to_string(directory.join("link"))?, "old");
+        assert_eq!(fs::read_to_string(directory.join("file"))?, "new");
+    }
     Ok(())
 }
 
