@@ -5,11 +5,17 @@
 TartarFS is a simple FUSE filesystem that allows you to navigate [tar](https://en.wikipedia.org/wiki/Tar_(computing))
 file's contents as if it were a directory. With `--write`, you can also create, edit, move and delete files in it.
 
-Dependencies:
+Requirements:
+
+- Linux on x86-64. It's tested on Ubuntu 22.04 to 26.10.
+- A recent version of [Rust](https://rustup.rs/), as you build it yourself.
+- FUSE, and a C compiler that Rust uses for linking:
 
 ```bash
-sudo apt install fuse3
+sudo apt install fuse3 gcc
 ```
+
+The tar file can't be compressed. For example, use `gunzip --keep files.tar.gz` first to get `files.tar`.
 
 Ubuntu 26.04 and later only allow mounting inside your home directory, `/mnt`, `/media`, `/tmp` or `/run/user`.
 
