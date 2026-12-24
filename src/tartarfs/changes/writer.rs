@@ -95,10 +95,13 @@ impl Changes {
     }
 
     fn move_misplaced(&self, tail: &mut Tail) -> io::Result<()> {
-        let state = self.state();
-        let items = state.misplaced_items().into_iter();
-        let batch = items.filter_map(|inode| self.unsaved(&state, inode));
-        let batch = batch.collect::<io::Result<Vec<_>>>()?;
+        let mut state = self.state_mut();
+        let mut batch = Vec::new();
+        for inode in state.misplaced_items() {
+            if state.item_mut(inode).is_some() {
+                batch.extend(self.unsaved(&state, inode).transpose()?);
+            }
+        }
         drop(state);
         self.append(tail, &batch)
     }
@@ -175,7 +178,7 @@ impl Changes {
 
     fn unsaved(&self, state: &State, inode: Inode) -> Option<io::Result<Unsaved>> {
         let item = state.items.get(&inode)?;
-        let path = self.path(state, inode)?;
+        let path = state.path(inode)?;
         let header = encode_header(&path, &item.attributes);
         Some(header.map(|header| Unsaved {
             inode,

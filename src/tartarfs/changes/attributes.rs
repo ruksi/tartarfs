@@ -1,6 +1,5 @@
-use super::{Changes, Item, Place, State};
+use super::Changes;
 use crate::inode::Inode;
-use crate::tartarfs::item::{ArchiveItem, Children, Content};
 use fuser::Errno;
 use std::time::SystemTime;
 
@@ -16,37 +15,17 @@ pub struct NewAttributes {
 impl Changes {
     pub fn change(&self, inode: Inode, new: &NewAttributes) -> Result<(), Errno> {
         let mut state = self.changeable_state()?;
-        if let Some(original) = self.index.get(inode)
-            && original.is_changed_by(new)
-        {
-            state.add_original_directory(inode, original)?;
+        let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
+        if !attributes.is_changed_by(new) {
+            return Ok(());
         }
-        if let Some(item) = state.items.get_mut(&inode)
-            && item.attributes.is_changed_by(new)
-        {
-            item.attributes.apply(new);
-            state.mark_changed(inode);
-            self.save_soon(&mut state);
-        }
-        Ok(())
-    }
-}
-
-impl State {
-    /// A new entry for the same directory changes it without touching what is in it.
-    fn add_original_directory(&mut self, inode: Inode, item: &ArchiveItem) -> Result<(), Errno> {
-        let Content::Directory(_) = item.content else {
+        if self.index.get(inode).is_some() && self.index.children(inode).is_none() {
             return Err(Errno::EPERM);
-        };
-        self.items.entry(inode).or_insert_with(|| {
-            Item::new(
-                Place::Original,
-                ArchiveItem {
-                    content: Content::Directory(Children::new()),
-                    ..*item
-                },
-            )
-        });
+        }
+        let item = state.item_mut(inode).ok_or(Errno::ENOENT)?;
+        item.attributes.apply(new);
+        state.mark_changed(inode);
+        self.save_soon(&mut state);
         Ok(())
     }
 }

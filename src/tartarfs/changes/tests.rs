@@ -9,6 +9,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, SystemTime};
 use tar::{Archive, Builder, EntryType, Header};
+use tempfile::TempDir;
 
 /// An archive like the ones from GNU tar, with empty blocks after its end marker.
 fn padded_archive() -> io::Result<Vec<u8>> {
@@ -253,9 +254,9 @@ fn test_change_attributes() -> io::Result<()> {
         let metadata = fs::metadata(extracted.path().join(path))?;
         assert_eq!(metadata.modified()?, time, "extracted time of {path}");
     }
-    // only the directories that the archive had before get another entry
+    // only the mount point gets an entry, as the archive has one for everything else
     let size_after = fs::metadata(&mounted.archive_path)?.len();
-    assert_eq!(size_after, size_before + 2 * 512);
+    assert_eq!(size_after, size_before + 512);
     Ok(())
 }
 
@@ -285,6 +286,45 @@ fn test_directories_that_are_filled_later() -> io::Result<()> {
     }
     let versions = saved_versions(&mounted.archive_path, "second/")?;
     assert_eq!(versions.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn test_add_to_original_directories() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    for name in ["one", "two"] {
+        let directory = source_dir.path().join(name);
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("note.txt"), name)?;
+        fs::File::open(&directory)?.set_modified(old)?;
+    }
+    fs::set_permissions(
+        source_dir.path().join("one"),
+        PermissionsExt::from_mode(0o555),
+    )?;
+    let mounted = TestSetup::from_gnu_tar(source_dir.path(), &["one", "two"])?;
+    fs::set_permissions(
+        source_dir.path().join("one"),
+        PermissionsExt::from_mode(0o755),
+    )?;
+    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+
+    fs::write(mounted.mount_path.join("one/new.txt"), "new")?;
+
+    let mounted = mounted.remount()?;
+    let extracted = mounted.extract()?;
+    assert_eq!(fs::read(extracted.path().join("one/new.txt"))?, b"new");
+    for name in ["one", "two"] {
+        let expected = fs::metadata(mounted.mount_path.join(name))?;
+        let actual = fs::metadata(extracted.path().join(name))?;
+        assert_eq!(actual.modified()?, expected.modified()?, "{name}");
+        assert_eq!(actual.mode(), expected.mode(), "{name}");
+    }
+    fs::set_permissions(
+        extracted.path().join("one"),
+        PermissionsExt::from_mode(0o755),
+    )?;
     Ok(())
 }
 

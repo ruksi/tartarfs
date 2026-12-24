@@ -12,6 +12,7 @@ use tar::{Entry, EntryType, GnuExtSparseHeader, GnuSparseHeader, Header};
 
 pub type Children = IndexMap<OsString, Inode>;
 
+#[derive(Clone)]
 pub enum Content {
     Directory(Children),
     File { size: u64, offset: u64 },
@@ -21,6 +22,7 @@ pub enum Content {
 }
 
 /// A part of a file that the archive has data for.
+#[derive(Clone)]
 pub struct Piece {
     pub start: u64, // in the file
     pub length: u64,
@@ -125,6 +127,16 @@ impl ArchiveItem {
         })
     }
 
+    pub fn without_children(&self) -> Self {
+        ArchiveItem {
+            content: match &self.content {
+                Content::Directory(_) => Content::Directory(Children::new()),
+                content => content.clone(),
+            },
+            ..*self
+        }
+    }
+
     pub fn is_changed_by(&self, new: &NewAttributes) -> bool {
         let mtime = new.mtime.map(in_whole_seconds);
         new.mode.is_some_and(|mode| permissions(mode) != self.mode)
@@ -218,7 +230,7 @@ pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {
     }
 }
 
-fn sparse_pieces(entry: &Entry<impl Read>, archive_file: &File) -> io::Result<Vec<Piece>> {
+pub fn sparse_pieces(entry: &Entry<impl Read>, archive_file: &File) -> io::Result<Vec<Piece>> {
     let Some(header) = entry.header().as_gnu() else {
         return Ok(Vec::new());
     };

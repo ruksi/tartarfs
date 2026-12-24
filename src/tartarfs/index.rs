@@ -1,17 +1,16 @@
-use super::item::{link_target, ArchiveItem, Children, Content};
+use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
 use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
-use tar::{Archive, Entry};
+use std::path::{Component, Path};
+use tar::{Archive, Entry, EntryType};
 use tracing::debug;
 
-const ROOT: Inode = Inode(1);
+pub const ROOT: Inode = Inode(1);
 const BLOCK_SIZE: u64 = 512;
 
 /// The type of an entry that names the whole archive.
@@ -23,6 +22,7 @@ pub const ERASED_LABEL: &str = "erased by tartarfs";
 /// The items of an archive as a tree, where an inode is a position in the list, counted from 1.
 pub struct Index {
     items: Vec<ArchiveItem>,
+    entries: Vec<Option<Range<u64>>>, // where the archive has the newest one of each item
     half_erased: Vec<Range<u64>>,
     end: u64,
 }
@@ -34,6 +34,7 @@ impl Index {
                 links: 1,
                 ..ArchiveItem::implied_directory()
             }],
+            entries: vec![None],
             half_erased: Vec::new(),
             end: 0,
         };
@@ -41,11 +42,14 @@ impl Index {
         for entry in archive.entries_with_seek()? {
             let mut entry = entry?;
             let entry_type = entry.header().entry_type();
+            let start = mem::replace(&mut index.end, end_of_entry(&entry, archive_file)?);
             if entry_type.as_byte() == VOLUME_LABEL {
-                index.half_erased.extend(half_erased_range(&entry)?);
+                if entry.path()? == Path::new(ERASED_LABEL) {
+                    index.half_erased.push(start..index.end);
+                }
             } else if !entry_type.is_pax_global_extensions() {
                 refuse_pax_sparse_file(&mut entry)?;
-                index.add_entry(&entry, archive_file)?;
+                index.add_entry(&entry, start..index.end, archive_file)?;
             }
         }
 
@@ -57,10 +61,11 @@ impl Index {
         if end_of_entries > end_of_file {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        index.end = match ends_with_marker {
+        let end = match ends_with_marker {
             true => end_of_entries - BLOCK_SIZE, // the first empty block has been read
             false => end_of_entries,
         };
+        assert_eq!(index.end, end, "entries aren't where they should be");
         Ok(index)
     }
 
@@ -93,27 +98,23 @@ impl Index {
         self.children(parent)?.get(name).copied()
     }
 
-    pub fn directory_paths(&self) -> HashMap<Inode, PathBuf> {
-        let mut paths = HashMap::new();
-        let mut found = vec![(ROOT, PathBuf::new())];
-        while let Some((inode, path)) = found.pop() {
-            for (name, child) in self.children(inode).into_iter().flatten() {
-                if self.children(*child).is_some() {
-                    found.push((*child, path.join(name)));
-                }
-            }
-            paths.insert(inode, path);
-        }
-        paths
+    pub fn entry(&self, inode: Inode) -> Option<&Range<u64>> {
+        self.entries.get(inode.0 as usize - 1)?.as_ref()
     }
 
-    fn add_entry(&mut self, entry: &Entry<impl Read>, archive_file: &File) -> io::Result<()> {
+    fn add_entry(
+        &mut self,
+        entry: &Entry<impl Read>,
+        range: Range<u64>,
+        archive_file: &File,
+    ) -> io::Result<()> {
         let path = entry.path()?;
         debug!("Found archive item: {}", path.display());
 
         let names = names_inside_archive(&path);
         let Some((name, ancestors)) = names.split_last() else {
             self.update_directory(ROOT, ArchiveItem::from_entry(entry, archive_file)?);
+            self.entries[ROOT.0 as usize - 1] = Some(range);
             return Ok(());
         };
 
@@ -125,7 +126,9 @@ impl Index {
             let inode = self.find(&link_target(entry)?)?;
             self.link(parent, name, inode);
         } else {
-            self.insert(parent, name, ArchiveItem::from_entry(entry, archive_file)?);
+            let item = ArchiveItem::from_entry(entry, archive_file)?;
+            let inode = self.insert(parent, name, item);
+            self.entries[inode.0 as usize - 1] = Some(range);
         }
         Ok(())
     }
@@ -161,6 +164,7 @@ impl Index {
         }
 
         self.items.push(item);
+        self.entries.push(None);
         let inode = Inode(self.items.len() as u64);
         self.link(parent, name, inode);
         inode
@@ -192,10 +196,15 @@ impl Index {
     }
 }
 
-fn half_erased_range(label: &Entry<impl Read>) -> io::Result<Option<Range<u64>>> {
-    let is_erased = label.path()? == Path::new(ERASED_LABEL);
-    let end = (label.raw_file_position() + label.size()).next_multiple_of(BLOCK_SIZE);
-    Ok(is_erased.then(|| label.raw_header_position()..end))
+fn end_of_entry(entry: &Entry<impl Read>, archive_file: &File) -> io::Result<u64> {
+    let end = match entry.header().entry_type() {
+        EntryType::GNUSparse => sparse_pieces(entry, archive_file)?
+            .last()
+            .map(|piece| piece.offset + piece.length),
+        _ => Some(entry.raw_file_position() + entry.size()),
+    };
+    let end = end.unwrap_or(entry.raw_file_position());
+    Ok(end.next_multiple_of(BLOCK_SIZE))
 }
 
 /// The tar crate reads these as regular files, with their list of pieces as a part of the content.

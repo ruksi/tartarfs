@@ -3,17 +3,19 @@ mod content;
 mod directories;
 mod entry;
 mod files;
+mod original;
 mod tail;
 #[cfg(test)]
 mod tests;
 mod writer;
 
-use super::index::Index;
+use super::index::{Index, ROOT};
 use super::item::{ArchiveItem, Content};
 use crate::inode::Inode;
 pub use attributes::NewAttributes;
 use content::Staged;
 use fuser::{Errno, FileAttr, FileType};
+use original::Original;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -41,7 +43,6 @@ pub struct Changes {
     archive_file: Arc<File>,
     index: Arc<Index>,
     staging_directory: PathBuf,
-    directory_paths: HashMap<Inode, PathBuf>,
     state: RwLock<State>,
     requests: Sender<Request>,
     writer: Mutex<Option<JoinHandle<io::Result<()>>>>,
@@ -49,6 +50,7 @@ pub struct Changes {
 }
 
 struct State {
+    original: Original,
     items: HashMap<Inode, Item>,
     children: HashMap<Inode, AddedChildren>,
     last_inode: Inode,
@@ -72,8 +74,8 @@ struct Item {
 }
 
 enum Place {
-    Original, // a changed directory that the archive had when it was mounted
-    Added { parent: Inode, name: OsString },
+    Root,
+    Linked { parent: Inode, name: OsString },
     Deleted, // but still open
 }
 
@@ -96,8 +98,8 @@ impl Changes {
         let changes = Arc::new(Changes {
             archive_file,
             staging_directory,
-            directory_paths: index.directory_paths(),
             state: RwLock::new(State {
+                original: Original::new(Arc::clone(&index)),
                 items: HashMap::new(),
                 children: HashMap::new(),
                 last_inode: Inode(index.len() as u64),
@@ -270,7 +272,7 @@ impl Changes {
         if name.len() > LONGEST_NAME {
             return Err(Errno::ENAMETOOLONG);
         }
-        if self.index.children(parent).is_none() && !state.is_directory(parent) {
+        if !state.is_directory(parent) {
             return Err(Errno::ENOENT);
         }
         if self.index.child(parent, name).is_some() || state.child(parent, name).is_some() {
@@ -293,16 +295,6 @@ impl Changes {
         if state.requested < Some(urgency) {
             state.requested = Some(urgency);
             let _ = self.requests.send(Request::Save(urgency));
-        }
-    }
-
-    fn path(&self, state: &State, inode: Inode) -> Option<PathBuf> {
-        if let Some(path) = self.directory_paths.get(&inode) {
-            return Some(path.clone());
-        }
-        match &state.items.get(&inode)?.place {
-            Place::Added { parent, name } => Some(self.path(state, *parent)?.join(name)),
-            Place::Original | Place::Deleted => None,
         }
     }
 
@@ -336,10 +328,30 @@ impl State {
         self.children.get(&parent)?.inodes.get(name).copied()
     }
 
+    fn attributes(&self, inode: Inode) -> Option<&ArchiveItem> {
+        let changed = self.items.get(&inode).map(|item| &item.attributes);
+        changed.or_else(|| self.original.index.get(inode))
+    }
+
     fn is_directory(&self, inode: Inode) -> bool {
-        self.items
-            .get(&inode)
-            .is_some_and(|item| matches!(item.attributes.content, Content::Directory(_)))
+        self.attributes(inode)
+            .is_some_and(|item| matches!(item.content, Content::Directory(_)))
+    }
+
+    fn place(&self, inode: Inode) -> Option<(Inode, &OsStr)> {
+        match self.items.get(&inode).map(|item| &item.place) {
+            Some(Place::Linked { parent, name }) => Some((*parent, name)),
+            Some(Place::Root | Place::Deleted) => None,
+            None => self.original.place(inode),
+        }
+    }
+
+    fn path(&self, inode: Inode) -> Option<PathBuf> {
+        if inode == ROOT {
+            return Some(PathBuf::new());
+        }
+        let (parent, name) = self.place(inode)?;
+        Some(self.path(parent)?.join(name))
     }
 
     fn mark_changed(&mut self, inode: Inode) {
@@ -373,7 +385,7 @@ impl State {
         children.names.insert(inode, name.to_owned());
         if let Some(item) = self.items.get_mut(&inode) {
             let name = name.to_owned();
-            item.place = Place::Added { parent, name };
+            item.place = Place::Linked { parent, name };
         }
     }
 
@@ -382,7 +394,7 @@ impl State {
             return;
         };
         let place = mem::replace(&mut item.place, Place::Deleted);
-        if let Place::Added { parent, name } = place
+        if let Place::Linked { parent, name } = place
             && let Some(siblings) = self.children.get_mut(&parent)
         {
             siblings.inodes.remove(&name);
