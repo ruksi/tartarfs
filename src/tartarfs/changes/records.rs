@@ -1,0 +1,197 @@
+use super::entry::BLOCK_SIZE;
+use crate::tartarfs::item::ArchiveItem;
+use tar::{EntryType, Header};
+
+/// The keys of attributes that can be under the names of different programs.
+const PREFIXES: [&str; 2] = ["SCHILY.xattr.", "LIBARCHIVE.xattr."];
+
+/// What an entry has in addition to its header, like extended attributes, in the pax format.
+#[derive(Clone, Default)]
+pub struct Records {
+    header: Option<Header>,
+    records: Vec<Record>,
+}
+
+/// A line like `30 mtime=1700000000.123456789`, which starts with its own length. The value can
+/// have any bytes, also newlines.
+#[derive(Clone, PartialEq)]
+struct Record {
+    line: Vec<u8>,
+    key_start: usize,
+    value_start: usize,
+}
+
+/// What changes with an entry, so that some records aren't right anymore.
+pub struct Changed<'a> {
+    pub item: &'a ArchiveItem,
+    pub path: &'a [u8],
+    pub link_target: &'a [u8],
+    pub size: u64,
+    pub is_content_new: bool,
+    pub is_mode_new: bool,
+    pub is_user_new: bool,
+    pub is_group_new: bool,
+}
+
+impl Records {
+    /// Read them from everything that comes before the header.
+    pub fn read(mut blocks: &[u8]) -> Self {
+        let mut found = Records::default();
+        while let Some((header, rest)) = blocks.split_first_chunk::<BLOCK_SIZE>() {
+            let header = Header::from_byte_slice(header);
+            let size = header.entry_size().unwrap_or(0) as usize;
+            let content = rest.get(..size).unwrap_or(rest);
+            if header.entry_type() == EntryType::XHeader {
+                found.header = Some(header.clone());
+                found.records.extend(read_lines(content));
+            }
+            let size = size.next_multiple_of(BLOCK_SIZE);
+            blocks = rest.get(size..).unwrap_or_default();
+        }
+        found
+    }
+
+    pub fn number(&self, key: &str) -> Option<u64> {
+        std::str::from_utf8(self.get(key)?).ok()?.parse().ok()
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn get(&self, key: &str) -> Option<&[u8]> {
+        let record = self.records.iter().rfind(|r| r.key() == key.as_bytes());
+        record.map(Record::value)
+    }
+
+    /// Leave out what isn't right anymore. The header or other entries have those then.
+    pub fn update(&mut self, new: &Changed) {
+        let is_owner_new = new.is_user_new || new.is_group_new;
+        self.records.retain_mut(|record| {
+            let value = record.value();
+            let key = String::from_utf8_lossy(record.key());
+            if let Some(name) = PREFIXES.iter().find_map(|prefix| key.strip_prefix(prefix)) {
+                return match name {
+                    // the kernel removes it too
+                    "security.capability" => !new.is_content_new && !is_owner_new,
+                    "system.posix_acl_access" => !new.is_mode_new,
+                    _ => true,
+                };
+            }
+            match &*key {
+                "path" => value == new.path,
+                "linkpath" => value == new.link_target,
+                "size" => value == new.size.to_string().as_bytes(),
+                "uid" => value == new.item.uid.to_string().as_bytes(),
+                "gid" => value == new.item.gid.to_string().as_bytes(),
+                "uname" => !new.is_user_new,
+                "gname" => !new.is_group_new,
+                "mtime" => whole_seconds(value) == Some(new.item.mtime_in_seconds()),
+                "SCHILY.acl.access" if new.is_mode_new => {
+                    *record = Record::new(&key, &with_mode(value, new.item.mode));
+                    true
+                }
+                _ => true,
+            }
+        });
+    }
+
+    /// The entry with all the records, if there are any.
+    pub fn encode(&self) -> Vec<u8> {
+        let Some(header) = self.header.as_ref().filter(|_| !self.records.is_empty()) else {
+            return Vec::new();
+        };
+        let lines = self.records.iter().map(|record| &record.line[..]);
+        let content = lines.collect::<Vec<_>>().concat();
+        let mut header = header.clone();
+        if header.entry_size().ok() != Some(content.len() as u64) {
+            header.set_size(content.len() as u64);
+            header.set_cksum();
+        }
+        let mut encoded = [header.as_bytes(), &content[..]].concat();
+        encoded.resize(encoded.len().next_multiple_of(BLOCK_SIZE), 0);
+        encoded
+    }
+}
+
+impl Record {
+    fn new(key: &str, value: &[u8]) -> Self {
+        let rest = [format!(" {key}=").as_bytes(), value, b"\n"].concat();
+        let mut size = rest.len();
+        while size != size.to_string().len() + rest.len() {
+            size = size.to_string().len() + rest.len();
+        }
+        let start = size.to_string();
+        Record {
+            key_start: start.len() + 1,
+            value_start: start.len() + key.len() + 2,
+            line: [start.as_bytes(), &rest].concat(),
+        }
+    }
+
+    fn key(&self) -> &[u8] {
+        &self.line[self.key_start..self.value_start - 1]
+    }
+
+    fn value(&self) -> &[u8] {
+        &self.line[self.value_start..self.line.len() - 1]
+    }
+}
+
+/// Read records one after another, up to one that isn't valid.
+fn read_lines(mut content: &[u8]) -> Vec<Record> {
+    let mut records = Vec::new();
+    while let Some(space) = content.iter().position(|byte| *byte == b' ')
+        && let Ok(size) = std::str::from_utf8(&content[..space])
+        && let Ok(size) = size.parse::<usize>()
+        && let Some(line) = content.get(..size)
+        && line.len() > space + 1
+        && line.ends_with(b"\n")
+        && let Some(key_size) = line[space + 1..].iter().position(|byte| *byte == b'=')
+    {
+        records.push(Record {
+            line: line.to_vec(),
+            key_start: space + 1,
+            value_start: space + key_size + 2,
+        });
+        content = &content[size..];
+    }
+    records
+}
+
+fn whole_seconds(time: &[u8]) -> Option<u64> {
+    let seconds = std::str::from_utf8(time).ok()?.split('.').next()?;
+    seconds.parse().ok()
+}
+
+/// Change the permissions in an access control list like `user::rw-,user:bob:r--,mask::r--` as
+/// `chmod` does, which limits other users and groups by changing the mask.
+fn with_mode(list: &[u8], mode: u16) -> Vec<u8> {
+    let list = String::from_utf8_lossy(list);
+    let has_mask = list
+        .split([',', '\n'])
+        .any(|entry| entry.trim_start().starts_with("mask:"));
+    let entries = list.split_inclusive([',', '\n']).map(|entry| {
+        let mut fields = entry.trim_start().splitn(3, ':');
+        let (tag, name, permissions) = (fields.next(), fields.next(), fields.next());
+        let shift = match (tag, name) {
+            (Some("user"), Some("")) => 6,
+            (Some("mask"), Some("")) => 3,
+            (Some("group"), Some("")) if !has_mask => 3,
+            (Some("other"), Some("")) => 0,
+            _ => return entry.to_owned(),
+        };
+        let Some((old, rest)) = permissions.and_then(|text| text.split_at_checked(3)) else {
+            return entry.to_owned();
+        };
+        let bits = mode >> shift;
+        let new: String = "rwx"
+            .chars()
+            .zip([4, 2, 1])
+            .map(|(letter, bit)| if bits & bit != 0 { letter } else { '-' })
+            .collect();
+        let start = entry.len() - old.len() - rest.len();
+        format!("{}{new}{rest}", &entry[..start])
+    });
+    entries.collect::<String>().into_bytes()
+}

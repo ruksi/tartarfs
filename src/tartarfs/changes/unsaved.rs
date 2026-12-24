@@ -1,5 +1,5 @@
 use super::archive_writer::ArchiveWriter;
-use super::entry::{encode_hard_link, encode_header, BLOCK_SIZE};
+use super::entry::{encode_hard_link, encode_header, OldHeader, BLOCK_SIZE};
 use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use super::moves::TakenPaths;
@@ -14,7 +14,6 @@ use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use tar::Header;
 
 /// An item as it was when saving it started.
 pub struct Unsaved {
@@ -159,7 +158,7 @@ impl Unsaved {
         }
 
         write_over(entry, staged, archive_file)?;
-        let old_size = old_header.and_then(|header| header.entry_size().ok());
+        let old_size = old_header.and_then(|header| header.size());
         if old_size != Some(self.size()) {
             let end = entry.content + self.size();
             archive_file.write_all_at(&vec![0; (entry.end - end) as usize], end)?;
@@ -185,7 +184,7 @@ impl Unsaved {
         let mut is_replaced = archive.replace_header(entry, &header)?;
         for link in &self.links {
             if let Some(entry) = link.entry.as_ref().filter(|_| is_replaced) {
-                let header = self.encode_link(link, old_header.as_ref());
+                let header = self.encode_link(link, old_header.as_ref(), archive_file)?;
                 is_replaced = archive.replace_header(entry, &header)?;
             }
         }
@@ -221,7 +220,8 @@ impl Unsaved {
             size += header.len() as u64 + self.content_size().next_multiple_of(BLOCK_SIZE as u64);
         }
         for link in self.links.iter().filter(|link| self.needs_new_link(link)) {
-            size += self.encode_link(link, old_header.as_ref()).len() as u64;
+            let header = self.encode_link(link, old_header.as_ref(), archive_file)?;
+            size += header.len() as u64;
         }
         Ok(gaps.take(size, first_place..))
     }
@@ -288,7 +288,7 @@ impl Unsaved {
                 continue;
             }
             let start = writer.position();
-            writer.write_all(&self.encode_link(link, old_header.as_ref()))?;
+            writer.write_all(&self.encode_link(link, old_header.as_ref(), archive_file)?)?;
             let end = writer.position();
             links.push(Some(Location {
                 start,
@@ -318,14 +318,30 @@ impl Unsaved {
         Ok(())
     }
 
-    fn encode_link(&self, link: &HardLink, old_header: Option<&Header>) -> Vec<u8> {
+    fn encode_link(
+        &self,
+        link: &HardLink,
+        old_header: Option<&OldHeader>,
+        archive_file: &File,
+    ) -> io::Result<Vec<u8>> {
         let (path, target) = (self.archived(&link.path), self.archived(&self.path));
-        encode_hard_link(&path, &target, &self.version.attributes, old_header)
+        let entry = link.entry.as_ref();
+        let old = entry.map(|entry| OldHeader::read(entry, archive_file));
+        let old = old.transpose()?;
+        let item = &self.version.attributes;
+        Ok(encode_hard_link(
+            &path,
+            &target,
+            item,
+            old_header,
+            old.as_ref(),
+        ))
     }
 
-    fn encode_header(&self, old_header: Option<&Header>) -> io::Result<Vec<u8>> {
+    fn encode_header(&self, old_header: Option<&OldHeader>) -> io::Result<Vec<u8>> {
         let path = self.archived(&self.path);
-        encode_header(path, &self.version.attributes, old_header)
+        let is_content_new = self.staged.is_some();
+        encode_header(path, &self.version.attributes, old_header, is_content_new)
     }
 
     /// A path as the archive has it.
@@ -333,14 +349,11 @@ impl Unsaved {
         [self.path_start.as_bytes(), path.as_os_str().as_bytes()].concat()
     }
 
-    fn old_header(&self, archive_file: &File) -> io::Result<Option<Header>> {
-        let Some(entry) = &self.entry else {
-            return Ok(None);
-        };
-        let mut block = Header::new_old();
-        let start = entry.content - BLOCK_SIZE as u64;
-        archive_file.read_exact_at(block.as_mut_bytes(), start)?;
-        Ok(Some(block))
+    fn old_header(&self, archive_file: &File) -> io::Result<Option<OldHeader>> {
+        let entry = self.entry.as_ref();
+        entry
+            .map(|entry| OldHeader::read(entry, archive_file))
+            .transpose()
     }
 
     /// How much the archive will have of the content, which is less than all for sparse files.

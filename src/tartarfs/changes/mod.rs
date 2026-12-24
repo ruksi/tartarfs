@@ -9,6 +9,7 @@ mod gaps;
 mod listing;
 mod moves;
 mod original;
+mod records;
 mod separators;
 mod state;
 #[cfg(test)]

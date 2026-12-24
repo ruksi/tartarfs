@@ -441,6 +441,84 @@ fn test_change_attributes_of_every_type() -> io::Result<()> {
 }
 
 #[test]
+fn test_change_files_with_extended_attributes() -> io::Result<()> {
+    let color = "SCHILY.xattr.user.color=red\nand \0 blue\n";
+    let capability = "SCHILY.xattr.security.capability=\u{1}\0\0\u{2}\n";
+    let acl = "SCHILY.acl.access=user::rw-,user:bob:rw-,group::r--,mask::rw-,other::r--\n";
+    let new_acl = "SCHILY.acl.access=user::rwx,user:bob:rw-,group::r--,mask::r-x,other::---\n";
+    let time = "mtime=1000000000.25\n";
+    let long_path = format!("path={}\n", "long".repeat(50));
+    let long_name = "long".repeat(50);
+
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_ustar();
+    header.set_mode(0o644);
+    header.set_uid(1000);
+    header.set_gid(1000);
+    header.set_mtime(1_000_000_000);
+    header.set_size(5);
+    let records = [color, capability, acl, time].map(|record| record.split_once('=').unwrap());
+    let records = records.map(|(key, value)| (key, value.trim_end_matches('\n').as_bytes()));
+    builder.append_pax_extensions(records)?;
+    builder.append_data(&mut header, "note.txt", &b"hello"[..])?;
+    let records = [("path", long_name.as_bytes()), records[0], records[3]];
+    builder.append_pax_extensions(records)?;
+    builder.append_data(&mut header, "short", &b"other"[..])?;
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    let saved = || -> io::Result<String> {
+        sync_files(&mounted.mount_path)?;
+        fs::File::open(&mounted.mount_path)?.sync_all()?;
+        mounted.extract()?;
+        Ok(String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned())
+    };
+    let assert_has = |archive: &str, expected: &[(&str, usize)], step: &str| {
+        for (record, count) in expected {
+            assert_eq!(archive.matches(record).count(), *count, "{record} {step}");
+        }
+    };
+    let positions = |archive: &str| ["hello", "other"].map(|content| archive.find(content));
+    let before = saved()?;
+    let everything = [
+        (color, 2),
+        (capability, 1),
+        (acl, 1),
+        (time, 2),
+        (&long_path, 1),
+    ];
+    assert_has(&before, &everything, "at first");
+
+    fs::rename(path("note.txt"), path("renamed.txt"))?;
+    fs::set_permissions(path(&long_name), fs::Permissions::from_mode(0o600))?;
+    let archive = saved()?;
+    assert_has(&archive, &everything, "after renaming");
+    assert_eq!(positions(&archive), positions(&before), "a file was copied");
+
+    fs::set_permissions(path("renamed.txt"), fs::Permissions::from_mode(0o750))?;
+    fs::rename(path(&long_name), path(&long_name[4..]))?;
+    let archive = saved()?;
+    let expected = [
+        (color, 2),
+        (capability, 1),
+        (acl, 0),
+        (new_acl, 1),
+        (time, 2),
+        (&long_path, 0),
+    ];
+    assert_has(&archive, &expected, "after changing the mode");
+
+    fs::write(path("renamed.txt"), "edited")?;
+    let archive = saved()?;
+    let expected = [(color, 2), (capability, 0), (new_acl, 1), (time, 1)];
+    assert_has(&archive, &expected, "after editing");
+    let expected = describe(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert_eq!(describe(&mounted.mount_path)?, expected);
+    assert_eq!(describe(mounted.extract()?.path())?, expected);
+    Ok(())
+}
+
+#[test]
 fn test_directories_that_are_filled_later() -> io::Result<()> {
     let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     let mounted = TestSetup::writable(&padded_archive()?)?;

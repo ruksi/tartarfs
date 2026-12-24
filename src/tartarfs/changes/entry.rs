@@ -1,8 +1,11 @@
-use crate::tartarfs::index::{ERASED_LABEL, VOLUME_LABEL};
+use super::records::{Changed, Records};
+use crate::tartarfs::index::{Location, ERASED_LABEL, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
 use fuser::FileType;
+use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use tar::{Entry, EntryType, Header};
 
 pub const BLOCK_SIZE: usize = 512;
@@ -49,7 +52,8 @@ pub fn encode_older_version(entry: &Entry<impl Read>) -> Option<Vec<u8>> {
         }
         _ => return None,
     };
-    Some(encode_entry(header, &entry.path_bytes(), b""))
+    let path = entry.path_bytes();
+    Some(encode_entry(header, &path, b"", &Records::default()))
 }
 
 fn skipped_header(entry_type: EntryType, name: &str, entry_size: u64) -> io::Result<Header> {
@@ -65,19 +69,76 @@ fn skipped_header(entry_type: EntryType, name: &str, entry_size: u64) -> io::Res
     Ok(header)
 }
 
-/// The blocks that come before the content of an entry, of which there are more when its path is
-/// long.
+/// What the archive has before the content of an entry.
+pub struct OldHeader {
+    header: Header,
+    records: Records,
+}
+
+impl OldHeader {
+    pub fn read(entry: &Location, archive_file: &File) -> io::Result<Self> {
+        let mut blocks = vec![0; (entry.content - entry.start) as usize];
+        archive_file.read_exact_at(&mut blocks, entry.start)?;
+        let (before, block) = blocks.split_at(blocks.len() - BLOCK_SIZE);
+        let mut header = Header::new_old();
+        header.as_mut_bytes().copy_from_slice(block);
+        Ok(OldHeader {
+            header,
+            records: Records::read(before),
+        })
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        self.header.entry_size().ok()
+    }
+
+    fn uid(&self) -> Option<u64> {
+        self.records.number("uid").or(self.header.uid().ok())
+    }
+
+    fn gid(&self) -> Option<u64> {
+        self.records.number("gid").or(self.header.gid().ok())
+    }
+
+    /// The records that are still right for a new header.
+    fn records_for(
+        &self,
+        item: &ArchiveItem,
+        header: &Header,
+        path: &[u8],
+        link_target: &[u8],
+        is_content_new: bool,
+    ) -> Records {
+        let mut records = self.records.clone();
+        records.update(&Changed {
+            item,
+            path,
+            link_target,
+            size: header.entry_size().unwrap_or(0),
+            is_content_new,
+            is_mode_new: self.header.mode().ok().map(|mode| mode & 0o7777)
+                != Some(item.mode.into()),
+            is_user_new: self.uid() != Some(item.uid.into()),
+            is_group_new: self.gid() != Some(item.gid.into()),
+        });
+        records
+    }
+}
+
+/// The blocks that come before the content of an entry. There are more than one if its path is
+/// long, or if the old ones have records to keep.
 pub fn encode_header(
     mut path: Vec<u8>,
     item: &ArchiveItem,
-    old_header: Option<&Header>,
+    old: Option<&OldHeader>,
+    is_content_new: bool,
 ) -> io::Result<Vec<u8>> {
-    let mut header = match (&item.content, old_header) {
+    let mut header = match (&item.content, old) {
         // it has the start of the list of pieces, and the archive has the rest
-        (Content::SparseFile { .. }, Some(old_header)) => old_header.clone(),
+        (Content::SparseFile { .. }, Some(old)) => old.header.clone(),
         _ => Header::new_gnu(),
     };
-    set_attributes(&mut header, item, old_header);
+    set_attributes(&mut header, item, old);
 
     let mut link_target = &b""[..];
     if !matches!(item.content, Content::SparseFile { .. }) {
@@ -109,7 +170,13 @@ pub fn encode_header(
             header.set_device_minor(libc::minor((*device).into()))?;
         }
     }
-    Ok(encode_entry(header, &path, link_target))
+    let records = old.map(|old| old.records_for(item, &header, &path, link_target, is_content_new));
+    Ok(encode_entry(
+        header,
+        &path,
+        link_target,
+        &records.unwrap_or_default(),
+    ))
 }
 
 /// An entry for another name of a file that comes earlier in the archive.
@@ -117,30 +184,54 @@ pub fn encode_hard_link(
     path: &[u8],
     target: &[u8],
     item: &ArchiveItem,
-    old_header: Option<&Header>,
+    old_file: Option<&OldHeader>,
+    old: Option<&OldHeader>,
 ) -> Vec<u8> {
     let mut header = Header::new_gnu();
-    set_attributes(&mut header, item, old_header); // Python sets them again for every link
+    set_attributes(&mut header, item, old_file); // Python sets them again for every link
     header.set_entry_type(EntryType::Link);
     header.set_size(0);
-    encode_entry(header, path, target)
+    let records = old.map(|old| old.records_for(item, &header, path, target, false));
+    encode_entry(header, path, target, &records.unwrap_or_default())
 }
 
 /// The tar crate would change some paths and targets, like leaving out a `./` at the start.
-fn encode_entry(mut header: Header, path: &[u8], link_target: &[u8]) -> Vec<u8> {
-    let mut encoded = Vec::new();
+fn encode_entry(mut header: Header, path: &[u8], link_target: &[u8], records: &Records) -> Vec<u8> {
+    // 7-Zip needs the records to be first
+    let mut encoded = records.encode();
     let old = header.as_old_mut();
-    set_name(&mut encoded, &mut old.name, path, EntryType::GNULongName);
+    let path_type = EntryType::GNULongName;
+    set_name(
+        &mut encoded,
+        &mut old.name,
+        path,
+        path_type,
+        records.has("path"),
+    );
     let target_type = EntryType::GNULongLink;
-    set_name(&mut encoded, &mut old.linkname, link_target, target_type);
+    let is_known = records.has("linkpath");
+    set_name(
+        &mut encoded,
+        &mut old.linkname,
+        link_target,
+        target_type,
+        is_known,
+    );
     header.set_cksum();
     encoded.extend_from_slice(header.as_bytes());
     encoded
 }
 
-/// Put a name in the field of a header, or in an entry of its own if that's too short.
-fn set_name(encoded: &mut Vec<u8>, field: &mut [u8; 100], name: &[u8], long_type: EntryType) {
-    if name.len() > field.len() {
+/// Put a name in the field of a header, or in an entry of its own if that's too short and a record
+/// doesn't have it.
+fn set_name(
+    encoded: &mut Vec<u8>,
+    field: &mut [u8; 100],
+    name: &[u8],
+    long_type: EntryType,
+    has_record: bool,
+) {
+    if name.len() > field.len() && !has_record {
         let mut header = Header::new_gnu();
         header.as_old_mut().name[..LONG_NAME.len()].copy_from_slice(LONG_NAME);
         header.set_entry_type(long_type);
@@ -160,23 +251,24 @@ fn set_name(encoded: &mut Vec<u8>, field: &mut [u8; 100], name: &[u8], long_type
     field[..length].copy_from_slice(&name[..length]);
 }
 
-fn set_attributes(header: &mut Header, item: &ArchiveItem, old_header: Option<&Header>) {
+fn set_attributes(header: &mut Header, item: &ArchiveItem, old: Option<&OldHeader>) {
     header.set_mode(item.mode.into());
     header.set_uid(item.uid.into());
     header.set_gid(item.gid.into());
     header.set_mtime(item.mtime_in_seconds());
-    if let Some(old_header) = old_header {
-        copy_owner_names(old_header, header);
+    if let Some(old) = old {
+        copy_owner_names(old, item, header);
     }
 }
 
 /// Programs prefer the names of the owners to their numbers.
-fn copy_owner_names(from: &Header, to: &mut Header) {
+fn copy_owner_names(old: &OldHeader, item: &ArchiveItem, to: &mut Header) {
+    let from = &old.header;
     let names = from.as_gnu().map(|gnu| (gnu.uname, gnu.gname));
     let names = names.or_else(|| from.as_ustar().map(|ustar| (ustar.uname, ustar.gname)));
     let (user, group) = names.unwrap_or_default();
-    let is_same_user = from.uid().ok() == to.uid().ok();
-    let is_same_group = from.gid().ok() == to.gid().ok();
+    let is_same_user = old.uid() == Some(item.uid.into());
+    let is_same_group = old.gid() == Some(item.gid.into());
     if let Some(gnu) = to.as_gnu_mut() {
         gnu.uname = if is_same_user {
             user
