@@ -21,6 +21,7 @@ pub struct Tail {
     archive_file: Arc<File>,
     end: u64,
     outdated: Ranges, // entries that nothing needs, but that are still there
+    outdated_links: Ranges,
     comments: Ranges,
 }
 
@@ -36,6 +37,7 @@ impl Tail {
             archive_file,
             end,
             outdated: Ranges::new(),
+            outdated_links: Ranges::new(),
             comments: comments.map(|range| (range.start, range.end)).collect(),
         };
         if is_new {
@@ -104,9 +106,13 @@ impl Tail {
     }
 
     /// Remove entries from the end, and turn the others into comments, which programs skip.
-    pub fn discard(&mut self, outdated: Vec<Range<u64>>) -> io::Result<()> {
-        let outdated = outdated.into_iter().map(|range| (range.start, range.end));
-        self.outdated.extend(outdated);
+    pub fn discard(&mut self, outdated: Vec<Location>) -> io::Result<()> {
+        for entry in outdated {
+            self.outdated.insert(entry.start, entry.end);
+            if entry.is_hard_link {
+                self.outdated_links.insert(entry.start, entry.end);
+            }
+        }
 
         // Python can't read an archive that has a comment last, so remove those too
         let mut end = self.end;
@@ -121,7 +127,9 @@ impl Tail {
         // from the start, as an older version of a file would show again if it was left for last
         if !self.outdated.is_empty() {
             let joined = join_adjacent(&self.outdated);
-            if let Err(e) = self.write_comments(&joined) {
+            // an archive with hard links to something that's missing can't be extracted
+            let written = self.write_labels(&self.outdated_links);
+            if let Err(e) = written.and_then(|()| self.write_comments(&joined)) {
                 self.outdated.extend(removed);
                 return Err(e);
             }
@@ -132,17 +140,14 @@ impl Tail {
             self.cut(end)?;
             self.end = end;
         }
+        self.outdated_links.clear();
         Ok(())
     }
 
     /// Write over entries so that the archive is valid at every step, and none of them can be seen
     /// half erased.
     fn write_comments(&self, ranges: &Ranges) -> io::Result<()> {
-        for (start, end) in ranges {
-            let label = encode_label(end - start)?;
-            self.archive_file.write_all_at(&label, *start)?;
-        }
-        self.archive_file.sync_data()?;
+        self.write_labels(ranges)?;
 
         let mut first_blocks = Vec::with_capacity(ranges.len());
         for (first_start, end) in ranges {
@@ -162,6 +167,17 @@ impl Tail {
 
         for (start, block) in first_blocks {
             self.archive_file.write_all_at(&block, start)?;
+        }
+        self.archive_file.sync_data()
+    }
+
+    fn write_labels(&self, ranges: &Ranges) -> io::Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        for (start, end) in ranges {
+            let label = encode_label(end - start)?;
+            self.archive_file.write_all_at(&label, *start)?;
         }
         self.archive_file.sync_data()
     }

@@ -32,10 +32,7 @@ impl Changes {
             true => self.changeable_state()?,
             false => self.state_mut(),
         };
-        let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
-        if is_for_writing && attributes.links > 1 {
-            return Err(Errno::EPERM);
-        }
+        state.attributes(inode).ok_or(Errno::ENOENT)?;
         state.open(inode, is_for_writing);
         Ok(())
     }
@@ -91,9 +88,6 @@ impl Changes {
     fn edit(&self, inode: Inode, edit: Edit) -> Result<(), Errno> {
         loop {
             let mut state = self.changeable_state()?;
-            if state.attributes(inode).is_some_and(|item| item.links > 1) {
-                return Err(Errno::EPERM);
-            }
             let source = state.source(inode)?;
             let new_size = edit.new_size(source.size);
             if let Data::Staged(Staged::InMemory(_)) = source.data

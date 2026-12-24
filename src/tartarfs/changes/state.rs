@@ -8,11 +8,11 @@ use fuser::Errno;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::mem;
-use std::ops::Range;
 use std::path::PathBuf;
 
 pub struct State {
     pub original: Original,
+    pub is_original_ready: bool, // to be changed
     pub items: HashMap<Inode, Item>,
     pub children: HashMap<Inode, ChangedChildren>,
     pub open_files: HashMap<Inode, Handles>,
@@ -22,7 +22,7 @@ pub struct State {
     pub last_listing: u64,
     pub unsaved: BTreeSet<Inode>,
     pub moved: HashSet<Inode>, // the archive has them at a path that others can take
-    pub deleted: Vec<Range<u64>>, // entries that the archive still has
+    pub deleted: Vec<Location>, // entries that the archive still has
     pub requested: Option<Urgency>,
     pub written: u64, // since saving was last started, in bytes
     pub save_error: Option<Errno>,
@@ -30,19 +30,20 @@ pub struct State {
 }
 
 pub struct Item {
-    pub place: Place,
+    pub names: Vec<Name>, // the first one is where the archive has the content
     pub attributes: ArchiveItem,
     pub staged: Option<Staged>,
-    pub entry: Option<Location>,   // the newest version in the archive
-    pub hidden: Vec<Range<u64>>,   // older versions, which only the newest one keeps out of sight
-    pub replaced: Vec<Range<u64>>, // deleted items that stay in the archive until it has this one
+    pub entry: Option<Location>, // the newest version in the archive
+    pub needs_new_entry: bool,   // as changing that one wouldn't be enough
+    pub hidden: Vec<Location>,   // older versions, which only the newest one keeps out of sight
+    pub replaced: Vec<Location>, // deleted entries that the archive needs until it has this one
     pub version: u64,
 }
 
-pub enum Place {
-    Root,
-    Linked { parent: Inode, name: OsString },
-    Deleted, // but still open
+pub struct Name {
+    pub parent: Inode,
+    pub name: OsString,
+    pub link: Option<Location>, // the entry that the archive has for a name after the first one
 }
 
 /// How many times a file is open.
@@ -88,11 +89,11 @@ impl State {
             .is_some_and(|item| matches!(item.content, Content::Directory(_)))
     }
 
-    pub fn place(&self, inode: Inode) -> Option<(Inode, &OsStr)> {
-        match self.items.get(&inode).map(|item| &item.place) {
-            Some(Place::Linked { parent, name }) => Some((*parent, name)),
-            Some(Place::Root | Place::Deleted) => None,
-            None => self.original.place(inode),
+    /// The directory that the archive has an item in.
+    pub fn parent(&self, inode: Inode) -> Option<Inode> {
+        match self.items.get(&inode) {
+            Some(item) => item.names.first().map(|name| name.parent),
+            None => self.original.parent(inode),
         }
     }
 
@@ -100,14 +101,21 @@ impl State {
         if inode == ROOT {
             return Some(PathBuf::new());
         }
-        let (parent, name) = self.place(inode)?;
+        let (parent, name) = match self.items.get(&inode) {
+            Some(item) => item.names.first().map(|n| (n.parent, n.name.as_os_str()))?,
+            None => self.original.names(inode).next()?,
+        };
+        self.path_in(parent, name)
+    }
+
+    pub fn path_in(&self, parent: Inode, name: &OsStr) -> Option<PathBuf> {
         Some(self.path(parent)?.join(name))
     }
 
     pub fn mark_changed(&mut self, inode: Inode) {
         if let Some(item) = self.items.get_mut(&inode) {
             item.version += 1;
-            if !matches!(item.place, Place::Deleted) {
+            if !item.is_deleted() {
                 self.unsaved.insert(inode);
             }
         }
@@ -125,19 +133,22 @@ impl State {
         }
     }
 
-    /// Note that the path of an item is different, and of everything that is in it.
-    pub fn mark_moved(&mut self, inode: Inode) {
-        let mut moved = vec![inode];
-        while let Some(inode) = moved.pop() {
+    /// Note that something is at another path now, and everything that is in it.
+    pub fn mark_moved(&mut self, inode: Inode, parent: Inode, name: &OsStr) {
+        let mut moved = vec![(inode, parent, name.to_owned())];
+        while let Some((inode, parent, name)) = moved.pop() {
             if let Some(item) = self.item_mut(inode) {
-                let hidden = mem::take(&mut item.hidden);
-                if item.entry.is_some() {
-                    self.moved.insert(inode);
+                match item.position(parent, &name) {
+                    Some(0) | None => item.mark_content_moved(),
+                    Some(position) => item.replaced.extend(item.names[position].link.take()),
                 }
+                let hidden = mem::take(&mut item.hidden);
                 self.deleted.extend(hidden);
+                self.moved.insert(inode);
             }
             self.mark_changed(inode);
-            moved.extend(self.children(inode).map(|(_, child)| child));
+            let children = self.children(inode);
+            moved.extend(children.map(|(name, child)| (child, inode, name.to_owned())));
         }
     }
 
@@ -147,6 +158,82 @@ impl State {
 
     /// Give an item a name in place of any other item that has it.
     pub fn link(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
+        if let Some(item) = self.item_mut(inode) {
+            item.names.push(Name {
+                parent,
+                name: name.to_owned(),
+                link: None,
+            });
+            item.attributes.links += 1;
+            self.set_child(parent, name, inode);
+        }
+    }
+
+    pub fn rename(
+        &mut self,
+        inode: Inode,
+        (parent, name): (Inode, &OsStr),
+        (new_parent, new_name): (Inode, &OsStr),
+    ) {
+        self.remove_child(parent, name);
+        self.set_child(new_parent, new_name, inode);
+        if let Some(item) = self.item_mut(inode)
+            && let Some(position) = item.position(parent, name)
+        {
+            item.names[position].parent = new_parent;
+            item.names[position].name = new_name.to_owned();
+        }
+    }
+
+    /// Take a name from an item, which is deleted if it has no others.
+    pub fn unlink(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
+        self.remove_child(parent, name);
+        self.remove_name(parent, name, inode);
+        self.forget_if_deleted(inode);
+    }
+
+    /// Take a name from an item that a new one has now. If it's deleted, let the archive have it
+    /// for as long as it doesn't have the new one.
+    pub fn replace(&mut self, parent: Inode, name: &OsStr, inode: Inode, new_inode: Inode) {
+        self.remove_name(parent, name, inode);
+        let is_open = self.open_files.contains_key(&inode);
+        if let Some(old) = self
+            .item_mut(inode)
+            .filter(|old| old.is_deleted() && !is_open)
+        {
+            let mut entries = mem::take(&mut old.replaced);
+            entries.extend(old.entry.take());
+            if let Some(new) = self.item_mut(new_inode) {
+                new.replaced.append(&mut entries);
+            }
+        }
+        self.forget_if_deleted(inode);
+    }
+
+    fn remove_name(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
+        let Some(item) = self.item_mut(inode) else {
+            return;
+        };
+        if let Some(position) = item.position(parent, name) {
+            if position == 0 {
+                item.mark_content_moved();
+            }
+            let link = item.names.remove(position).link;
+            item.attributes.links -= 1;
+            item.attributes.mark_status_changed();
+            let hidden = mem::take(&mut item.hidden);
+            let is_deleted = item.is_deleted();
+            self.deleted.extend(link.into_iter().chain(hidden));
+            self.moved.insert(inode);
+            self.mark_changed(inode);
+            if is_deleted {
+                self.unsaved.remove(&inode);
+                self.children.remove(&inode);
+            }
+        }
+    }
+
+    fn set_child(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
         let originals = self.original.children(parent);
         let is_original = originals.is_some_and(|children| children.contains_key(name));
         let children = self.children.entry(parent).or_default();
@@ -161,64 +248,23 @@ impl State {
             children.added.insert(name.to_owned(), added);
             children.positions.insert(position, name.to_owned());
         }
-        if let Some(item) = self.items.get_mut(&inode) {
-            let name = name.to_owned();
-            item.place = Place::Linked { parent, name };
-        }
     }
 
-    pub fn unlink(&mut self, inode: Inode) {
-        let Some(item) = self.item_mut(inode) else {
-            return;
-        };
-        let place = mem::replace(&mut item.place, Place::Deleted);
-        if let Place::Linked { parent, name } = place
-            && self.child(parent, &name) == Some(inode)
-        {
-            let siblings = self.children.entry(parent).or_default();
-            match siblings.added.remove(&name) {
-                Some(added) => {
-                    siblings.positions.remove(&added.position);
-                }
-                None => {
-                    siblings.originals.insert(name, None);
-                }
+    fn remove_child(&mut self, parent: Inode, name: &OsStr) {
+        let children = self.children.entry(parent).or_default();
+        match children.added.remove(name) {
+            Some(added) => {
+                children.positions.remove(&added.position);
+            }
+            None => {
+                children.originals.insert(name.to_owned(), None);
             }
         }
-    }
-
-    pub fn delete(&mut self, inode: Inode) {
-        self.unlink(inode);
-        self.unsaved.remove(&inode);
-        self.children.remove(&inode);
-        if let Some(item) = self.items.get_mut(&inode) {
-            item.attributes.links = 0;
-            item.version += 1;
-            if item.entry.is_some() {
-                self.moved.insert(inode);
-            }
-            self.forget_if_deleted(inode);
-        }
-    }
-
-    /// Delete an item whose name the new one has, but let the archive have it for as long as it
-    /// doesn't have the new one.
-    pub fn replace(&mut self, inode: Inode, new_inode: Inode) {
-        let is_open = self.open_files.contains_key(&inode);
-        if let Some(old) = self.item_mut(inode).filter(|_| !is_open) {
-            let mut entries = mem::take(&mut old.replaced);
-            entries.append(&mut old.hidden);
-            entries.extend(old.entry.take().map(|entry| entry.range()));
-            if let Some(new) = self.item_mut(new_inode) {
-                new.replaced.append(&mut entries);
-            }
-        }
-        self.delete(inode);
     }
 
     pub fn forget_if_deleted(&mut self, inode: Inode) {
-        let is_deleted = |item: &Item| matches!(item.place, Place::Deleted);
-        if self.items.get(&inode).is_some_and(is_deleted) && !self.open_files.contains_key(&inode) {
+        let is_deleted = self.items.get(&inode).is_some_and(Item::is_deleted);
+        if is_deleted && !self.open_files.contains_key(&inode) {
             self.forget(inode);
         }
     }
@@ -227,23 +273,49 @@ impl State {
         if let Some(item) = self.items.remove(&inode) {
             self.original.delete(inode);
             self.moved.remove(&inode);
-            self.deleted.extend(item.hidden);
-            self.deleted.extend(item.entry.map(|entry| entry.range()));
+            self.deleted.extend(item.entry);
             self.deleted.extend(item.replaced);
         }
     }
 }
 
 impl Item {
-    pub fn new(place: Place, attributes: ArchiveItem) -> Self {
+    pub fn new(attributes: ArchiveItem) -> Self {
         Item {
-            place,
+            names: Vec::new(),
             attributes,
             staged: None,
             entry: None,
+            needs_new_entry: false,
             hidden: Vec::new(),
             replaced: Vec::new(),
             version: 0,
         }
+    }
+
+    /// Whether it only exists for the programs that have it open.
+    pub fn is_deleted(&self) -> bool {
+        self.attributes.links == 0
+    }
+
+    fn position(&self, parent: Inode, name: &OsStr) -> Option<usize> {
+        let mut names = self.names.iter();
+        names.position(|other| other.parent == parent && other.name == name)
+    }
+
+    /// Note that the content is at another path than where the archive has it.
+    fn mark_content_moved(&mut self) {
+        self.detach_links();
+        let last_replaced = self.replaced.iter().map(|entry| entry.start).max();
+        // it would be hidden by an entry that comes later
+        self.needs_new_entry |= last_replaced > self.entry.as_ref().map(|entry| entry.start);
+    }
+
+    /// Note that the hard links that the archive has don't point to where the content will be.
+    pub fn detach_links(&mut self) {
+        let links = self.names.iter_mut().filter_map(|name| name.link.take());
+        let links: Vec<_> = links.collect();
+        self.needs_new_entry |= !links.is_empty();
+        self.replaced.extend(links);
     }
 }

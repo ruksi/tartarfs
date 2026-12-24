@@ -1,11 +1,12 @@
 use crate::tartarfs::index::ERASED_LABEL;
 use crate::test_utils::{write_sparse_file, TestSetup};
 use crate::TartarFS;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -42,11 +43,45 @@ fn saved_versions(archive_path: &Path, path: &str) -> io::Result<Vec<String>> {
     Ok(versions)
 }
 
+/// Everything in a directory, with the content or target of each and the first of its names.
+fn describe(directory: &Path) -> io::Result<Vec<(PathBuf, String)>> {
+    let mut first_names = HashMap::new();
+    let mut described = Vec::new();
+    for entry in WalkDir::new(directory).sort_by_file_name() {
+        let entry = entry?;
+        let path = entry.path().strip_prefix(directory).unwrap().to_owned();
+        let metadata = entry.metadata()?;
+        let content = match metadata.is_file() {
+            true => {
+                let first_name = first_names.entry(metadata.ino()).or_insert(path.clone());
+                let content = fs::read_to_string(entry.path())?;
+                let (mode, links) = (metadata.mode() & 0o777, metadata.nlink());
+                format!("{content}, {mode:o}, {links} names from {first_name:?}")
+            }
+            false => format!("{:?}", fs::read_link(entry.path()).ok()),
+        };
+        described.push((path, content));
+    }
+    Ok(described)
+}
+
 /// Write a file that is in the archive at once, with everything that was closed before.
 fn write_synced(path: impl AsRef<Path>, content: &str) -> io::Result<()> {
     let mut file = fs::File::create(path)?;
     file.write_all(content.as_bytes())?;
     file.sync_all()
+}
+
+/// Have the archive up to date with every file, also those that the kernel hasn't told to be closed
+/// yet.
+fn sync_files(directory: &Path) -> io::Result<()> {
+    for entry in WalkDir::new(directory) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    fs::File::open(directory)?.sync_all()
 }
 
 #[test]
@@ -538,29 +573,104 @@ fn test_rename_original_items() -> io::Result<()> {
         rename("moved", &long_name)?;
         fs::write(directory.join("log"), "new")?;
     }
-    fs::File::open(&mounted.mount_path)?.sync_all()?;
+    sync_files(&mounted.mount_path)?;
 
-    let content = |directory: &Path| -> io::Result<Vec<_>> {
-        let entries = WalkDir::new(directory).sort_by_file_name().into_iter();
-        let mut content = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path().strip_prefix(directory).unwrap().to_owned();
-            let data = match entry.file_type().is_file() {
-                true => fs::read_to_string(entry.path())?,
-                false => format!("{:?}", fs::read_link(entry.path()).ok()),
-            };
-            content.push((path, data));
-        }
-        Ok(content)
-    };
-    let expected = content(source)?;
-    assert_eq!(content(&mounted.mount_path)?, expected);
-    assert_eq!(content(mounted.extract()?.path())?, expected);
+    let expected = describe(source)?;
+    assert_eq!(describe(&mounted.mount_path)?, expected);
+    assert_eq!(describe(mounted.extract()?.path())?, expected);
     assert_eq!(io::read_to_string(open_file)?, "first open");
     let mounted = mounted.remount()?;
-    assert_eq!(content(&mounted.mount_path)?, expected);
-    assert_eq!(content(mounted.extract()?.path())?, expected);
+    assert_eq!(describe(&mounted.mount_path)?, expected);
+    assert_eq!(describe(mounted.extract()?.path())?, expected);
+    Ok(())
+}
+
+#[test]
+fn test_change_original_hard_links() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let source = source_dir.path();
+    let files = [
+        "detached",
+        "edited",
+        "first",
+        "folder/inside",
+        "gone",
+        "hidden",
+        "last",
+        "mode",
+        "moved",
+        "over",
+        "replacing",
+        "twice",
+    ];
+    let mut names = Vec::new();
+    fs::create_dir(source.join("folder"))?;
+    for file in files {
+        let links = ["1", "2", "3"].map(|number| format!("{file}.{number}"));
+        fs::write(source.join(&links[0]), format!("first {file}"))?;
+        fs::hard_link(source.join(&links[0]), source.join(&links[1]))?;
+        fs::hard_link(source.join(&links[0]), source.join(&links[2]))?;
+        names.extend(links);
+    }
+    fs::hard_link(source.join("folder/inside.1"), source.join("outside"))?;
+    names.extend(["outside", "twice.1", "twice.2"].map(String::from));
+    let archive = source.join("files.tar");
+    let tar = |action: &str, names: &[String]| {
+        let mut command = Command::new("tar");
+        command.current_dir(source).args([action, "files.tar"]);
+        command.args(names).status()
+    };
+    assert!(tar("-cf", &names)?.success());
+    for name in ["detached.1", "hidden.2"] {
+        fs::remove_file(source.join(name))?;
+        fs::write(source.join(name), format!("second {name}"))?;
+        assert!(tar("-rf", &[name.to_owned()])?.success());
+    }
+    let mounted = TestSetup::writable(&fs::read(&archive)?)?;
+    fs::remove_file(archive)?;
+    assert_eq!(describe(&mounted.mount_path)?, describe(source)?);
+
+    let change = |directory: &Path| -> io::Result<()> {
+        let rename = |from: &str, to: &str| fs::rename(directory.join(from), directory.join(to));
+        fs::write(directory.join("edited.2"), "changed")?;
+        for name in ["gone.1", "gone.2", "gone.3", "detached.1", "first.1"] {
+            fs::remove_file(directory.join(name))?;
+        }
+        for name in ["hidden.1", "hidden.3", "last.3", "twice.1"] {
+            fs::remove_file(directory.join(name))?;
+        }
+        fs::set_permissions(directory.join("mode.3"), PermissionsExt::from_mode(0o600))?;
+        fs::create_dir(directory.join("new"))?;
+        rename("moved.1", "new/moved.1")?;
+        rename("moved.2", "new/moved.2")?;
+        for name in ["over.1", "over.2"] {
+            fs::write(directory.join("temporary"), format!("new {name}"))?;
+            rename("temporary", name)?;
+        }
+        rename("replacing.1", "last.1")?;
+        rename("replacing.2", "over.3")?;
+        rename("folder", "new/folder")
+    };
+    let change_again = |directory: &Path| -> io::Result<()> {
+        let rename = |from: &str, to: &str| fs::rename(directory.join(from), directory.join(to));
+        rename("new/moved.1", "moved.1")?;
+        rename("moved.3", "moved.2")?;
+        rename("new/folder/inside.2", "new/folder/inside.1")?;
+        rename("new/folder/inside.2", "folder")?;
+        rename("first.3", "first.1")?;
+        fs::remove_file(directory.join("edited.1"))?;
+        fs::write(directory.join("mode.1"), "changed")
+    };
+    for change in [&change as &dyn Fn(&Path) -> _, &change_again] {
+        change(source)?;
+        change(&mounted.mount_path)?;
+        sync_files(&mounted.mount_path)?;
+        assert_eq!(describe(&mounted.mount_path)?, describe(source)?);
+    }
+
+    let mounted = mounted.remount()?;
+    assert_eq!(describe(&mounted.mount_path)?, describe(source)?);
+    assert_eq!(describe(mounted.extract()?.path())?, describe(source)?);
     Ok(())
 }
 

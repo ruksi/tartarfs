@@ -36,8 +36,7 @@ impl State {
         let mut open = Vec::new(); // the directories that the last entry is in
         let mut complete = HashSet::new();
         let mut last_parent = None;
-        for inode in self.items_in_archive_order() {
-            let parent = self.parent(inode);
+        for (inode, parent) in self.items_in_archive_order() {
             if last_parent != Some(parent) {
                 let parents: Vec<_> = iter::successors(parent, |i| self.parent(*i)).collect();
                 complete.extend(open.extract_if(.., |directory| !parents.contains(directory)));
@@ -52,21 +51,24 @@ impl State {
         filled_later
     }
 
-    fn items_in_archive_order(&self) -> Vec<Inode> {
-        let changed = self.items.iter();
-        let changed =
-            changed.filter_map(|(inode, item)| Some((item.entry.as_ref()?.start, *inode)));
+    /// The items and the directories that they are in, where files can be in many of them.
+    fn items_in_archive_order(&self) -> Vec<(Inode, Option<Inode>)> {
         let original = self.original.entries();
         let original = original
-            .filter(|(inode, _)| !self.items.contains_key(inode))
-            .map(|(inode, entry)| (entry.start, inode));
+            .filter(|(inode, _, _)| !self.items.contains_key(inode))
+            .map(|(inode, parent, entry)| (entry.start, inode, parent));
+        let changed = self.items.iter().flat_map(|(inode, item)| {
+            let content = item.entry.iter();
+            let content = content.map(|entry| (entry.start, *inode, self.parent(*inode)));
+            let links = item.names.iter().filter_map(|name| {
+                let link = name.link.as_ref()?;
+                Some((link.start, *inode, Some(name.parent)))
+            });
+            content.chain(links)
+        });
         let mut entries: Vec<_> = original.chain(changed).collect();
         entries.sort_unstable();
-        entries.into_iter().map(|(_, inode)| inode).collect()
-    }
-
-    fn parent(&self, inode: Inode) -> Option<Inode> {
-        let (parent, _) = self.place(inode)?;
-        Some(parent)
+        let items = entries.into_iter();
+        items.map(|(_, inode, parent)| (inode, parent)).collect()
     }
 }

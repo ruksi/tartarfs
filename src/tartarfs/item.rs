@@ -61,7 +61,7 @@ impl ArchiveItem {
         let now = in_whole_seconds(SystemTime::now());
         ArchiveItem {
             content,
-            links: 1,
+            links: 0,
             mode: permissions(mode),
             uid: owner.uid,
             gid: owner.gid,
@@ -150,7 +150,7 @@ impl ArchiveItem {
         self.uid = new.uid.unwrap_or(self.uid);
         self.gid = new.gid.unwrap_or(self.gid);
         self.mtime = new.mtime.map_or(self.mtime, in_whole_seconds);
-        self.ctime = in_whole_seconds(SystemTime::now());
+        self.mark_status_changed();
     }
 
     /// Note that a file has been written to.
@@ -168,8 +168,13 @@ impl ArchiveItem {
     }
 
     pub fn mark_changed_now(&mut self) {
-        self.mtime = in_whole_seconds(SystemTime::now());
-        self.ctime = self.mtime;
+        self.mark_status_changed();
+        self.mtime = self.ctime;
+    }
+
+    /// Note that something else than the content has changed, like the names.
+    pub fn mark_status_changed(&mut self) {
+        self.ctime = in_whole_seconds(SystemTime::now());
     }
 
     pub fn mtime_in_seconds(&self) -> u64 {

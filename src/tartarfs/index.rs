@@ -2,8 +2,8 @@ use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
 use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
 use fuser::FileType;
-use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
@@ -27,6 +27,7 @@ pub struct Location {
     pub start: u64,
     pub content: u64, // after the header
     pub end: u64,
+    pub is_hard_link: bool, // useless without the entry that has the content
 }
 
 impl Location {
@@ -39,9 +40,12 @@ impl Location {
 pub struct Index {
     items: Vec<ArchiveItem>,
     entries: Vec<Option<Location>>, // the newest one of each item
-    hidden: HashMap<Inode, Vec<Range<u64>>>, // older ones that an item is extracted over
-    comments: Vec<Range<u64>>,      // entries that are about the whole archive
-    half_erased: Vec<Range<u64>>,
+    links: HashMap<Inode, HashMap<OsString, Location>>, // for more names of files, by directory
+    detached: HashSet<Inode>,
+    hidden: HashMap<Inode, Vec<Location>>, // older ones that an item is extracted over
+    leftovers: Vec<Location>,
+    comments: Vec<Range<u64>>, // entries that are about the whole archive
+    half_erased: Vec<Location>,
     end: u64,
 }
 
@@ -53,7 +57,10 @@ impl Index {
                 ..ArchiveItem::implied_directory()
             }],
             entries: vec![None],
+            links: HashMap::new(),
+            detached: HashSet::new(),
             hidden: HashMap::new(),
+            leftovers: Vec::new(),
             comments: Vec::new(),
             half_erased: Vec::new(),
             end: 0,
@@ -63,19 +70,20 @@ impl Index {
             let mut entry = entry?;
             let entry_type = entry.header().entry_type();
             let start = mem::replace(&mut index.end, end_of_entry(&entry, archive_file)?);
+            let location = Location {
+                start,
+                content: entry.raw_file_position(),
+                end: index.end,
+                is_hard_link: entry_type.is_hard_link(),
+            };
             if entry_type.as_byte() == VOLUME_LABEL {
                 if entry.path()? == Path::new(ERASED_LABEL) {
-                    index.half_erased.push(start..index.end);
+                    index.half_erased.push(location);
                 }
             } else if entry_type.is_pax_global_extensions() {
-                index.comments.push(start..index.end);
+                index.comments.push(location.range());
             } else {
                 refuse_pax_sparse_file(&mut entry)?;
-                let location = Location {
-                    start,
-                    content: entry.raw_file_position(),
-                    end: index.end,
-                };
                 index.add_entry(&entry, location, archive_file)?;
             }
         }
@@ -106,8 +114,20 @@ impl Index {
     }
 
     /// Where erasing entries was interrupted.
-    pub fn half_erased(&self) -> &[Range<u64>] {
+    pub fn half_erased(&self) -> &[Location] {
         &self.half_erased
+    }
+
+    /// Entries that would get in the way of changes, like hard links that something else is
+    /// extracted over.
+    pub fn leftovers(&self) -> &[Location] {
+        &self.leftovers
+    }
+
+    /// Files with hard links that would break if another entry was deleted. Either something else
+    /// has the name that the content was archived with, or there are links to other links.
+    pub fn detached(&self) -> impl Iterator<Item = Inode> {
+        self.detached.iter().copied()
     }
 
     pub fn len(&self) -> usize {
@@ -150,8 +170,21 @@ impl Index {
         self.entries.get(inode.0 as usize - 1)?.as_ref()
     }
 
-    pub fn hidden_entries(&self, inode: Inode) -> &[Range<u64>] {
+    pub fn hidden_entries(&self, inode: Inode) -> &[Location] {
         self.hidden.get(&inode).map_or(&[], |entries| entries)
+    }
+
+    /// The hard link that is behind a name, unless the name came with the content.
+    pub fn link(&self, parent: Inode, name: &OsStr) -> Option<&Location> {
+        self.links.get(&parent)?.get(name)
+    }
+
+    /// All the hard links, and the directories that they are in.
+    pub fn links(&self) -> impl Iterator<Item = (Inode, &OsStr, &Location)> {
+        self.links.iter().flat_map(|(parent, links)| {
+            let links = links.iter();
+            links.map(|(name, link)| (*parent, name.as_os_str(), link))
+        })
     }
 
     fn add_entry(
@@ -174,9 +207,12 @@ impl Index {
         for ancestor in ancestors {
             parent = self.directory(parent, ancestor);
         }
-        if entry.header().entry_type().is_hard_link() {
-            let inode = self.find(&link_target(entry)?)?;
-            self.link(parent, name, inode);
+        if location.is_hard_link {
+            let (inode, is_link) = self.find(&link_target(entry)?)?;
+            if is_link {
+                self.detached.insert(inode);
+            }
+            self.add_link(parent, name, inode, location);
         } else {
             let item = ArchiveItem::from_entry(entry, archive_file)?;
             let inode = self.insert(parent, name, item);
@@ -187,14 +223,20 @@ impl Index {
 
     fn set_entry(&mut self, inode: Inode, location: Location) {
         if let Some(older) = self.entries[inode.0 as usize - 1].replace(location) {
-            self.hidden.entry(inode).or_default().push(older.range());
+            self.hidden.entry(inode).or_default().push(older);
         }
     }
 
-    fn find(&self, path: &Path) -> io::Result<Inode> {
+    /// Find what a hard link points to, and whether that is another hard link.
+    fn find(&self, path: &Path) -> io::Result<(Inode, bool)> {
+        let mut is_link = false;
         let mut names = names_inside_archive(path).into_iter();
-        let problem = match names.try_fold(ROOT, |parent, name| self.child(parent, name)) {
-            Some(inode) if self.children(inode).is_none() => return Ok(inode),
+        let found = names.try_fold(ROOT, |parent, name| {
+            is_link = self.link(parent, name).is_some();
+            self.child(parent, name)
+        });
+        let problem = match found {
+            Some(inode) if self.children(inode).is_none() => return Ok((inode, is_link)),
             Some(_) => "directory",
             None => "missing",
         };
@@ -223,33 +265,68 @@ impl Index {
         self.items.push(item);
         self.entries.push(None);
         let inode = Inode(self.items.len() as u64);
-        self.link(parent, name, inode);
+        self.add_name(parent, name, inode);
         inode
     }
 
-    fn link(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
+    fn add_link(&mut self, parent: Inode, name: &OsStr, inode: Inode, link: Location) {
+        let is_new = self.child(parent, name) != Some(inode);
+        let has_link = self.link(parent, name).is_some();
+        if is_new {
+            self.add_name(parent, name, inode);
+        }
+        // GNU tar links a file to itself when it's told to archive the same one twice
+        let leftover = match is_new || has_link {
+            true => {
+                let links = self.links.entry(parent).or_default();
+                links.insert(name.to_owned(), link)
+            }
+            false => Some(link),
+        };
+        self.leftovers.extend(leftover);
+    }
+
+    fn add_name(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
         let Content::Directory(children) = &mut self.get_mut(parent).content else {
             unreachable!("a parent is always a directory");
         };
         let replaced = children.insert(name.to_owned(), inode);
         self.get_mut(inode).links += 1;
         if let Some(replaced) = replaced {
-            self.hide(replaced, inode);
+            let links = self.links.get_mut(&parent);
+            let link = links.and_then(|links| links.remove(name));
+            self.hide(replaced, link, inode);
         }
     }
 
     /// Take away a name of an item, and of everything in it, that another item has now.
-    fn hide(&mut self, replaced: Inode, by: Inode) {
+    fn hide(&mut self, replaced: Inode, link: Option<Location>, by: Inode) {
         let mut hidden = Vec::new();
-        let mut unlinked = vec![replaced];
-        while let Some(inode) = unlinked.pop() {
+        let mut unlinked = vec![(replaced, link)];
+        while let Some((inode, link)) = unlinked.pop() {
+            let has_content = link.is_none();
+            self.leftovers.extend(link);
+            let older = self.hidden.remove(&inode).unwrap_or_default();
             let item = self.get_mut(inode);
             item.links -= 1;
-            if item.links == 0 {
-                unlinked.extend(self.children(inode).into_iter().flat_map(|c| c.values()));
-                hidden.extend(self.hidden.remove(&inode).into_iter().flatten());
-                hidden.extend(self.entries[inode.0 as usize - 1].take().map(|e| e.range()));
+            if item.links > 0 {
+                // there's no telling which of the names they are behind
+                self.leftovers.extend(older);
+                if has_content {
+                    self.detached.insert(inode);
+                }
+                continue;
             }
+
+            hidden.extend(older);
+            let entry = self.entries[inode.0 as usize - 1].take();
+            match self.detached.remove(&inode) {
+                true => self.leftovers.extend(entry),
+                false => hidden.extend(entry),
+            }
+            let mut links = self.links.remove(&inode).unwrap_or_default();
+            let children = self.children(inode).into_iter().flatten();
+            unlinked.extend(children.map(|(name, child)| (*child, links.remove(name))));
         }
         if !hidden.is_empty() {
             self.hidden.entry(by).or_default().extend(hidden);

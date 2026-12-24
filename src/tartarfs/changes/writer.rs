@@ -1,6 +1,6 @@
-use super::state::{Place, State};
+use super::state::State;
 use super::tail::Tail;
-use super::unsaved::Unsaved;
+use super::unsaved::{Unsaved, Written};
 use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
@@ -9,7 +9,6 @@ use fuser::Errno;
 use std::collections::HashMap;
 use std::io;
 use std::mem;
-use std::ops::Range;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use tracing::{debug, error};
@@ -78,29 +77,20 @@ impl Changes {
     }
 
     fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
-        let (batch, deleted) = self.take_batch(round);
+        let (mut batch, deleted) = self.take_batch(round);
         debug!("Saving {} items", batch.len());
         // deleted entries come later than some that take over their path now, and would hide them
         tail.discard(deleted)?;
-        let (saved, unsaved) = self.replace_headers(tail, batch)?;
-        self.append(tail, &unsaved)?;
-        if unsaved.is_empty() && !saved.is_empty() {
-            tail.sync()?;
-        }
-
-        let mut state = self.state_mut();
-        let outdated = saved.iter();
-        let outdated = outdated.flat_map(|saved| state.mark_header_saved(saved));
-        let outdated = outdated.collect();
-        drop(state);
-        tail.discard(outdated)
+        self.replace_headers(tail, &mut batch)?;
+        self.append(tail, &batch)
     }
 
     fn move_misplaced(&self, tail: &mut Tail) -> io::Result<()> {
         let mut state = self.state_mut();
         let mut batch = Vec::new();
         for inode in state.misplaced_items() {
-            if state.item_mut(inode).is_some() {
+            if let Some(item) = state.item_mut(inode) {
+                item.needs_new_entry = true;
                 batch.extend(state.unsaved(inode));
             }
         }
@@ -108,72 +98,62 @@ impl Changes {
         self.append(tail, &batch)
     }
 
+    /// Save what new headers weren't enough for.
     fn append(&self, tail: &mut Tail, batch: &[Unsaved]) -> io::Result<()> {
-        let mut entries = Vec::with_capacity(batch.len());
-        if !batch.is_empty() {
+        let mut written = Vec::with_capacity(batch.len());
+        if batch.iter().any(Unsaved::needs_new_entries) {
             tail.append(|archive| {
                 for unsaved in batch {
-                    entries.push(unsaved.write_to(archive, &self.archive_file)?);
+                    written.push(unsaved.write_to(archive, &self.archive_file)?);
                 }
                 Ok(())
             })?;
+        } else if !batch.is_empty() {
+            tail.sync()?;
         }
+        written.resize_with(batch.len(), Written::default);
 
         // older versions have to stay until the archive has the newer ones
         let mut state = self.state_mut();
-        let saved = batch.iter().zip(entries);
-        let outdated = saved.flat_map(|(unsaved, entry)| state.mark_saved(unsaved, entry));
+        let saved = batch.iter().zip(written);
+        let outdated = saved.flat_map(|(unsaved, written)| state.mark_saved(unsaved, written));
         let outdated = outdated.collect();
         drop(state);
         tail.discard(outdated)
     }
 
-    /// Save the items that differ only in a block of their header, and return them and the rest.
-    fn replace_headers(
-        &self,
-        tail: &Tail,
-        batch: Vec<Unsaved>,
-    ) -> io::Result<(Vec<Unsaved>, Vec<Unsaved>)> {
+    /// Save the items that differ only in a block of their headers.
+    fn replace_headers(&self, tail: &Tail, batch: &mut [Unsaved]) -> io::Result<()> {
         let mut taken = self.taken_paths()?;
         let mut waiting = HashMap::new();
         let mut ready = Vec::new();
-        for item in batch {
+        for (position, item) in batch.iter().enumerate() {
             match taken.is_free_for(&item.path, item.inode) {
-                true => ready.push(item),
+                true => ready.push(position),
                 false => {
-                    waiting.insert(item.path.clone(), item);
+                    waiting.insert(item.path.clone(), position);
                 }
             }
         }
 
-        let mut saved = Vec::new();
-        let mut unsaved = Vec::new();
-        while let Some(item) = ready.pop() {
-            let is_replaced = match item.entry_to_keep() {
-                Some(entry) => {
-                    tail.replace_header(entry, &item.encode_header(&self.archive_file)?)?
-                }
-                None => false,
-            };
-            if !is_replaced {
-                unsaved.push(item);
-                continue;
-            }
-            if let Some(path) = taken.release(item.inode)
+        while let Some(position) = ready.pop() {
+            let item = &mut batch[position];
+            if item.replace_header(tail, &self.archive_file)?
+                && let Some(path) = taken.release(item.inode)
                 && let Some(next) = waiting.get(&path)
-                && taken.is_free_for(&path, next.inode)
+                && taken.is_free_for(&path, batch[*next].inode)
             {
                 ready.extend(waiting.remove(&path));
             }
-            saved.push(item);
         }
-        unsaved.extend(waiting.into_values());
-        unsaved.sort_unstable_by_key(|item| item.inode);
-        Ok((saved, unsaved))
+        for position in waiting.into_values() {
+            batch[position].needs_new_entry = true;
+        }
+        Ok(())
     }
 
     /// Get the items to save, and the entries to erase, none of which belongs to those items.
-    fn take_batch(&self, round: &Round) -> (Vec<Unsaved>, Vec<Range<u64>>) {
+    fn take_batch(&self, round: &Round) -> (Vec<Unsaved>, Vec<Location>) {
         let mut state = self.state_mut();
         if round.is_last {
             state.forget_deleted();
@@ -204,45 +184,38 @@ impl State {
         self.written >= MOST_UNSAVED
     }
 
-    /// Note that the archive has the new header of an item. Return the entries that nothing needs
-    /// anymore.
-    fn mark_header_saved(&mut self, saved: &Unsaved) -> Vec<Range<u64>> {
-        let Some(item) = self.items.get_mut(&saved.inode) else {
-            return Vec::new();
-        };
-        let is_outdated = |range: &mut Range<u64>| saved.replaced.contains(range);
-        let outdated = item.replaced.extract_if(.., is_outdated).collect();
-        if item.version == saved.version {
-            self.unsaved.remove(&saved.inode);
-            self.moved.remove(&saved.inode);
-        }
-        outdated
-    }
-
-    /// Note where the archive has an item now, unless it has changed since. Return the entries
+    /// Note what the archive has of an item now, unless it has changed since. Return the entries
     /// that nothing needs anymore.
-    fn mark_saved(&mut self, saved: &Unsaved, entry: Location) -> Vec<Range<u64>> {
+    fn mark_saved(&mut self, saved: &Unsaved, written: Written) -> Vec<Location> {
         let item = self.items.get_mut(&saved.inode);
         let Some(item) = item.filter(|item| item.version == saved.version) else {
-            return vec![entry.range()];
+            let links = written.links.into_iter().flatten();
+            return written.content.into_iter().chain(links).collect();
         };
-        match (&mut item.attributes.content, &saved.entry) {
-            (Content::File { offset, .. }, _) => *offset = entry.content,
-            (Content::SparseFile { pieces, .. }, Some(old_entry)) => {
-                let moved = pieces.iter().map(|piece| Piece {
-                    offset: piece.offset - old_entry.content + entry.content,
-                    ..*piece
-                });
-                *pieces = moved.collect();
+
+        let mut outdated = mem::take(&mut item.replaced);
+        if let Some(entry) = written.content {
+            match (&mut item.attributes.content, &saved.entry) {
+                (Content::File { offset, .. }, _) => *offset = entry.content,
+                (Content::SparseFile { pieces, .. }, Some(old_entry)) => {
+                    let moved = pieces.iter().map(|piece| Piece {
+                        offset: piece.offset - old_entry.content + entry.content,
+                        ..*piece
+                    });
+                    *pieces = moved.collect();
+                }
+                _ => {}
             }
-            _ => {}
+            outdated.append(&mut item.hidden);
+            outdated.extend(item.entry.replace(entry));
         }
+        let links = item.names.iter_mut().skip(1).zip(written.links);
+        outdated.extend(links.filter_map(|(name, link)| name.link.replace(link?)));
+
         item.staged = None;
+        item.needs_new_entry = false;
         self.unsaved.remove(&saved.inode);
         self.moved.remove(&saved.inode);
-        let mut outdated = mem::take(&mut item.replaced);
-        outdated.append(&mut item.hidden);
-        outdated.extend(item.entry.replace(entry).map(|entry| entry.range()));
         outdated
     }
 
@@ -250,7 +223,7 @@ impl State {
     fn forget_deleted(&mut self) {
         let items = self.items.iter();
         let deleted: Vec<_> = items
-            .filter(|(_, item)| matches!(item.place, Place::Deleted))
+            .filter(|(_, item)| item.is_deleted())
             .map(|(inode, _)| *inode)
             .collect();
         deleted.into_iter().for_each(|inode| self.forget(inode));

@@ -56,13 +56,7 @@ pub fn encode_header(
         (Content::SparseFile { .. }, Some(old_header)) => old_header.clone(),
         _ => Header::new_gnu(),
     };
-    header.set_mode(item.mode.into());
-    header.set_uid(item.uid.into());
-    header.set_gid(item.gid.into());
-    header.set_mtime(item.mtime_in_seconds());
-    if let Some(old_header) = old_header {
-        copy_owner_names(old_header, &mut header);
-    }
+    set_attributes(&mut header, item, old_header);
 
     let mut archive = Builder::new(Vec::new());
     match &item.content {
@@ -102,6 +96,32 @@ pub fn encode_header(
         }
     }
     Ok(archive.get_ref().clone())
+}
+
+/// An entry for another name of a file that comes earlier in the archive.
+pub fn encode_hard_link(
+    path: &Path,
+    target: &Path,
+    item: &ArchiveItem,
+    old_header: Option<&Header>,
+) -> io::Result<Vec<u8>> {
+    let mut header = Header::new_gnu();
+    set_attributes(&mut header, item, old_header); // Python sets them again for every link
+    header.set_entry_type(EntryType::Link);
+    header.set_size(0);
+    let mut archive = Builder::new(Vec::new());
+    archive.append_link(&mut header, path, target)?;
+    Ok(archive.get_ref().clone())
+}
+
+fn set_attributes(header: &mut Header, item: &ArchiveItem, old_header: Option<&Header>) {
+    header.set_mode(item.mode.into());
+    header.set_uid(item.uid.into());
+    header.set_gid(item.gid.into());
+    header.set_mtime(item.mtime_in_seconds());
+    if let Some(old_header) = old_header {
+        copy_owner_names(old_header, header);
+    }
 }
 
 /// Programs prefer the names of the owners to their numbers.

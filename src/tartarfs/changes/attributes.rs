@@ -19,9 +19,6 @@ impl Changes {
         if !attributes.is_changed_by(new) {
             return Ok(());
         }
-        if attributes.links > 1 {
-            return Err(Errno::EPERM);
-        }
         let item = state.item_mut(inode).ok_or(Errno::ENOENT)?;
         item.attributes.apply(new);
         state.mark_changed(inode);

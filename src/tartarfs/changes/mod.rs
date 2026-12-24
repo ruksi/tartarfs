@@ -18,7 +18,7 @@ use crate::inode::Inode;
 pub use attributes::NewAttributes;
 use fuser::{Errno, FileAttr};
 use original::Original;
-use state::{Item, Place, State};
+use state::{Item, State};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -64,6 +64,7 @@ impl Changes {
             staging_directory,
             state: RwLock::new(State {
                 original: Original::new(Arc::clone(&index)),
+                is_original_ready: false,
                 items: HashMap::new(),
                 children: HashMap::new(),
                 open_files: HashMap::new(),
@@ -163,11 +164,8 @@ impl Changes {
         if state.has_children(inode) {
             return Err(Errno::ENOTEMPTY);
         }
-        if state.attributes(inode).is_some_and(|item| item.links > 1) {
-            return Err(Errno::EPERM);
-        }
 
-        state.delete(inode);
+        state.unlink(parent, name, inode);
         state.mark_children_changed(parent);
         self.save_soon(&mut state);
         Ok(())
@@ -188,20 +186,18 @@ impl Changes {
             return Err(Errno::EEXIST);
         }
         let inode = state.child(parent, name).ok_or(Errno::ENOENT)?;
-        let is_linked = |inode| state.attributes(inode).is_some_and(|item| item.links > 1);
-        if is_linked(inode) || replaced.is_some_and(is_linked) {
-            return Err(Errno::EPERM);
+        if replaced == Some(inode) {
+            return Ok(()); // as POSIX has it for two names of the same file
         }
         if replaced.is_some_and(|replaced| state.has_children(replaced)) {
             return Err(Errno::ENOTEMPTY);
         }
 
-        state.unlink(inode);
-        state.link(new_parent, new_name, inode);
+        state.rename(inode, (parent, name), (new_parent, new_name));
         if let Some(replaced) = replaced {
-            state.replace(replaced, inode);
+            state.replace(new_parent, new_name, replaced, inode);
         }
-        state.mark_moved(inode);
+        state.mark_moved(inode, new_parent, new_name);
         state.mark_children_changed(parent);
         state.mark_children_changed(new_parent);
         self.save_soon(&mut state);
@@ -227,9 +223,7 @@ impl Changes {
 
         let inode = Inode(state.last_inode.0 + 1);
         state.last_inode = inode;
-        state
-            .items
-            .insert(inode, Item::new(Place::Deleted, attributes));
+        state.items.insert(inode, Item::new(attributes));
         state.link(parent, name, inode);
         state.written += ENTRY_SIZE;
         state.mark_changed(inode);
@@ -262,10 +256,13 @@ impl Changes {
     }
 
     fn unfinished_state(&self) -> Result<RwLockWriteGuard<'_, State>, Errno> {
-        let state = self.state_mut();
+        let mut state = self.state_mut();
         match state.is_finished {
             true => Err(Errno::EROFS),
-            false => Ok(state),
+            false => {
+                state.prepare_original();
+                Ok(state)
+            }
         }
     }
 }
