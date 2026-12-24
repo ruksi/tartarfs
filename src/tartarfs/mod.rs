@@ -11,9 +11,10 @@ mod source;
 use crate::inode::Inode;
 use changes::{Changes, NewAttributes};
 use fuser::{
-    AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, LockOwner,
-    MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, InitFlags,
+    KernelConfig, LockOwner, MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
+    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    TimeOrNow, WriteFlags,
 };
 use index::Index;
 use std::ffi::OsStr;
@@ -113,6 +114,12 @@ impl TartarFS {
 }
 
 impl Filesystem for TartarFS {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        // without this, the kernel looks up one name at a time in each directory
+        let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
+        Ok(())
+    }
+
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.lookup_impl(req, parent.0, name, reply);
     }
