@@ -89,15 +89,12 @@ impl Changes {
         self.save_detached(archive)?;
         let mut batch = self.take_batch(round);
         debug!("Saving {} items", batch.items.len());
-        if let Err(e) = archive.discard(batch.uncovered) {
-            self.state_mut().deleted.extend(batch.deleted);
-            return Err(e);
-        }
         // deleted entries come later than some that take over their path now, and would hide them
-        archive.discard(batch.deleted)?;
-        let taken = TakenPaths::new(&batch.moved, &self.archive_file)?;
-        self.replace_headers(archive, &mut batch.items, taken)?;
-        self.append(archive, &batch.items)
+        self.discard_in_order(archive, batch.uncovered, batch.deleted)?;
+        let mut taken = TakenPaths::new(&batch.moved, &self.archive_file)?;
+        self.replace_headers(archive, &mut batch.items, &mut taken)?;
+        let others = self.fill_gaps(archive, batch.items, &taken)?;
+        self.append(archive, &others)
     }
 
     /// Save the original files that have something else over them, before it can be deleted.
@@ -144,14 +141,78 @@ impl Changes {
             archive.sync()?;
         }
         written.resize_with(batch.len(), Written::default);
+        self.discard_older(archive, batch.iter().zip(written))
+    }
 
-        // older versions have to stay until the archive has the newer ones
+    /// Save the items that fit between others, and return the rest.
+    fn fill_gaps(
+        &self,
+        archive: &mut ArchiveWriter,
+        batch: Vec<Unsaved>,
+        taken: &TakenPaths,
+    ) -> io::Result<Vec<Unsaved>> {
+        let mut gaps = archive.gaps();
+        if gaps.is_empty() {
+            return Ok(batch);
+        }
+        let mut placed = Vec::new();
+        let mut others = Vec::new();
+        for unsaved in batch {
+            match unsaved.take_gap(&mut gaps, taken, &self.archive_file)? {
+                Some(place) => placed.push((place, unsaved)),
+                None => others.push(unsaved),
+            }
+        }
+        if placed.is_empty() {
+            return Ok(others);
+        }
+
+        placed.sort_unstable_by_key(|(place, _)| place.start);
+        let mut written = Vec::with_capacity(placed.len());
+        archive.fill(&placed, |unsaved, writer| {
+            written.push(unsaved.write_to(writer, &self.archive_file)?);
+            Ok(())
+        })?;
+        let saved = placed.iter().map(|(_, unsaved)| unsaved).zip(written);
+        self.discard_older(archive, saved)?;
+        Ok(others)
+    }
+
+    /// Erase what isn't needed now that the archive has newer versions.
+    fn discard_older<'a>(
+        &self,
+        archive: &mut ArchiveWriter,
+        saved: impl Iterator<Item = (&'a Unsaved, Written)>,
+    ) -> io::Result<()> {
         let mut state = self.state_mut();
-        let saved = batch.iter().zip(written);
-        let outdated = saved.flat_map(|(unsaved, written)| state.mark_saved(unsaved, written));
-        let outdated = outdated.collect();
+        let mut hiding = Vec::new();
+        let mut others = Vec::new();
+        for (unsaved, written) in saved {
+            let is_hiding = unsaved.hidden_by(&written).map(|entry| entry.start);
+            let outdated = state.mark_saved(unsaved, written).into_iter();
+            for entry in outdated {
+                match is_hiding == Some(entry.start) {
+                    true => hiding.push(entry),
+                    false => others.push(entry),
+                }
+            }
+        }
         drop(state);
-        archive.discard(outdated)
+        self.discard_in_order(archive, hiding, others)
+    }
+
+    /// Erase entries in two steps, as the disk could otherwise get the second ones first.
+    fn discard_in_order(
+        &self,
+        archive: &mut ArchiveWriter,
+        first: Vec<Location>,
+        others: Vec<Location>,
+    ) -> io::Result<()> {
+        if let Err(e) = archive.discard(first) {
+            self.state_mut().deleted.extend(others);
+            return Err(e);
+        }
+        archive.discard(others)
     }
 
     /// Save the items that differ only in a block of their headers.
@@ -159,7 +220,7 @@ impl Changes {
         &self,
         archive: &ArchiveWriter,
         batch: &mut [Unsaved],
-        mut taken: TakenPaths,
+        taken: &mut TakenPaths,
     ) -> io::Result<()> {
         let mut waiting = HashMap::new();
         let mut ready = Vec::new();
@@ -249,6 +310,7 @@ impl State {
     /// The new entries stay even if the item has changed again, as the archive can already have
     /// something else at the path of the older ones.
     fn mark_saved(&mut self, saved: &Unsaved, written: Written) -> Vec<Location> {
+        let is_hiding = saved.hidden_by(&written).map(|entry| entry.start);
         let mut links = written.links;
         let Some(item) = self.items.get_mut(&saved.inode) else {
             let links = links.into_iter().flatten();
@@ -285,11 +347,13 @@ impl State {
             let has_links = has_links || older.iter().any(|entry| entry.is_hard_link);
             item.replaced.extend(older);
             item.replaced.extend(links.into_iter().flatten());
+            let hiding = |entry: &mut Location| Some(entry.start) == is_hiding;
+            let hiding = item.replaced.extract_if(.., hiding).collect();
             if has_new_entry || has_links {
                 item.needs_new_entry = has_links || item.is_before_replaced();
             }
             self.moved.insert(saved.inode);
-            return Vec::new();
+            return hiding;
         }
         for (name, link) in item.names.iter_mut().skip(1).zip(&mut links) {
             name.link = link.take().or(name.link.take());

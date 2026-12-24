@@ -1,9 +1,10 @@
 use super::state::State;
 use crate::inode::Inode;
 use crate::tartarfs::index::{path_inside_archive, Location};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io;
+use std::ops::Bound;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use tar::Archive;
@@ -12,12 +13,20 @@ use tar::Archive;
 /// takes over one of them could end up hidden by the old entry.
 pub struct TakenPaths {
     paths: HashMap<Inode, PathBuf>,
-    owners: HashMap<PathBuf, Vec<Inode>>,
+    owners: BTreeMap<PathBuf, Vec<Owner>>,
+}
+
+struct Owner {
+    inode: Inode,
+    end: u64,        // of the entry
+    is_newest: bool, // of the entries of the item
+    is_deleted: bool,
 }
 
 /// The entries that the archive has at such paths.
 pub struct Moved {
     inode: Inode,
+    is_deleted: bool,
     entry: Option<Location>,
     replaced: Vec<Location>,
 }
@@ -28,6 +37,7 @@ impl State {
             let item = self.items.get(inode)?;
             Some(Moved {
                 inode: *inode,
+                is_deleted: item.is_deleted(),
                 entry: item.entry.clone(),
                 replaced: item.replaced.clone(),
             })
@@ -39,16 +49,21 @@ impl State {
 impl TakenPaths {
     pub fn new(moved: &[Moved], archive_file: &File) -> io::Result<Self> {
         let mut paths = HashMap::with_capacity(moved.len());
-        let mut owners: HashMap<_, Vec<_>> = HashMap::with_capacity(moved.len());
+        let mut owners: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for item in moved {
-            for entry in &item.replaced {
+            let newest = item.entry.iter().map(|entry| (entry, true));
+            let replaced = item.replaced.iter().map(|entry| (entry, false));
+            for (entry, is_newest) in newest.chain(replaced) {
                 let path = read_path(archive_file, entry)?;
-                owners.entry(path).or_default().push(item.inode);
-            }
-            if let Some(entry) = &item.entry {
-                let path = read_path(archive_file, entry)?;
-                owners.entry(path.clone()).or_default().push(item.inode);
-                paths.insert(item.inode, path);
+                if is_newest {
+                    paths.insert(item.inode, path.clone());
+                }
+                owners.entry(path).or_default().push(Owner {
+                    inode: item.inode,
+                    end: entry.end,
+                    is_newest,
+                    is_deleted: item.is_deleted,
+                });
             }
         }
         Ok(TakenPaths { paths, owners })
@@ -56,15 +71,35 @@ impl TakenPaths {
 
     pub fn is_free_for(&self, path: &Path, inode: Inode) -> bool {
         let owners = self.owners.get(path);
-        owners.is_none_or(|owners| owners.iter().all(|owner| *owner == inode))
+        owners.is_none_or(|owners| owners.iter().all(|owner| owner.inode == inode))
+    }
+
+    /// Where an entry with the path could be at the earliest, so that no other item hides it.
+    /// There's no such place if the entry could be the first to hide an item for good.
+    pub fn first_place_for(&self, path: &Path, inode: Inode) -> Option<u64> {
+        let above = path.ancestors().filter_map(|path| self.owners.get(path));
+        let after = (Bound::Excluded(path), Bound::Unbounded);
+        let after = self.owners.range::<Path, _>(after);
+        let inside = after.take_while(|(other, _)| other.starts_with(path));
+        let owners = above.chain(inside.map(|(_, owners)| owners)).flatten();
+        let mut others = owners.filter(|owner| owner.inode != inode);
+        others.try_fold(0, |first, owner| {
+            let is_needed = owner.is_newest && !owner.is_deleted;
+            (!is_needed).then_some(first.max(owner.end))
+        })
     }
 
     /// Note that the archive has an item at its new path.
     pub fn release(&mut self, inode: Inode) -> Option<PathBuf> {
         let path = self.paths.remove(&inode)?;
         let owners = self.owners.get_mut(&path)?;
-        let position = owners.iter().position(|owner| *owner == inode)?;
+        let position = owners
+            .iter()
+            .position(|owner| owner.inode == inode && owner.is_newest)?;
         owners.swap_remove(position);
+        if owners.is_empty() {
+            self.owners.remove(&path);
+        }
         Some(path)
     }
 }

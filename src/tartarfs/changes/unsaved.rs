@@ -1,6 +1,8 @@
 use super::archive_writer::ArchiveWriter;
 use super::entry::{encode_hard_link, encode_header, BLOCK_SIZE};
 use super::entry_writer::EntryWriter;
+use super::gaps::Gaps;
+use super::moves::TakenPaths;
 use super::state::{State, Version};
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
@@ -8,6 +10,7 @@ use crate::tartarfs::item::Content;
 use crate::tartarfs::source::Staged;
 use std::fs::File;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use tar::Header;
@@ -19,6 +22,8 @@ pub struct Unsaved {
     pub names_version: u64,
     pub path: PathBuf,
     pub entry: Option<Location>, // the version that the archive has
+    hidden: Vec<Location>,
+    replaced: Vec<Location>,
     links: Vec<HardLink>,
     pub needs_new_entry: bool,
     staged: Option<Staged>,
@@ -65,6 +70,8 @@ impl State {
             names_version: item.names_version,
             path: self.path(inode)?,
             entry: item.entry.clone(),
+            hidden: item.hidden.clone(),
+            replaced: item.replaced.clone(),
             links: links.collect::<Option<_>>()?,
             needs_new_entry: item.needs_new_entry,
             staged: item.staged.clone(),
@@ -108,6 +115,70 @@ impl Unsaved {
         self.needs_new_entry || self.links.iter().any(|link| link.entry.is_none())
     }
 
+    /// Take a gap for the new entries, if one is large enough and in the right place.
+    pub fn take_gap(
+        &self,
+        gaps: &mut Gaps,
+        taken: &TakenPaths,
+        archive_file: &File,
+    ) -> io::Result<Option<Range<u64>>> {
+        let new_links = self.links.iter().filter(|link| self.needs_new_link(link));
+        let content = self.needs_new_entry.then_some(&self.path);
+        let mut paths = content.into_iter().chain(new_links.map(|link| &link.path));
+        let first_place = paths.try_fold(self.first_place(), |first, path| {
+            Some(first.max(taken.first_place_for(path, self.inode)?))
+        });
+        let Some(first_place) = first_place.filter(|_| self.needs_new_entries()) else {
+            return Ok(None);
+        };
+
+        let old_header = self.old_header(archive_file)?;
+        let mut size = 0;
+        if self.needs_new_entry {
+            let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
+            size += header.len() as u64 + self.content_size().next_multiple_of(BLOCK_SIZE as u64);
+        }
+        for link in self.links.iter().filter(|link| self.needs_new_link(link)) {
+            size += self.encode_link(link, old_header.as_ref())?.len() as u64;
+        }
+        Ok(gaps.take(size, first_place))
+    }
+
+    /// Where the new entries could be at the earliest, so that erasing one of the older entries is
+    /// enough to show them, and nothing older shows meanwhile.
+    fn first_place(&self) -> u64 {
+        let hidden = self.hidden.iter();
+        let others = self.replaced.iter().chain(&self.entry);
+        let links = self.links.iter().filter_map(|link| link.entry.as_ref());
+        let before: Vec<_> = match self.erased_first() {
+            Some(_) => hidden.collect(),
+            None => hidden.chain(others).chain(links).collect(),
+        };
+        before.iter().map(|entry| entry.end).max().unwrap_or(0)
+    }
+
+    /// The older entry that new ones can come before, as they show once it's erased. There's none if
+    /// they have to come after all of them.
+    fn erased_first(&self) -> Option<&Location> {
+        match &self.replaced[..] {
+            _ if !self.needs_new_entry => None, // links have to come after the content
+            [] => self.entry.as_ref(),
+            [replaced] if self.links.is_empty() => Some(replaced),
+            _ => None,
+        }
+    }
+
+    /// The older entry that the new ones came before, and which has to be erased before the others.
+    pub fn hidden_by(&self, written: &Written) -> Option<&Location> {
+        let content = written.content.as_ref()?;
+        self.erased_first()
+            .filter(|entry| entry.start > content.start)
+    }
+
+    fn needs_new_link(&self, link: &HardLink) -> bool {
+        self.needs_new_entry || link.entry.is_none()
+    }
+
     /// Write what the archive doesn't have yet.
     pub fn write_to(&self, writer: &mut EntryWriter, archive_file: &File) -> io::Result<Written> {
         let old_header = self.old_header(archive_file)?;
@@ -129,7 +200,7 @@ impl Unsaved {
 
         let mut links = Vec::with_capacity(self.links.len());
         for link in &self.links {
-            if link.entry.is_some() && !self.needs_new_entry {
+            if !self.needs_new_link(link) {
                 links.push(None);
                 continue;
             }
@@ -169,6 +240,14 @@ impl Unsaved {
         let start = entry.content - BLOCK_SIZE as u64;
         archive_file.read_exact_at(block.as_mut_bytes(), start)?;
         Ok(Some(block))
+    }
+
+    /// How much the archive will have of the content, which is less than all for sparse files.
+    fn content_size(&self) -> u64 {
+        match (&self.staged, &self.entry) {
+            (None, Some(entry)) if self.has_content() => entry.end - entry.content,
+            _ => self.size(),
+        }
     }
 
     fn has_content(&self) -> bool {

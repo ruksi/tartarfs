@@ -893,6 +893,71 @@ fn test_erasing_that_was_interrupted() -> io::Result<()> {
 }
 
 #[test]
+fn test_reuse_the_space_of_older_versions() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    for name in ["edited", "linked", "replaced", "last"] {
+        write_synced(path(name), &name.repeat(1000))?;
+    }
+    fs::hard_link(path("linked"), path("link"))?;
+    let first_version = fs::File::open(path("replaced"))?; // which keeps its space
+
+    let mut largest = 0;
+    for round in 100..150 {
+        let content = round.to_string().repeat(1000 + round * 10);
+        write_synced(path("edited"), &content)?;
+        write_synced(path("linked"), &content)?;
+        write_synced(path("temporary"), &content)?;
+        fs::rename(path("temporary"), path("replaced"))?;
+        fs::File::open(&mounted.mount_path)?.sync_all()?;
+        largest = largest.max(fs::metadata(&mounted.archive_path)?.len());
+    }
+
+    // everything that was written is more than a million bytes
+    assert!(largest < 300_000, "the archive grew to {largest} bytes");
+    assert_eq!(io::read_to_string(first_version)?, "replaced".repeat(1000));
+    let expected = describe(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert_eq!(describe(&mounted.mount_path)?, expected);
+    assert_eq!(describe(mounted.extract()?.path())?, expected);
+    Ok(())
+}
+
+#[test]
+fn test_fill_gaps_from_an_earlier_mount() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    for (name, size) in [("1", 9), ("2", 5000), ("3", 9), ("4", 3_000_000), ("5", 9)] {
+        fs::write(source_dir.path().join(name), "secret".repeat(size / 6 + 1))?;
+    }
+    let args = ["--format=pax", "--pax-option=comment=kept", "."];
+    let mounted = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
+    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+    for name in ["2", "4"] {
+        fs::remove_file(mounted.mount_path.join(name))?;
+    }
+    let archive = fs::read(mounted.remount()?.archive_path)?;
+    let mounted = TestSetup::writable(&archive)?;
+
+    let long_name = "long".repeat(50);
+    let sizes = [100, 2_000_000, 4000, 400_000, 0, 500_000];
+    for (number, size) in sizes.into_iter().enumerate() {
+        let path = mounted.mount_path.join(format!("{long_name}{number}"));
+        fs::write(path, number.to_string().repeat(size))?;
+    }
+
+    let expected = describe(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    let archive_after = fs::read(&mounted.archive_path)?;
+    assert_eq!(archive_after.len(), archive.len());
+    let comment = b"comment=kept";
+    let has_comment = |archive: &[u8]| archive.windows(comment.len()).any(|text| text == comment);
+    assert!(has_comment(&archive_after), "a comment is gone");
+    assert_eq!(describe(&mounted.mount_path)?, expected);
+    assert_eq!(describe(mounted.extract()?.path())?, expected);
+    Ok(())
+}
+
+#[test]
 fn test_delete_everything_added() -> io::Result<()> {
     let archive = padded_archive()?;
     let mounted = TestSetup::writable(&archive)?;

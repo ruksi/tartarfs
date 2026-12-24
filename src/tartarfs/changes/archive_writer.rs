@@ -1,5 +1,6 @@
 use super::entry::{encode_comment, encode_label, BLOCK_SIZE, MAX_COMMENT_SIZE};
 use super::entry_writer::EntryWriter;
+use super::gaps::Gaps;
 use crate::tartarfs::index::Location;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -23,7 +24,8 @@ pub struct ArchiveWriter {
     end: u64,
     outdated: Ranges, // entries that nothing needs, but that are still there
     outdated_links: Ranges,
-    comments: Ranges,
+    comments: Ranges, // that others have written
+    blanks: Ranges,   // comments that erased entries have become
 }
 
 impl ArchiveWriter {
@@ -33,13 +35,22 @@ impl ArchiveWriter {
         comments: impl Iterator<Item = Range<u64>>,
     ) -> io::Result<Self> {
         refuse_data_after_end(&archive_file, end)?;
+        let mut blanks = Ranges::new();
+        let mut others = Ranges::new();
+        for comment in comments {
+            match is_blank(&archive_file, &comment)? {
+                true => blanks.insert(comment.start, comment.end),
+                false => others.insert(comment.start, comment.end),
+            };
+        }
         let is_new = archive_file.metadata()?.len() == 0;
         let archive = ArchiveWriter {
             archive_file,
             end,
             outdated: Ranges::new(),
             outdated_links: Ranges::new(),
-            comments: comments.map(|range| (range.start, range.end)).collect(),
+            comments: others,
+            blanks,
         };
         if is_new {
             archive.cut(end)?;
@@ -80,6 +91,67 @@ impl ArchiveWriter {
         Ok(())
     }
 
+    pub fn gaps(&self) -> Gaps {
+        let ranges = join_adjacent(self.blanks.iter());
+        Gaps::new(ranges.into_iter().map(|(start, end)| start..end))
+    }
+
+    /// Write entries to places in the gaps, which have to be in order. Those that are next to each
+    /// other are added together or not at all.
+    pub fn fill<T>(
+        &mut self,
+        entries: &[(Range<u64>, T)],
+        write_entry: impl FnMut(&T, &mut EntryWriter) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let result = self.try_fill(entries, write_entry);
+        if result.is_err() {
+            // erases them, but the archive is valid even without this
+            let _ = self.discard(Vec::new());
+        }
+        result
+    }
+
+    fn try_fill<T>(
+        &mut self,
+        entries: &[(Range<u64>, T)],
+        mut write_entry: impl FnMut(&T, &mut EntryWriter) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let groups: Vec<_> = entries
+            .chunk_by(|(place, _), (next, _)| place.end == next.start)
+            .collect();
+        let mut filled = Ranges::new();
+        for group in &groups {
+            let (start, end) = (group[0].0.start, group[group.len() - 1].0.end);
+            let blanks = self.blanks.extract_if(start..end, |_, _| true);
+            filled.extend(blanks.last().map(|(_, end)| (start, end)));
+        }
+        self.outdated.extend(&filled); // until it's done
+        self.write_labels(&filled)?; // comments have to be valid text
+
+        let mut first_blocks = Vec::with_capacity(filled.len());
+        let mut rests = Ranges::new();
+        for (group, (start, end)) in groups.iter().zip(&filled) {
+            let mut writer = EntryWriter::new(&self.archive_file, *start);
+            for (place, entry) in *group {
+                write_entry(entry, &mut writer)?;
+                assert_eq!(writer.position(), place.end, "the size is wrong");
+            }
+            let rest = writer.position()..*end;
+            if !rest.is_empty() {
+                // the end of the comment that was there is right for this one
+                writer.write_all(&encode_comment(rest.end - rest.start)?)?;
+                rests.insert(rest.start, rest.end);
+            }
+            writer.flush()?;
+            first_blocks.push((*start, writer.first_block().to_vec()));
+        }
+        self.write_first_blocks(first_blocks)?;
+
+        self.outdated.retain(|start, _| !filled.contains_key(start));
+        self.blanks.extend(rests);
+        Ok(())
+    }
+
     /// Change a header that differs in one block at most, as only that is safe to do in place.
     /// Return whether the archive has the new header now.
     pub fn replace_header(&self, entry: &Location, header: &[u8]) -> io::Result<bool> {
@@ -117,8 +189,10 @@ impl ArchiveWriter {
 
         // Python can't read an archive that has a comment last, so remove those too
         let mut end = self.end;
-        while let Some(start) =
-            start_of_last(&self.outdated, end).or_else(|| start_of_last(&self.comments, end))
+        let unneeded = [&self.outdated, &self.blanks, &self.comments];
+        while let Some(start) = unneeded
+            .iter()
+            .find_map(|ranges| start_of_last(ranges, end))
         {
             end = start;
         }
@@ -135,7 +209,10 @@ impl ArchiveWriter {
         self.outdated.clear();
         self.outdated_links.clear();
         self.comments.split_off(&end);
-        self.comments.extend(joined);
+        self.blanks.split_off(&end);
+        let blanks = joined.iter().flat_map(|(start, end)| pieces(*start..*end));
+        self.blanks
+            .extend(blanks.map(|piece| (piece.start, piece.end)));
         Ok(())
     }
 
@@ -147,8 +224,7 @@ impl ArchiveWriter {
         let mut first_blocks = Vec::with_capacity(ranges.len());
         for (first_start, range_end) in ranges {
             self.erase(first_start + BLOCK_SIZE as u64..*range_end)?;
-            for start in (*first_start..*range_end).step_by(MAX_COMMENT_SIZE as usize) {
-                let end = (start + MAX_COMMENT_SIZE).min(*range_end);
+            for Range { start, end } in pieces(*first_start..*range_end) {
                 let comment = encode_comment(end - start)?;
                 let (header, text) = comment.split_at(BLOCK_SIZE);
                 if !text.is_empty() {
@@ -162,8 +238,12 @@ impl ArchiveWriter {
                 }
             }
         }
-        self.archive_file.sync_data()?;
+        self.write_first_blocks(first_blocks)
+    }
 
+    /// Show what has been written, which has to be on the disk before.
+    fn write_first_blocks(&self, first_blocks: Vec<(u64, Vec<u8>)>) -> io::Result<()> {
+        self.archive_file.sync_data()?;
         for (start, block) in first_blocks {
             self.archive_file.write_all_at(&block, start)?;
         }
@@ -214,6 +294,24 @@ impl ArchiveWriter {
         self.archive_file.set_len(end + END_MARKER.len() as u64)?;
         self.archive_file.sync_data()
     }
+}
+
+/// The comments that it takes to cover a range.
+fn pieces(range: Range<u64>) -> impl Iterator<Item = Range<u64>> {
+    let starts = range.clone().step_by(MAX_COMMENT_SIZE as usize);
+    starts.map(move |start| start..range.end.min(start + MAX_COMMENT_SIZE))
+}
+
+/// Whether a comment is one that an erased entry has become.
+fn is_blank(archive_file: &File, comment: &Range<u64>) -> io::Result<bool> {
+    let size = comment.end - comment.start;
+    let mut expected = encode_comment(size)?;
+    if size > expected.len() as u64 {
+        expected.push(0);
+    }
+    let mut start = vec![0; expected.len()];
+    archive_file.read_exact_at(&mut start, comment.start)?;
+    Ok(start == expected)
 }
 
 fn start_of_last(ranges: &Ranges, end: u64) -> Option<u64> {

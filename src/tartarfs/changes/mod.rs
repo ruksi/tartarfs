@@ -4,6 +4,7 @@ mod directories;
 mod entry;
 mod entry_writer;
 mod files;
+mod gaps;
 mod listing;
 mod moves;
 mod original;
