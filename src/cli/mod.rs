@@ -5,6 +5,7 @@ pub use args::Args;
 use args::{Mount, Place};
 use fuser::{Session, SessionUnmounter};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZero;
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
@@ -41,8 +42,7 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<bool> {
         check_archives(mounts)?;
     }
     let backlog = args.write.then(Arc::<Backlog>::default);
-    let opened = mounts.iter().map(|mount| open(mount, backlog.clone()));
-    let mut opened = opened.collect::<io::Result<Vec<_>>>()?;
+    let mut opened = open_all(mounts, backlog.as_ref())?;
     if args.skip_root {
         let whole = opened.iter_mut().filter(|(place, _)| place.is_whole());
         whole.for_each(|(_, filesystem)| filesystem.skip_top_directory());
@@ -195,6 +195,29 @@ fn resolve(path: &Path) -> PathBuf {
         (Err(_), Some(parent), Some(name)) => resolve(parent).join(name),
         (Err(_), ..) => path.to_owned(),
     }
+}
+
+/// Open archives at the same time, as each of them has to be read from start to end.
+fn open_all<'a>(
+    mounts: &'a [Mount],
+    backlog: Option<&Arc<Backlog>>,
+) -> io::Result<Vec<(&'a Place, TartarFS)>> {
+    let threads = thread::available_parallelism().map_or(1, NonZero::get);
+    let open_some = |mounts: &'a [Mount]| {
+        let opened = mounts.iter().map(|mount| open(mount, backlog.cloned()));
+        opened.collect::<io::Result<Vec<_>>>()
+    };
+    let opened = thread::scope(|scope| {
+        let parts = mounts.chunks(mounts.len().div_ceil(threads));
+        let parts: Vec<_> = parts
+            .map(|part| scope.spawn(move || open_some(part)))
+            .collect();
+        let results = parts.into_iter().map(|part| part.join());
+        results
+            .map(|result| result.expect("opening never panics"))
+            .collect::<io::Result<Vec<_>>>()
+    })?;
+    Ok(opened.into_iter().flatten().collect())
 }
 
 fn open(mount: &Mount, backlog: Option<Arc<Backlog>>) -> io::Result<(&Place, TartarFS)> {
