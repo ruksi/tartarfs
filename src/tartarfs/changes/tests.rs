@@ -147,6 +147,19 @@ fn test_add_files() -> io::Result<()> {
     assert_same(mounted.extract()?.path(), "when extracted")?;
     mounted.assert_is_file("script.sh", Some(0o750), Some(""));
     mounted.assert_is_file("original/note.txt", None, Some("hello"));
+
+    for entry in Archive::new(fs::File::open(&mounted.archive_path)?).entries()? {
+        let entry = entry?;
+        if files
+            .iter()
+            .any(|(path, _)| entry.path_bytes() == path.as_bytes())
+        {
+            let entry_type = entry.header().as_old().linkflag;
+            let reason =
+                "Python takes others for directories if a slash is where a long path is cut";
+            assert_eq!(entry_type, [b'0'], "{reason}");
+        }
+    }
     Ok(())
 }
 

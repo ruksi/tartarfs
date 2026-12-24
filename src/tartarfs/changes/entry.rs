@@ -53,6 +53,7 @@ pub fn encode_other_version(entry: &mut Entry<impl Read>, content_size: u64) -> 
         EntryType::Regular | EntryType::GNUSparse | EntryType::Symlink | EntryType::Link
             if !path.ends_with(b"/") =>
         {
+            header.set_entry_type(EntryType::Regular);
             header.set_mode(PLACEHOLDER_MODE);
             header.set_uid(0);
             header.set_gid(0);
@@ -242,7 +243,10 @@ pub fn encode_header(
                 path.push(b'/');
             }
         }
-        Content::File { size, .. } => header.set_size(*size),
+        Content::File { size, .. } => {
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(*size);
+        }
         Content::SparseFile { .. } => {}
         Content::Symlink { target } => {
             header.set_entry_type(EntryType::Symlink);
