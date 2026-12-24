@@ -15,6 +15,8 @@ use tar::Header;
 pub struct Unsaved {
     pub inode: Inode,
     pub version: u64,
+    pub names_version: u64,
+    pub content_version: u64,
     pub path: PathBuf,
     pub entry: Option<Location>, // the version that the archive has
     links: Vec<HardLink>,
@@ -47,6 +49,8 @@ impl State {
         Some(Unsaved {
             inode,
             version: item.version,
+            names_version: item.names_version,
+            content_version: item.content_version,
             path: self.path(inode)?,
             entry: item.entry.clone(),
             links: links.collect::<Option<_>>()?,

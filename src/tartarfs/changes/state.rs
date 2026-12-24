@@ -22,6 +22,7 @@ pub struct State {
     pub last_listing: u64,
     pub unsaved: BTreeSet<Inode>,
     pub moved: HashSet<Inode>, // the archive has them at a path that others can take
+    pub detached: HashSet<Inode>, // the archive has something else over them
     pub deleted: Vec<Location>, // entries that the archive still has
     pub uncovered: Vec<Location>, // older ones that would show without the deleted ones
     pub requested: Option<Urgency>,
@@ -39,6 +40,8 @@ pub struct Item {
     pub hidden: Vec<Location>,   // older versions, which only the newest one keeps out of sight
     pub replaced: Vec<Location>, // deleted entries that the archive needs until it has this one
     pub version: u64,
+    pub names_version: u64,
+    pub content_version: u64,
 }
 
 pub struct Name {
@@ -144,6 +147,7 @@ impl State {
                     Some(position) => item.replaced.extend(item.names[position].link.take()),
                 }
                 let hidden = mem::take(&mut item.hidden);
+                item.names_version += 1;
                 self.uncovered.extend(hidden);
                 self.moved.insert(inode);
             }
@@ -165,6 +169,7 @@ impl State {
                 name: name.to_owned(),
                 link: None,
             });
+            item.names_version += 1;
             item.attributes.links += 1;
             item.attributes.mark_status_changed();
             self.set_child(parent, name, inode);
@@ -221,6 +226,7 @@ impl State {
                 item.mark_content_moved();
             }
             let link = item.names.remove(position).link;
+            item.names_version += 1;
             item.attributes.links -= 1;
             item.attributes.mark_status_changed();
             let hidden = mem::take(&mut item.hidden);
@@ -276,8 +282,11 @@ impl State {
         if let Some(item) = self.items.remove(&inode) {
             self.original.delete(inode);
             self.moved.remove(&inode);
-            self.deleted.extend(item.entry);
-            self.deleted.extend(item.replaced);
+            let entries = item.replaced.into_iter().chain(item.entry);
+            match self.detached.remove(&inode) {
+                true => self.uncovered.extend(entries),
+                false => self.deleted.extend(entries),
+            }
         }
     }
 }
@@ -293,6 +302,8 @@ impl Item {
             hidden: Vec::new(),
             replaced: Vec::new(),
             version: 0,
+            names_version: 0,
+            content_version: 0,
         }
     }
 
@@ -309,9 +320,13 @@ impl Item {
     /// Note that the content is at another path than where the archive has it.
     fn mark_content_moved(&mut self) {
         self.detach_links();
+        self.needs_new_entry |= self.is_before_replaced();
+    }
+
+    /// Whether the entry would be hidden by one that comes later, if it had the same path.
+    pub fn is_before_replaced(&self) -> bool {
         let last_replaced = self.replaced.iter().map(|entry| entry.start).max();
-        // it would be hidden by an entry that comes later
-        self.needs_new_entry |= last_replaced > self.entry.as_ref().map(|entry| entry.start);
+        last_replaced > self.entry.as_ref().map(|entry| entry.start)
     }
 
     /// Note that the hard links that the archive has don't point to where the content will be.

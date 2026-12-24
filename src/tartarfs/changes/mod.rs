@@ -74,6 +74,7 @@ impl Changes {
                 last_listing: 0,
                 unsaved: BTreeSet::new(),
                 moved: HashSet::new(),
+                detached: HashSet::new(),
                 deleted: index.half_erased().to_vec(),
                 uncovered: Vec::new(),
                 requested: None,

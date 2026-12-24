@@ -77,6 +77,7 @@ impl Changes {
     }
 
     fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
+        self.save_detached(tail)?;
         let (mut batch, uncovered, deleted) = self.take_batch(round);
         debug!("Saving {} items", batch.len());
         if let Err(e) = tail.discard(uncovered) {
@@ -86,6 +87,24 @@ impl Changes {
         // deleted entries come later than some that take over their path now, and would hide them
         tail.discard(deleted)?;
         self.replace_headers(tail, &mut batch)?;
+        self.append(tail, &batch)
+    }
+
+    /// Save the original files that have something else over them, before it can be deleted.
+    fn save_detached(&self, tail: &mut Tail) -> io::Result<()> {
+        let mut state = self.state_mut();
+        let detached = state.detached.iter();
+        let batch: Vec<_> = detached
+            .filter(|inode| !state.is_open_for_writing(**inode))
+            .filter_map(|inode| state.unsaved(*inode))
+            .collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+        // some can be hard links to them
+        let uncovered = mem::take(&mut state.uncovered);
+        drop(state);
+        tail.discard(uncovered)?;
         self.append(tail, &batch)
     }
 
@@ -200,16 +219,18 @@ impl State {
         self.written >= MOST_UNSAVED
     }
 
-    /// Note what the archive has of an item now, unless it has changed since. Return the entries
-    /// that nothing needs anymore.
+    /// Note what the archive has of an item now. Return the entries that nothing needs anymore.
+    ///
+    /// The new entries stay even if the item has changed again, as the archive can already have
+    /// something else at the path of the older ones.
     fn mark_saved(&mut self, saved: &Unsaved, written: Written) -> Vec<Location> {
-        let item = self.items.get_mut(&saved.inode);
-        let Some(item) = item.filter(|item| item.version == saved.version) else {
-            let links = written.links.into_iter().flatten();
-            return written.content.into_iter().chain(links).collect();
+        let mut links = written.links;
+        let Some(item) = self.items.get_mut(&saved.inode) else {
+            let links = links.into_iter().flatten();
+            return links.chain(written.content).collect();
         };
-
-        let mut outdated = mem::take(&mut item.replaced);
+        let has_new_entry = written.content.is_some();
+        let mut older = Vec::new();
         if let Some(entry) = written.content {
             match (&mut item.attributes.content, &saved.entry) {
                 (Content::File { offset, .. }, _) => *offset = entry.content,
@@ -222,17 +243,38 @@ impl State {
                 }
                 _ => {}
             }
-            outdated.append(&mut item.hidden);
-            outdated.extend(item.entry.replace(entry));
+            older.extend(item.entry.replace(entry));
+            older.extend(item.names.iter_mut().filter_map(|name| name.link.take()));
         }
-        let links = item.names.iter_mut().skip(1).zip(written.links);
-        outdated.extend(links.filter_map(|(name, link)| name.link.replace(link?)));
+        if item.content_version == saved.content_version {
+            item.staged = None;
+        }
 
-        item.staged = None;
+        if item.names_version != saved.names_version {
+            let has_links = links.iter().any(|link| link.is_some());
+            let has_links = has_links || older.iter().any(|entry| entry.is_hard_link);
+            item.replaced.extend(older);
+            item.replaced.extend(links.into_iter().flatten());
+            if has_new_entry || has_links {
+                item.needs_new_entry = has_links || item.is_before_replaced();
+            }
+            self.moved.insert(saved.inode);
+            return Vec::new();
+        }
+        for (name, link) in item.names.iter_mut().skip(1).zip(&mut links) {
+            name.link = link.take().or(name.link.take());
+        }
+        if has_new_entry {
+            older.append(&mut item.hidden);
+        }
+        older.append(&mut item.replaced);
         item.needs_new_entry = false;
-        self.unsaved.remove(&saved.inode);
         self.moved.remove(&saved.inode);
-        outdated
+        self.detached.remove(&saved.inode);
+        if item.version == saved.version {
+            self.unsaved.remove(&saved.inode);
+        }
+        older
     }
 
     /// Forget the files that are deleted but still open.

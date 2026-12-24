@@ -126,6 +126,7 @@ impl Changes {
                 item.attributes.content
         {
             item.attributes.mark_written(edit.new_size(size));
+            item.content_version += 1;
         }
         if let Edit::Write { data, .. } = edit {
             state.written += data.len() as u64;

@@ -105,6 +105,7 @@ impl State {
             if let Some(item) = self.item_mut(inode) {
                 item.detach_links();
                 self.moved.insert(inode);
+                self.detached.insert(inode);
                 self.mark_changed(inode);
             }
         }
