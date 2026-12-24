@@ -42,8 +42,9 @@ already had. Changes are saved to the tar file as you go.
 - After unmounting, wait for the process to exit, as it saves the last changes before that.
 - If the process is killed, you can lose changes from the last few seconds and changes to files that were still open.
   The tar file stays readable, and everything that a program has synced with `fsync` is there.
-- Editing any part of a file saves the whole file again and leaves a gap where it was. Gaps take no disk space on most
-  filesystems, but they count in the size of the tar file, and copying or uploading it can fill them with zeros.
-  Files that change all the time, like databases, work but are slow and make the tar file grow a lot.
+- Editing any part of a file saves the whole file again before erasing the old version. Files that change all the time,
+  like databases, work but are slow.
+- Erasing something leaves a gap in the tar file, which later changes fill. The tar file only shrinks if the gap is at
+  its end. Gaps take no disk space on most filesystems, but copying or uploading the tar file can fill them with zeros.
 - Extended attributes that the tar file has for a file, like ACLs, are lost when you change the file.
 - Pipes and devices can't be added.
