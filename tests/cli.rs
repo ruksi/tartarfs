@@ -253,8 +253,8 @@ fn test_saves_open_files_when_interrupted() -> io::Result<()> {
 fn test_several_archives() -> io::Result<()> {
     let archive = archive_with_file(b"hello")?;
     let archives = [("alpha.tar", &archive[..]), ("beta.tar", &archive)];
-    let args = ["--write", "--into", "data", "alpha.tar", "beta.tar"];
-    let mounts = ["data/alpha", "data/beta"];
+    let args = ["--write", "--into", "data", "alpha.tar", "beta.tar=../b"];
+    let mounts = ["data/alpha", "b"];
     let stops: [(&str, fn(&Cli) -> io::Result<()>); 2] = [
         ("interrupted", |cli| cli.signal(libc::SIGINT)),
         ("unmounted", |cli| cli.unmount(&cli.mount_paths[0])),
@@ -283,6 +283,9 @@ fn test_conflicting_archives_are_refused() -> io::Result<()> {
     for args in [
         &["alpha.tar", "beta.tar"][..],
         &["alpha.tar", "./alpha.tar"],
+        &["alpha.tar", "alpha.tar=alpha/inside"],
+        &["alpha.tar", "alpha.tar="],
+        &["--write", "alpha.tar", "alpha.tar=b"],
     ] {
         let args = [&["--into", "data"], args].concat();
         let mut cli = Cli::start_command(&args, &["data/alpha"], &archives, |command| command)?;

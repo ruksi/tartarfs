@@ -46,7 +46,12 @@ Mounting several tar files:
 ```bash
 # mounts them at data/alpha, data/beta and data/gamma
 cargo run -- --into data alpha.tar beta.tar gamma.tar
+
+# mounts them at data/alpha, data/b and /mnt/gamma
+cargo run -- --into data alpha.tar beta.tar=b gamma.tar=/mnt/gamma
 ```
+
+After `=`, write `$HOME` instead of `~`, which the shell wouldn't replace there.
 
 They are mounted by one process. Ctrl+C unmounts all of them, and unmounting one leaves the others. If one of them can't
 be read, none are mounted.

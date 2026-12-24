@@ -153,7 +153,7 @@ fn check_for_conflicts(mounts: &[Mount], is_writable: bool) -> io::Result<()> {
                 let (one, another) = (other.target.display(), mount.target.display());
                 return Err(io::Error::other(match target == *other_target {
                     true => format!(
-                        "cannot mount both {} and {} at {another}",
+                        "cannot mount both {} and {} at {another}, name one like {1}=NAME",
                         other.archive.display(),
                         mount.archive.display()
                     ),
