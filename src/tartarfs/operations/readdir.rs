@@ -17,9 +17,9 @@ impl TartarFS {
     ) {
         debug!("readdir(inode={}, offset={})", inode_number, offset);
         let directory = Inode(inode_number);
-        let additions = self.additions.as_ref();
+        let changes = self.changes.as_ref();
         let children = self.index.children(directory);
-        if children.is_none() && !additions.is_some_and(|a| a.is_directory(directory)) {
+        if children.is_none() && !changes.is_some_and(|a| a.is_directory(directory)) {
             return reply.error(Errno::ENOENT);
         }
 
@@ -46,9 +46,9 @@ impl TartarFS {
         }
 
         // positions would change when items are deleted halfway through the listing
-        if let Some(additions) = additions {
+        if let Some(changes) = changes {
             let last_listed = Inode(offset.saturating_sub(first_added));
-            additions.list_after(directory, last_listed, |inode, file_type, name| {
+            changes.list_after(directory, last_listed, |inode, file_type, name| {
                 reply.add(INodeNo(inode.0), first_added + inode.0, file_type, name)
             });
         }

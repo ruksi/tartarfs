@@ -1,4 +1,4 @@
-use super::additions::Changes;
+use super::changes::NewAttributes;
 use crate::inode::Inode;
 use fuser::{FileAttr, FileType, INodeNo, Owner};
 use indexmap::IndexMap;
@@ -125,21 +125,19 @@ impl ArchiveItem {
         })
     }
 
-    pub fn is_changed_by(&self, changes: &Changes) -> bool {
-        let mtime = changes.mtime.map(in_whole_seconds);
-        changes
-            .mode
-            .is_some_and(|mode| permissions(mode) != self.mode)
-            || changes.uid.is_some_and(|uid| uid != self.uid)
-            || changes.gid.is_some_and(|gid| gid != self.gid)
+    pub fn is_changed_by(&self, new: &NewAttributes) -> bool {
+        let mtime = new.mtime.map(in_whole_seconds);
+        new.mode.is_some_and(|mode| permissions(mode) != self.mode)
+            || new.uid.is_some_and(|uid| uid != self.uid)
+            || new.gid.is_some_and(|gid| gid != self.gid)
             || mtime.is_some_and(|mtime| mtime != self.mtime)
     }
 
-    pub fn apply(&mut self, changes: &Changes) {
-        self.mode = changes.mode.map_or(self.mode, permissions);
-        self.uid = changes.uid.unwrap_or(self.uid);
-        self.gid = changes.gid.unwrap_or(self.gid);
-        self.mtime = changes.mtime.map_or(self.mtime, in_whole_seconds);
+    pub fn apply(&mut self, new: &NewAttributes) {
+        self.mode = new.mode.map_or(self.mode, permissions);
+        self.uid = new.uid.unwrap_or(self.uid);
+        self.gid = new.gid.unwrap_or(self.gid);
+        self.mtime = new.mtime.map_or(self.mtime, in_whole_seconds);
         self.ctime = in_whole_seconds(SystemTime::now());
     }
 

@@ -1,5 +1,5 @@
 use crate::inode::Inode;
-use crate::tartarfs::additions::Changes;
+use crate::tartarfs::changes::NewAttributes;
 use crate::tartarfs::TIME_TO_LIVE;
 use crate::TartarFS;
 use fuser::{Errno, ReplyAttr, Request};
@@ -11,21 +11,21 @@ impl TartarFS {
         req: &Request,
         inode_number: u64,
         size: Option<u64>,
-        changes: Changes,
+        new: NewAttributes,
         reply: ReplyAttr,
     ) {
         debug!("setattr(inode={})", inode_number);
         let inode = Inode(inode_number);
-        let changed = self.additions().and_then(|additions| {
+        let changed = self.changes().and_then(|changes| {
             // `cp` tries this, and couldn't go on with a file that belongs to somebody else
             let owner = self.attributes(inode).map(|attributes| attributes.uid);
-            if req.uid() != Some(0) && changes.uid.is_some() && changes.uid != owner {
+            if req.uid() != Some(0) && new.uid.is_some() && new.uid != owner {
                 return Err(Errno::EPERM);
             }
             if let Some(size) = size {
-                additions.resize(inode, size)?;
+                changes.resize(inode, size)?;
             }
-            additions.change(inode, &changes)?;
+            changes.change(inode, &new)?;
             self.attributes(inode).ok_or(Errno::ENOENT)
         });
         match changed {

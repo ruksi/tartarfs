@@ -11,7 +11,7 @@ mod writer;
 use super::index::Index;
 use super::item::{ArchiveItem, Content};
 use crate::inode::Inode;
-pub use attributes::Changes;
+pub use attributes::NewAttributes;
 use content::Staged;
 use fuser::{Errno, FileAttr, FileType};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -37,7 +37,7 @@ const NOT_POISONED: &str = "nothing panics while holding it";
 
 /// Items added while mounted. They are kept apart from the index, which never changes, and saved
 /// to the archive by a thread of their own.
-pub struct Additions {
+pub struct Changes {
     archive_file: Arc<File>,
     index: Arc<Index>,
     staging_directory: PathBuf,
@@ -84,7 +84,7 @@ struct AddedChildren {
     names: BTreeMap<Inode, OsString>,
 }
 
-impl Additions {
+impl Changes {
     /// Large files are staged in the directory, which should be on the disk of the archive.
     pub fn new(
         archive_file: Arc<File>,
@@ -93,7 +93,7 @@ impl Additions {
     ) -> io::Result<Arc<Self>> {
         let tail = Tail::new(Arc::clone(&archive_file), index.end())?;
         let (requests, received) = mpsc::channel();
-        let additions = Arc::new(Additions {
+        let changes = Arc::new(Changes {
             archive_file,
             staging_directory,
             directory_paths: index.directory_paths(),
@@ -113,10 +113,10 @@ impl Additions {
             writer: Mutex::new(None),
             result: OnceLock::new(),
         });
-        let writer = Arc::clone(&additions);
+        let writer = Arc::clone(&changes);
         let thread = thread::spawn(move || writer.save_until_finished(tail, received));
-        *additions.writer.lock().expect(NOT_POISONED) = Some(thread);
-        Ok(additions)
+        *changes.writer.lock().expect(NOT_POISONED) = Some(thread);
+        Ok(changes)
     }
 
     /// Save everything that isn't in the archive yet, and refuse any more changes.

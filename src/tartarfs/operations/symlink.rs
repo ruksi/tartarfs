@@ -21,8 +21,8 @@ impl TartarFS {
         let target = target.as_os_str().to_owned();
         let link = ArchiveItem::new(Content::Symlink { target }, 0o777, owner);
         let added = self
-            .additions()
-            .and_then(|additions| additions.add(Inode(parent_inode_number), name, link));
+            .changes()
+            .and_then(|changes| changes.add(Inode(parent_inode_number), name, link));
         match added {
             Ok(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),
             Err(e) => reply.error(e),

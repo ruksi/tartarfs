@@ -19,8 +19,8 @@ impl TartarFS {
         debug!("mkdir(parent={}, name={:?})", parent_inode_number, name);
         let directory = ArchiveItem::new(Content::Directory(Children::new()), mode, owner);
         let added = self
-            .additions()
-            .and_then(|additions| additions.add(Inode(parent_inode_number), name, directory));
+            .changes()
+            .and_then(|changes| changes.add(Inode(parent_inode_number), name, directory));
         match added {
             Ok(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),
             Err(e) => reply.error(e),

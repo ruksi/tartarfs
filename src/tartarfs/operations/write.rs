@@ -16,9 +16,9 @@ impl TartarFS {
             Ok(()) => reply.written(size),
             Err(e) => reply.error(e),
         };
-        match self.additions() {
-            Ok(additions) => {
-                additions.write_and_reply(Inode(inode_number), offset, data, reply);
+        match self.changes() {
+            Ok(changes) => {
+                changes.write_and_reply(Inode(inode_number), offset, data, reply);
             }
             Err(e) => reply(Err(e)),
         }

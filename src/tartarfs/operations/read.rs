@@ -23,8 +23,8 @@ impl TartarFS {
         let range = offset..offset + u64::from(size);
         let Some(item) = self.index.get(Inode(inode_number)) else {
             let added = self
-                .additions()
-                .and_then(|additions| additions.read(Inode(inode_number), range));
+                .changes()
+                .and_then(|changes| changes.read(Inode(inode_number), range));
             return match added {
                 Ok(data) => reply.data(&data),
                 Err(e) => reply.error(e),

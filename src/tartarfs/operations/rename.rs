@@ -20,8 +20,8 @@ impl TartarFS {
         if !is_replacing && flags != RenameFlags::RENAME_NOREPLACE {
             return reply.error(Errno::EINVAL);
         }
-        let renamed = self.additions().and_then(|additions| {
-            additions.rename(
+        let renamed = self.changes().and_then(|changes| {
+            changes.rename(
                 (Inode(parent_inode_number), name),
                 (Inode(new_parent_inode_number), new_name),
                 is_replacing,

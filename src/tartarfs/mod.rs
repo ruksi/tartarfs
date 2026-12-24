@@ -1,11 +1,11 @@
-mod additions;
+mod changes;
 mod index;
 mod item;
 mod operations;
 mod skipping_reader;
 
 use crate::inode::Inode;
-use additions::{Additions, Changes};
+use changes::{Changes, NewAttributes};
 use fuser::{
     AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, LockOwner,
     MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
@@ -30,7 +30,7 @@ const THREADS: usize = 4;
 pub struct TartarFS {
     archive_file: Arc<File>,
     index: Arc<Index>,
-    additions: Option<Arc<Additions>>,
+    changes: Option<Arc<Changes>>,
 }
 
 impl TartarFS {
@@ -52,7 +52,7 @@ impl TartarFS {
         let archive_path = archive_path.as_ref().canonicalize()?;
         let directory = archive_path.parent().unwrap_or(Path::new("/"));
         let mut filesystem = Self::from_file(archive_file)?;
-        filesystem.additions = Some(Additions::new(
+        filesystem.changes = Some(Changes::new(
             Arc::clone(&filesystem.archive_file),
             Arc::clone(&filesystem.index),
             directory.to_owned(),
@@ -66,32 +66,31 @@ impl TartarFS {
         Ok(TartarFS {
             archive_file: Arc::new(archive_file),
             index: Arc::new(index),
-            additions: None,
+            changes: None,
         })
     }
 
-    /// Get what saves the additions, which has to be finished after unmounting.
+    /// Get what saves the changes, which has to be finished after unmounting.
     pub(crate) fn saver(&self) -> impl Fn() -> io::Result<()> + Send + Sync + 'static {
-        let additions = self.additions.clone();
-        move || {
-            additions
-                .as_ref()
-                .map_or(Ok(()), |additions| additions.finish())
-        }
+        let changes = self.changes.clone();
+        move || changes.as_ref().map_or(Ok(()), |changes| changes.finish())
     }
 
-    fn additions(&self) -> Result<&Additions, Errno> {
-        self.additions.as_deref().ok_or(Errno::EROFS)
+    fn changes(&self) -> Result<&Changes, Errno> {
+        self.changes.as_deref().ok_or(Errno::EROFS)
     }
 
     fn child(&self, parent: Inode, name: &OsStr) -> Option<Inode> {
         self.index
             .child(parent, name)
-            .or_else(|| self.additions.as_ref()?.child(parent, name))
+            .or_else(|| self.changes.as_ref()?.child(parent, name))
     }
 
     fn attributes(&self, inode: Inode) -> Option<FileAttr> {
-        let added = self.additions.as_ref().and_then(|a| a.attributes(inode));
+        let added = self
+            .changes
+            .as_ref()
+            .and_then(|changes| changes.attributes(inode));
         added.or_else(|| Some(self.index.get(inode)?.get_file_attributes(inode)))
     }
 
@@ -99,7 +98,7 @@ impl TartarFS {
         let mut config = Config::default();
         config.mount_options = vec![
             MountOption::FSName("tartarfs".into()),
-            match self.additions {
+            match self.changes {
                 Some(_) => MountOption::RW,
                 None => MountOption::RO,
             },
@@ -124,7 +123,7 @@ impl Filesystem for TartarFS {
             TimeOrNow::SpecificTime(time) => time,
             TimeOrNow::Now => SystemTime::now(),
         });
-        self.setattr_impl(req, ino.0, size, Changes { mode, uid, gid, mtime }, reply);
+        self.setattr_impl(req, ino.0, size, NewAttributes { mode, uid, gid, mtime }, reply);
     }
 
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {

@@ -15,8 +15,8 @@ impl TartarFS {
     ) {
         debug!("unlink(parent={}, name={:?})", parent_inode_number, name);
         let removed = self
-            .additions()
-            .and_then(|additions| additions.remove(Inode(parent_inode_number), name));
+            .changes()
+            .and_then(|changes| changes.remove(Inode(parent_inode_number), name));
         match removed {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),

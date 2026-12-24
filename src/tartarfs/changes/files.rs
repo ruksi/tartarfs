@@ -1,5 +1,5 @@
 use super::content::{Source, Staged, MEMORY_LIMIT};
-use super::{Additions, Item, State};
+use super::{Changes, Item, State};
 use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
 use fuser::{Errno, FileAttr};
@@ -10,7 +10,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use tracing::error;
 
-impl Additions {
+impl Changes {
     /// Add an empty file that is open for writing.
     pub fn create(
         &self,

@@ -1,7 +1,7 @@
 use super::content::Source;
 use super::entry::encode_header;
 use super::tail::Tail;
-use super::{Additions, Item, Place, State};
+use super::{Changes, Item, Place, State};
 use crate::inode::Inode;
 use crate::tartarfs::item::Content;
 use fuser::Errno;
@@ -55,7 +55,7 @@ struct Unsaved {
     content: Option<Source>,        // only files have one
 }
 
-impl Additions {
+impl Changes {
     pub(super) fn save_until_finished(
         &self,
         mut tail: Tail,

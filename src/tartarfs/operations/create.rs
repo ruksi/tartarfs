@@ -19,8 +19,8 @@ impl TartarFS {
         debug!("create(parent={}, name={:?})", parent_inode_number, name);
         let file = ArchiveItem::new(Content::File { size: 0, offset: 0 }, mode, owner);
         let created = self
-            .additions()
-            .and_then(|additions| additions.create(Inode(parent_inode_number), name, file));
+            .changes()
+            .and_then(|changes| changes.create(Inode(parent_inode_number), name, file));
         match created {
             Ok(attributes) => reply.created(
                 &TIME_TO_LIVE,
