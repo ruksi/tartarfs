@@ -313,6 +313,26 @@ fn test_grow_in_place() -> io::Result<()> {
         assert_eq!(size, size_before + growth, "after {name}");
     }
 
+    write_synced(path("mostly new"), "")?;
+    let start_of_new = || -> io::Result<Option<u64>> {
+        let mut start = None;
+        for entry in Archive::new(fs::File::open(&mounted.archive_path)?).entries()? {
+            let entry = entry?;
+            if entry.path()? == Path::new("mostly new") {
+                start = Some(entry.raw_header_position()); // the last one is what counts
+            }
+        }
+        Ok(start)
+    };
+    let start = start_of_new()?;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(path("mostly new"))?;
+    file.write_all(&large.as_bytes()[..1_200_000])?;
+    file.sync_all()?;
+    assert_ne!(start_of_new()?, start, "a kill could have damaged the file");
+    drop(file);
+
     fs::remove_file(path("last.log"))?;
     let expected = describe(&mounted.mount_path)?;
     let mounted = mounted.remount()?;

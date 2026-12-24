@@ -100,11 +100,11 @@ impl Unsaved {
             }
     }
 
-    /// Make the entry of a large file longer if that's all it needs, and if there's space after it.
-    /// Return whether that was done.
+    /// Make the entry of a large file longer if most of the content is there already, and if there's
+    /// space after it. Return whether that was done.
     ///
     /// If it stops halfway, what hasn't been synced of the file can be damaged. That can't happen
-    /// with a new entry, but writing one takes longer the larger the file is.
+    /// with a new entry, but writing one takes longer the more of the content stays the same.
     pub fn grow(&mut self, archive: &mut ArchiveWriter, archive_file: &File) -> io::Result<bool> {
         let (Some(entry), Some(staged)) = (&self.entry, &self.staged) else {
             return Ok(false);
@@ -114,7 +114,7 @@ impl Unsaved {
         let is_growing = self.size() > MEMORY_LIMIT && new_end > entry.end;
         if self.needs_new_entry
             || !is_growing
-            || !is_mostly_kept(staged, old_size)
+            || !is_mostly_kept(staged, self.size())
             || !archive.has_space_after(entry, new_end)
         {
             return Ok(false);
