@@ -1,5 +1,5 @@
 use super::state::{Item, State};
-use super::writer::Request;
+use super::writer::{Request, Urgency};
 use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
@@ -8,7 +8,7 @@ use fuser::{Errno, FileAttr};
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::ops::Range;
-use std::sync::RwLockWriteGuard;
+use std::sync::{Arc, RwLockWriteGuard};
 use tracing::{error, warn};
 
 /// How large a deleted file can be to copy it for the programs that have it open. The archive has
@@ -109,18 +109,22 @@ impl Changes {
 
     /// Write to a file, and reply once there's room for more.
     pub fn write_and_reply(
-        &self,
+        self: &Arc<Self>,
         inode: Inode,
         offset: u64,
         data: &[u8],
         reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
     ) {
         let written = self.write(inode, offset, data);
-        if written.is_ok() && self.state().written >= self.most_unsaved {
-            let _ = self.requests.send(Request::ReplyWhenTaken(Box::new(reply)));
-        } else {
-            reply(written);
+        if written.is_err() || self.backlog.has_room() {
+            return reply(written);
         }
+        let changes = Arc::clone(self);
+        self.backlog.call_when_there_is_room(move || {
+            let error = changes.state().save_error;
+            reply(error.map_or(Ok(()), Err));
+        });
+        let _ = self.requests.send(Request::Save(Urgency::Now));
     }
 
     fn write(&self, inode: Inode, offset: u64, data: &[u8]) -> Result<(), Errno> {
@@ -189,7 +193,7 @@ impl Changes {
             }
         }
         if let Edit::Write { data, .. } = edit {
-            state.written += data.len() as u64;
+            self.count_written(state, data.len() as u64);
         }
         state.mark_changed(inode);
         self.save_soon(state);

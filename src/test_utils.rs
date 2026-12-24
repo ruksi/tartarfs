@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use tempfile::TempDir;
 use walkdir::WalkDir;
 
@@ -83,7 +84,7 @@ impl TestSetup {
         let archive_path = test_dir.path().join("test.tar");
         fs::write(&archive_path, content)?;
 
-        let filesystem = TartarFS::writable(&archive_path)?;
+        let filesystem = TartarFS::writable(&archive_path, Arc::default())?;
         Self::mount_filesystem(test_dir, archive_path, filesystem)
     }
 

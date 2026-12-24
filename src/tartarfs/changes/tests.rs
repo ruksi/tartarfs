@@ -13,6 +13,7 @@ use std::os::unix::fs::{
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime};
 use tar::{Archive, Builder, EntryType, Header};
@@ -2055,11 +2056,11 @@ fn test_two_archives_in_one_file_are_refused() -> io::Result<()> {
 fn test_written_by_one_mount_at_a_time() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
 
-    assert!(TartarFS::writable(&mounted.archive_path).is_err());
+    assert!(TartarFS::writable(&mounted.archive_path, Arc::default()).is_err());
     assert!(TartarFS::new(&mounted.archive_path).is_err());
 
     let mounted = mounted.remount()?;
-    assert!(TartarFS::writable(&mounted.archive_path).is_err());
+    assert!(TartarFS::writable(&mounted.archive_path, Arc::default()).is_err());
     assert!(TartarFS::new(&mounted.archive_path).is_ok());
     Ok(())
 }

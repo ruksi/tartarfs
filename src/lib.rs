@@ -5,4 +5,4 @@ mod tartarfs;
 #[cfg(test)]
 mod test_utils;
 
-pub use tartarfs::TartarFS;
+pub use tartarfs::{Backlog, TartarFS};

@@ -19,16 +19,8 @@ const SAVE_DELAY: Duration = Duration::from_secs(5);
 /// How much can be written before it's worth saving without a delay.
 const WORTH_SAVING: u64 = 8 * 1024 * 1024;
 
-/// How much can be written before programs have to wait for the disk. As much can be waiting while
-/// the batch before it is saved.
-const MOST_UNSAVED: u64 = 256 * 1024 * 1024;
-
-/// What part of the memory that can take at most, which matters if there's less than 8 GB of it.
-const MOST_UNSAVED_PART: u64 = 32;
-
 pub enum Request {
     Save(Urgency),
-    ReplyWhenTaken(Reply),
     ReplyWhenSaved(Inode, Reply), // saves the inode even if it's open for writing
     Finish,
 }
@@ -44,9 +36,9 @@ pub enum Urgency {
 /// What is saved at a time.
 #[derive(Default)]
 struct Round {
-    waiting_for_room: Vec<Reply>,
     waiting: Vec<(Inode, Reply)>,
     is_last: bool,
+    size: u64, // of what was written, in bytes
 }
 
 /// What the state had to save at one moment.
@@ -71,9 +63,14 @@ impl Changes {
                 result = self.finish_archive(&mut archive);
             }
             let error = result.as_ref().err().map(error_number);
-            self.state_mut().save_error = error;
-            let replies = round.waiting.into_iter().map(|(_, reply)| reply);
-            for reply in replies.chain(round.waiting_for_room) {
+            let mut state = self.state_mut();
+            state.save_error = error;
+            // nothing more can be written after an error, so nobody should wait for the rest
+            let rest = error.map_or(0, |_| mem::take(&mut state.written));
+            drop(state);
+            self.backlog.start_saving(rest);
+            self.backlog.finish_saving(round.size + rest);
+            for (_, reply) in round.waiting {
                 reply(error.map_or(Ok(()), Err));
             }
             if let Err(e) = &result {
@@ -104,10 +101,7 @@ impl Changes {
     fn save_round(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
         self.save_detached(archive)?;
         let mut batch = self.take_batch(round);
-        let last_error = self.state().save_error;
-        for reply in round.waiting_for_room.drain(..) {
-            reply(last_error.map_or(Ok(()), Err));
-        }
+        self.backlog.start_saving(round.size);
         debug!("Saving {} items", batch.items.len());
         // deleted entries come later than some that take over their path now, and would hide them
         self.discard_in_order(archive, [batch.uncovered, batch.deleted])?;
@@ -291,13 +285,13 @@ impl Changes {
         Ok(())
     }
 
-    fn take_batch(&self, round: &Round) -> Batch {
+    fn take_batch(&self, round: &mut Round) -> Batch {
         let mut state = self.state_mut();
         if round.is_last {
             state.forget_deleted();
         }
         state.requested = None;
-        state.written = 0;
+        round.size = mem::take(&mut state.written);
         let uncovered = mem::take(&mut state.uncovered);
         let deleted = mem::take(&mut state.deleted);
         let unsaved: Vec<_> = state.unsaved.iter().copied().collect();
@@ -416,13 +410,6 @@ impl State {
     }
 }
 
-/// How much can wait for the disk on this computer.
-pub fn most_unsaved() -> u64 {
-    let [pages, page_size] = [libc::_SC_PHYS_PAGES, libc::_SC_PAGESIZE]
-        .map(|name| u64::try_from(unsafe { libc::sysconf(name) }).unwrap_or(0));
-    MOST_UNSAVED.min(pages * page_size / MOST_UNSAVED_PART)
-}
-
 fn error_number(error: &io::Error) -> Errno {
     error.raw_os_error().map_or(Errno::EIO, Errno::from_i32)
 }
@@ -439,7 +426,6 @@ impl Round {
     fn add(&mut self, request: Request) {
         match request {
             Request::Save(_) => {}
-            Request::ReplyWhenTaken(reply) => self.waiting_for_room.push(reply),
             Request::ReplyWhenSaved(inode, reply) => self.waiting.push((inode, reply)),
             Request::Finish => self.is_last = true,
         }

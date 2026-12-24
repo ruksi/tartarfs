@@ -9,6 +9,7 @@ mod skipping_reader;
 mod source;
 
 use crate::inode::Inode;
+pub use changes::Backlog;
 use changes::{Changes, NewAttributes};
 use fuser::{
     AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, InitFlags,
@@ -47,7 +48,7 @@ impl TartarFS {
     }
 
     /// Open an archive that programs can add items to, or create it if there isn't one.
-    pub fn writable(archive_path: impl AsRef<Path>) -> io::Result<Self> {
+    pub fn writable(archive_path: impl AsRef<Path>, backlog: Arc<Backlog>) -> io::Result<Self> {
         let archive_file = File::options()
             .read(true)
             .write(true)
@@ -66,6 +67,7 @@ impl TartarFS {
             Arc::clone(&filesystem.archive_file),
             Arc::clone(&filesystem.index),
             directory,
+            backlog,
         )?);
         Ok(filesystem)
     }
@@ -86,8 +88,8 @@ impl TartarFS {
         move || changes.as_ref().map_or(Ok(()), |changes| changes.finish())
     }
 
-    fn changes(&self) -> Result<&Changes, Errno> {
-        self.changes.as_deref().ok_or(Errno::EROFS)
+    fn changes(&self) -> Result<&Arc<Changes>, Errno> {
+        self.changes.as_ref().ok_or(Errno::EROFS)
     }
 
     fn child(&self, parent: Inode, name: &OsStr) -> Option<Inode> {

@@ -1,6 +1,6 @@
 mod args;
 
-use crate::TartarFS;
+use crate::{Backlog, TartarFS};
 pub use args::Args;
 use args::Mount;
 use fuser::{Session, SessionUnmounter};
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::{fs, io, thread};
 use tracing::{debug, info};
 
@@ -37,7 +38,10 @@ pub fn run(args: Args) -> ExitCode {
 /// Return whether all went well after mounting, as what didn't has been reported already.
 fn mount_until_stopped(mounts: &[Mount], is_writable: bool) -> io::Result<bool> {
     check_for_conflicts(mounts, is_writable)?;
-    let filesystems = mounts.iter().map(|mount| open(&mount.archive, is_writable));
+    let backlog = is_writable.then(Arc::<Backlog>::default);
+    let filesystems = mounts
+        .iter()
+        .map(|mount| open(&mount.archive, backlog.clone()));
     let filesystems = filesystems.collect::<io::Result<Vec<_>>>()?;
     for Mount { target, .. } in mounts {
         fs::create_dir_all(target).map_err(|e| cannot_mount(e, target))?;
@@ -171,10 +175,10 @@ fn resolve(path: &Path) -> PathBuf {
     }
 }
 
-fn open(archive: &Path, is_writable: bool) -> io::Result<TartarFS> {
-    let (opened, action) = match is_writable {
-        true => (TartarFS::writable(archive), "write to"),
-        false => (TartarFS::new(archive), "read"),
+fn open(archive: &Path, backlog: Option<Arc<Backlog>>) -> io::Result<TartarFS> {
+    let (opened, action) = match backlog {
+        Some(backlog) => (TartarFS::writable(archive, backlog), "write to"),
+        None => (TartarFS::new(archive), "read"),
     };
     opened.map_err(|e| {
         let action = format!("cannot {action} {}", archive.display());

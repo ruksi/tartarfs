@@ -1,5 +1,6 @@
 mod archive_writer;
 mod attributes;
+mod backlog;
 mod blanks;
 mod directories;
 mod entry;
@@ -23,6 +24,7 @@ use super::item::{ArchiveItem, Content};
 use crate::inode::Inode;
 use archive_writer::ArchiveWriter;
 pub use attributes::NewAttributes;
+pub use backlog::Backlog;
 use entry::BLOCK_SIZE;
 pub use entry::{encode_other_version, is_placeholder, repeat_directory};
 use fuser::{Errno, FileAttr};
@@ -35,7 +37,7 @@ use std::io;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
-use writer::{most_unsaved, Request};
+use writer::Request;
 
 /// About how much an entry takes in addition to its content.
 const ENTRY_SIZE: u64 = 1024;
@@ -51,7 +53,7 @@ pub struct Changes {
     archive_file: Arc<File>,
     staging_directory: File,
     state: RwLock<State>,
-    most_unsaved: u64,
+    backlog: Arc<Backlog>,
     requests: Sender<Request>,
     writer: Mutex<Option<JoinHandle<io::Result<()>>>>,
     result: OnceLock<io::Result<()>>,
@@ -63,6 +65,7 @@ impl Changes {
         archive_file: Arc<File>,
         index: Arc<Index>,
         staging_directory: File,
+        backlog: Arc<Backlog>,
     ) -> io::Result<Arc<Self>> {
         let comments = index.comments().iter().cloned();
         let separators = index.separators().filter_map(|(separator, later)| {
@@ -95,7 +98,7 @@ impl Changes {
                 save_error: None,
                 is_finished: false,
             }),
-            most_unsaved: most_unsaved(),
+            backlog,
             requests,
             writer: Mutex::new(None),
             result: OnceLock::new(),
@@ -175,7 +178,7 @@ impl Changes {
         attributes.ok_or(Errno::ENOENT)?;
 
         state.link(parent, name, inode);
-        state.written += ENTRY_SIZE;
+        self.count_written(&mut state, ENTRY_SIZE);
         state.mark_changed(inode);
         state.mark_children_changed(parent);
         self.save_soon(&mut state);
@@ -241,10 +244,15 @@ impl Changes {
         state.last_inode = inode;
         state.items.insert(inode, Item::new(attributes));
         state.link(parent, name, inode);
-        state.written += ENTRY_SIZE;
+        self.count_written(state, ENTRY_SIZE);
         state.mark_changed(inode);
         state.mark_children_changed(parent);
         Ok(inode)
+    }
+
+    fn count_written(&self, state: &mut State, size: u64) {
+        state.written += size;
+        self.backlog.add(size);
     }
 
     fn save_soon(&self, state: &mut State) {
