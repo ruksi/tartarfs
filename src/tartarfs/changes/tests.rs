@@ -439,7 +439,7 @@ fn test_change_attributes_of_every_type() -> io::Result<()> {
             "note.txt",
             "pipe",
         ];
-        args.extend((format == "gnu").then_some("--sparse"));
+        args.extend((format != "ustar").then_some("--sparse"));
         args.extend((format != "ustar").then_some(&*long_name));
         let mounted = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
         let old_owner = owner(&mounted.archive_path)?;
@@ -847,6 +847,52 @@ fn test_rename_original_items() -> io::Result<()> {
     let mounted = mounted.remount()?;
     assert_eq!(describe(&mounted.mount_path)?, expected);
     assert_eq!(describe(mounted.extract()?.path())?, expected);
+    Ok(())
+}
+
+#[test]
+fn test_change_sparse_files_in_pax_format() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let source = source_dir.path();
+    fs::create_dir(source.join("folder"))?;
+    let names = ["folder/deleted", "edited", "linked", "moved", "replaced"];
+    for name in names {
+        write_sparse_file(&source.join(name))?;
+    }
+    fs::hard_link(source.join("linked"), source.join("link"))?;
+    let archives = ["0.0", "0.1", "1.0"].map(|version| {
+        let version = format!("--sparse-version={version}");
+        let args = ["--format=pax", "--sparse", &version, "folder", "link"];
+        TestSetup::from_gnu_tar(source, &[&args, &names[1..]].concat())
+    });
+
+    let change = |directory: &Path| -> io::Result<()> {
+        let path = |name: &str| directory.join(name);
+        fs::remove_file(path("folder/deleted"))?;
+        let edited = fs::OpenOptions::new().write(true).open(path("edited"))?;
+        edited.write_all_at(b"edited", 100_000)?;
+        fs::set_permissions(path("link"), PermissionsExt::from_mode(0o600))?;
+        fs::rename(
+            path("moved"),
+            path(&format!("folder/{}", "long".repeat(50))),
+        )?;
+        fs::rename(path("linked"), path("replaced"))
+    };
+    change(source)?;
+    let expected = describe(source)?;
+    for mounted in archives {
+        let mounted = TestSetup::writable(&fs::read(mounted?.archive_path)?)?;
+        change(&mounted.mount_path)?;
+        assert!(describe(&mounted.mount_path)? == expected);
+        let mounted = mounted.remount()?;
+        assert!(describe(&mounted.mount_path)? == expected);
+        assert!(describe(mounted.extract()?.path())? == expected);
+        let archive = fs::read(&mounted.archive_path)?;
+        assert!(archive.len() < 6_000_000, "they aren't sparse anymore");
+        let has = |text: &[u8]| archive.windows(text.len()).any(|other| other == text);
+        let has_two_names = has(b"GNU.sparse.name=") && has(b"@LongLink");
+        assert!(!has_two_names, "bsdtar would prefer the other name");
+    }
     Ok(())
 }
 

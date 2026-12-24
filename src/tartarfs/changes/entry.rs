@@ -1,11 +1,12 @@
 use super::records::{Changed, Records};
 use crate::tartarfs::index::{Location, ERASED_LABEL, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
+use crate::tartarfs::pax_sparse::{path_for_others, path_of, NAME_KEY};
 use crate::tartarfs::skipping_reader::SkippingReader;
 use fuser::FileType;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
 use tar::{Archive, Entry, EntryType, Header};
 
@@ -47,7 +48,7 @@ pub fn encode_comment(size: u64) -> io::Result<Vec<u8>> {
 /// some types, as Python can't extract them over anything.
 pub fn encode_other_version(entry: &mut Entry<impl Read>, content_size: u64) -> Option<Vec<u8>> {
     let has_other_owner = has_owner_records(entry);
-    let path = entry.path_bytes();
+    let path = path_of(entry).ok()?.into_os_string().into_vec();
     let mut header = Header::new_ustar();
     match entry.header().entry_type() {
         EntryType::Regular | EntryType::GNUSparse | EntryType::Symlink | EntryType::Link
@@ -194,7 +195,7 @@ impl OldHeader {
         &self,
         item: &ArchiveItem,
         header: &Header,
-        path: &[u8],
+        (path, path_in_header): (&[u8], &[u8]),
         link_target: &[u8],
         is_content_new: bool,
     ) -> Records {
@@ -202,6 +203,7 @@ impl OldHeader {
         records.update(&Changed {
             item,
             path,
+            path_in_header,
             link_target,
             size: header.entry_size().unwrap_or(0),
             is_content_new,
@@ -262,10 +264,19 @@ pub fn encode_header(
             header.set_device_minor(libc::minor((*device).into()))?;
         }
     }
-    let records = old.map(|old| old.records_for(item, &header, &path, link_target, is_content_new));
+    let mut path_in_header = path.clone();
+    if matches!(item.content, Content::SparseFile { .. })
+        && old.is_some_and(|old| old.records.has(NAME_KEY))
+    {
+        path_in_header = path_for_others(&path);
+    }
+    let records = old.map(|old| {
+        let paths = (&path[..], &path_in_header[..]);
+        old.records_for(item, &header, paths, link_target, is_content_new)
+    });
     Ok(encode_entry(
         header,
-        &path,
+        &path_in_header,
         link_target,
         &records.unwrap_or_default(),
     ))
@@ -283,7 +294,7 @@ pub fn encode_hard_link(
     set_attributes(&mut header, item, old_file); // Python sets them again for every link
     header.set_entry_type(EntryType::Link);
     header.set_size(0);
-    let records = old.map(|old| old.records_for(item, &header, path, target, false));
+    let records = old.map(|old| old.records_for(item, &header, (path, path), target, false));
     encode_entry(header, path, target, &records.unwrap_or_default())
 }
 
@@ -293,13 +304,9 @@ fn encode_entry(mut header: Header, path: &[u8], link_target: &[u8], records: &R
     let mut encoded = records.encode();
     let old = header.as_old_mut();
     let path_type = EntryType::GNULongName;
-    set_name(
-        &mut encoded,
-        &mut old.name,
-        path,
-        path_type,
-        records.has("path"),
-    );
+    // bsdtar would prefer another entry to the name of a sparse file in its record
+    let is_known = records.has("path") || records.has(NAME_KEY);
+    set_name(&mut encoded, &mut old.name, path, path_type, is_known);
     let target_type = EntryType::GNULongLink;
     let is_known = records.has("linkpath");
     set_name(

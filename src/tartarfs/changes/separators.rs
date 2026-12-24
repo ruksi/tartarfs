@@ -2,6 +2,7 @@ use super::blanks::{is_inside, Blanks, Ranges};
 use super::entry::{encode_other_version, is_placeholder, repeat_directory, BLOCK_SIZE};
 use crate::tartarfs::index::{path_inside_archive, Location, VOLUME_LABEL};
 use crate::tartarfs::item::link_target;
+use crate::tartarfs::pax_sparse::path_of;
 use crate::tartarfs::skipping_reader::SkippingReader;
 use std::fs::File;
 use std::io;
@@ -61,7 +62,7 @@ impl Search<'_> {
         let mut for_link = None;
         let mut skipped: Vec<Skipped> = Vec::new();
         let found = self.find_entry(position, |entry, header_of_later| {
-            let path = path_inside_archive(&entry.path()?);
+            let path = path_inside_archive(&path_of(entry)?);
             let is_beside = skipped
                 .iter()
                 .all(|other| other.path.parent() == path.parent());
@@ -118,7 +119,7 @@ impl Search<'_> {
                     is_beside: true,
                 })));
             }
-            let path = path_inside_archive(&entry.path()?);
+            let path = path_inside_archive(&path_of(entry)?);
             let above = path.ancestors().skip(1).filter_map(&entry_of);
             Ok(ControlFlow::Break(self.repeated_directory(above)?))
         })?;

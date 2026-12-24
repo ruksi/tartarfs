@@ -1,5 +1,6 @@
 use super::entry::BLOCK_SIZE;
-use crate::tartarfs::item::ArchiveItem;
+use crate::tartarfs::item::{ArchiveItem, Content};
+use crate::tartarfs::pax_sparse::{KEY_START, NAME_KEY};
 use tar::{EntryType, Header};
 
 /// The keys of attributes that can be under the names of different programs.
@@ -25,6 +26,7 @@ struct Record {
 pub struct Changed<'a> {
     pub item: &'a ArchiveItem,
     pub path: &'a [u8],
+    pub path_in_header: &'a [u8], // for the programs that don't know sparse files
     pub link_target: &'a [u8],
     pub size: u64,
     pub is_content_new: bool,
@@ -78,8 +80,16 @@ impl Records {
                     _ => true,
                 };
             }
+            if key.starts_with(KEY_START) && !matches!(new.item.content, Content::SparseFile { .. })
+            {
+                return false;
+            }
             match &*key {
-                "path" => value == new.path,
+                NAME_KEY if value != new.path => {
+                    *record = Record::new(&key, new.path);
+                    true
+                }
+                "path" => value == new.path_in_header, // which Python could prefer to the other
                 "linkpath" => value == new.link_target,
                 "size" => value == new.size.to_string().as_bytes(),
                 "uid" => value == new.item.uid.to_string().as_bytes(),

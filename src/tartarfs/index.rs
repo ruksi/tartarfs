@@ -1,5 +1,6 @@
 use super::changes::{encode_other_version, is_placeholder, repeat_directory};
 use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
+use super::pax_sparse::PaxSparseFile;
 use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
 use fuser::FileType;
@@ -102,7 +103,6 @@ impl Index {
             } else if entry_type.is_pax_global_extensions() {
                 index.comments.push(location.range());
             } else {
-                refuse_pax_sparse_file(&mut entry)?;
                 index.add_entry(&mut entry, location, archive_file)?;
             }
         }
@@ -244,7 +244,11 @@ impl Index {
         location: Location,
         archive_file: &File,
     ) -> io::Result<()> {
-        let path = entry.path()?.into_owned();
+        let mut sparse_file = PaxSparseFile::read(entry, archive_file)?;
+        let path = match sparse_file.as_mut().and_then(|file| file.path.take()) {
+            Some(path) => path,
+            None => entry.path()?.into_owned(),
+        };
         debug!("Found archive item: {}", path.display());
 
         let names = names_inside_archive(&path);
@@ -271,7 +275,11 @@ impl Index {
             return Ok(());
         }
 
-        let item = ArchiveItem::from_entry(entry, archive_file)?;
+        let mut item = ArchiveItem::from_entry(entry, archive_file)?;
+        if let Some(PaxSparseFile { size, pieces, .. }) = sparse_file {
+            let pieces = pieces.into();
+            item.content = Content::SparseFile { size, pieces };
+        }
         if let Content::Directory(_) = item.content {
             self.take_placeholder(parent, name);
             let inode = self.directory(parent, name);
@@ -482,22 +490,6 @@ fn end_of_entry(entry: &Entry<impl Read>, archive_file: &File) -> io::Result<u64
     };
     let end = end.unwrap_or(entry.raw_file_position());
     Ok(end.next_multiple_of(BLOCK_SIZE))
-}
-
-/// The tar crate reads these as regular files, with their list of pieces as a part of the content.
-fn refuse_pax_sparse_file(entry: &mut Entry<impl Read>) -> io::Result<()> {
-    let is_sparse = entry.pax_extensions()?.is_some_and(|extensions| {
-        extensions
-            .flatten()
-            .any(|extension| extension.key_bytes().starts_with(b"GNU.sparse."))
-    });
-    if is_sparse {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "sparse files in the pax format are not supported",
-        ));
-    }
-    Ok(())
 }
 
 /// The path that the names of an item make up.

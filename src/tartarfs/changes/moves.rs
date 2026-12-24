@@ -1,6 +1,7 @@
 use super::state::State;
 use crate::inode::Inode;
 use crate::tartarfs::index::{path_inside_archive, Location};
+use crate::tartarfs::pax_sparse::path_of;
 use crate::tartarfs::skipping_reader::SkippingReader;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -108,7 +109,7 @@ fn read_path(archive_file: &File, entry: &Location) -> io::Result<PathBuf> {
     let reader = SkippingReader::starting_at(archive_file, entry.start);
     let mut archive = Archive::new(reader);
     match archive.entries()?.next() {
-        Some(entry) => Ok(path_inside_archive(&entry?.path()?)),
+        Some(entry) => Ok(path_inside_archive(&path_of(&mut entry?)?)),
         None => Err(io::ErrorKind::InvalidData.into()),
     }
 }

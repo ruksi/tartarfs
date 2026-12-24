@@ -2,6 +2,7 @@ mod changes;
 mod index;
 mod item;
 mod operations;
+mod pax_sparse;
 mod ranges;
 mod skipping_reader;
 mod source;
@@ -531,26 +532,19 @@ mod tests {
         let source_dir = TempDir::new()?;
         let source_path = source_dir.path().join("disk.img");
         write_sparse_file(&source_path)?;
-        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &["--sparse", "disk.img"])?;
+        for format in [
+            &["--format=gnu"][..],
+            &["--format=pax", "--sparse-version=0.0"],
+            &["--format=pax", "--sparse-version=0.1"],
+            &["--format=pax", "--sparse-version=1.0"],
+        ] {
+            let args = [format, &["--sparse", "disk.img"]].concat();
+            let mounted = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
 
-        let content = fs::read(mounted.mount_path.join("disk.img"))?;
+            let content = fs::read(mounted.mount_path.join("disk.img"))?;
 
-        assert!(
-            content == fs::read(&source_path)?,
-            "content should be preserved"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_sparse_file_in_pax_format() -> std::io::Result<()> {
-        let source_dir = TempDir::new()?;
-        write_sparse_file(&source_dir.path().join("disk.img"))?;
-
-        let mounted =
-            TestSetup::from_gnu_tar(source_dir.path(), &["--format=pax", "--sparse", "disk.img"]);
-
-        assert!(mounted.is_err(), "unsupported file should be refused");
+            assert!(content == fs::read(&source_path)?, "{format:?}");
+        }
         Ok(())
     }
 
