@@ -5,7 +5,7 @@ use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::skipping_reader::SkippingReader;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -32,8 +32,9 @@ pub struct ArchiveWriter {
     end: u64,
     outdated: Ranges, // entries that nothing needs, but that are still there
     outdated_links: Ranges,
-    comments: Ranges, // that others have written
-    blanks: Ranges,   // comments that erased entries have become
+    comments: Ranges,         // that others have written
+    blanks: Ranges,           // comments that erased entries have become
+    grown: HashMap<u64, u64>, // where entries end now by where they start
 }
 
 impl ArchiveWriter {
@@ -59,6 +60,7 @@ impl ArchiveWriter {
             outdated_links: Ranges::new(),
             comments: others,
             blanks,
+            grown: HashMap::new(),
         };
         if is_new {
             archive.cut(end)?;
@@ -160,6 +162,102 @@ impl ArchiveWriter {
         Ok(())
     }
 
+    /// Whether an entry can be longer without moving anything.
+    pub fn has_space_after(&self, entry: &Location, new_end: u64) -> bool {
+        entry.end == self.end || self.end_of_blanks(entry.end, new_end) >= new_end
+    }
+
+    /// Where the blanks end that it takes to get from one position to another, as far as they go.
+    fn end_of_blanks(&self, start: u64, needed: u64) -> u64 {
+        let mut position = start;
+        while position < needed
+            && let Some(end) = self.blanks.get(&position)
+        {
+            position = *end;
+        }
+        position
+    }
+
+    /// Make an entry longer that has space after it.
+    ///
+    /// If this stops halfway, the entry can already have its new size, with a block that isn't its
+    /// own where the old one ended.
+    pub fn grow(
+        &mut self,
+        entry: &Location,
+        new_end: u64,
+        header: &[u8],
+        write_rest: impl FnOnce(&mut EntryWriter) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut old_header = vec![0; header.len()];
+        self.archive_file
+            .read_exact_at(&mut old_header, entry.start)?;
+        let is_last = entry.end == self.end;
+        let result = self.try_grow(entry, new_end, header, write_rest);
+        if result.is_err() {
+            // the archive isn't valid without what comes after the new end
+            self.replace_header(entry, &old_header)?;
+            self.sync()?;
+            self.grown.insert(entry.start, entry.end);
+            if is_last {
+                self.end = entry.end;
+            }
+            let _ = match is_last {
+                true => self.cut(self.end),
+                false => self.discard(Vec::new()),
+            };
+        }
+        result
+    }
+
+    fn try_grow(
+        &mut self,
+        entry: &Location,
+        new_end: u64,
+        header: &[u8],
+        write_rest: impl FnOnce(&mut EntryWriter) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let is_last = entry.end == self.end;
+        let space_end = match is_last {
+            true => new_end,
+            false => self.end_of_blanks(entry.end, new_end),
+        };
+        if !is_last {
+            self.blanks
+                .retain(|start, _| !(entry.end..space_end).contains(start));
+            self.outdated.insert(entry.end, space_end); // until it's done
+            self.write_labels(&Ranges::from([(entry.end, space_end)]))?;
+        }
+
+        let mut writer = EntryWriter::new(&self.archive_file, entry.end);
+        write_rest(&mut writer)?;
+        assert_eq!(writer.position(), new_end, "the size is wrong");
+        if is_last {
+            writer.write_all(&END_MARKER)?;
+        } else if new_end < space_end {
+            // the end of the comment that was there is right for this one
+            writer.write_all(&encode_comment(space_end - new_end)?)?;
+        }
+        writer.flush()?;
+        let first_block = writer.first_block().to_vec();
+        if is_last {
+            self.archive_file.set_len(writer.position())?;
+        }
+        self.sync()?;
+
+        self.replace_header(entry, header)?;
+        self.grown.insert(entry.start, new_end);
+        if is_last {
+            self.end = new_end;
+        }
+        self.write_first_blocks(vec![(entry.end, first_block)])?;
+        self.outdated.remove(&entry.end);
+        if new_end < space_end {
+            self.blanks.insert(new_end, space_end);
+        }
+        Ok(())
+    }
+
     /// Change a header that differs in one block at most, as only that is safe to do in place.
     /// Return whether the archive has the new header now.
     pub fn replace_header(&self, entry: &Location, header: &[u8]) -> io::Result<bool> {
@@ -205,9 +303,10 @@ impl ArchiveWriter {
     /// Remove entries from the end, and turn the others into comments, which programs skip.
     pub fn discard(&mut self, outdated: Vec<Location>) -> io::Result<()> {
         for entry in outdated {
-            self.outdated.insert(entry.start, entry.end);
+            let end = self.grown.remove(&entry.start).unwrap_or(entry.end);
+            self.outdated.insert(entry.start, end);
             if entry.is_hard_link {
-                self.outdated_links.insert(entry.start, entry.end);
+                self.outdated_links.insert(entry.start, end);
             }
         }
 

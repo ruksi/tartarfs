@@ -291,6 +291,42 @@ fn test_edit_in_place() -> io::Result<()> {
 }
 
 #[test]
+fn test_grow_in_place() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    let large = "large".repeat(300_000);
+    write_synced(path("first.log"), &large)?;
+    write_synced(path("gap"), &large)?;
+    write_synced(path("gap"), "")?;
+    write_synced(path("last.log"), &large.repeat(2))?;
+    let size_before = fs::metadata(&mounted.archive_path)?.len();
+
+    for (name, growth) in [("first.log", 0), ("last.log", 80 * 512)] {
+        let mut file = fs::OpenOptions::new().append(true).open(path(name))?;
+        for number in 100..120 {
+            file.write_all(&number.to_string().repeat(700).as_bytes()[..2048])?;
+            file.write_all_at(b"edited", number * 10_000)?;
+            file.sync_all()?;
+        }
+        let size = fs::metadata(&mounted.archive_path)?.len();
+        assert_eq!(size, size_before + growth, "after {name}");
+    }
+
+    fs::remove_file(path("last.log"))?;
+    let expected = describe(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert!(describe(&mounted.mount_path)? == expected);
+    assert!(describe(mounted.extract()?.path())? == expected);
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    assert_eq!(
+        archive.matches("119119119").count(),
+        227,
+        "only in first.log"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_change_attributes() -> io::Result<()> {
     let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     let changed = [

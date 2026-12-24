@@ -220,7 +220,7 @@ impl Changes {
     /// Save the items that differ only in a block of their headers and a part of their content.
     fn replace_headers(
         &self,
-        archive: &ArchiveWriter,
+        archive: &mut ArchiveWriter,
         batch: &mut [Unsaved],
         taken: &mut TakenPaths,
     ) -> io::Result<()> {
@@ -238,8 +238,11 @@ impl Changes {
         while !ready.is_empty() {
             let mut has_longer_content = false;
             for position in &ready {
-                has_longer_content |=
-                    batch[*position].replace_content(archive, &self.archive_file)?;
+                let item = &mut batch[*position];
+                if item.grow(archive, &self.archive_file)? {
+                    self.state_mut().mark_grown(item);
+                }
+                has_longer_content |= item.replace_content(archive, &self.archive_file)?;
             }
             if has_longer_content {
                 archive.sync()?;
@@ -314,6 +317,16 @@ impl State {
     fn can_be_hidden(&self, inode: Inode) -> bool {
         let item = self.items.get(&inode);
         self.moved.contains(&inode) && item.is_some_and(|item| item.entry.is_some())
+    }
+
+    /// Note where the entry of an item ends now, unless something else has happened to it.
+    fn mark_grown(&mut self, saved: &Unsaved) {
+        let item = self.items.get_mut(&saved.inode);
+        if let (Some(entry), Some(grown)) = (item.and_then(|i| i.entry.as_mut()), &saved.entry)
+            && entry.start == grown.start
+        {
+            entry.end = grown.end;
+        }
     }
 
     /// Note what the archive has of an item now. Return the entries that nothing needs anymore.

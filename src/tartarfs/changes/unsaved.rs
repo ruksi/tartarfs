@@ -7,7 +7,7 @@ use super::state::{State, Version};
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::item::Content;
-use crate::tartarfs::source::Staged;
+use crate::tartarfs::source::{Staged, MEMORY_LIMIT};
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -27,6 +27,7 @@ pub struct Unsaved {
     links: Vec<HardLink>,
     pub needs_new_entry: bool,
     pub staged: Option<Staged>,
+    has_grown: bool, // so that the archive has the content already
 }
 
 struct HardLink {
@@ -77,6 +78,7 @@ impl State {
             links: links.collect::<Option<_>>()?,
             needs_new_entry: item.needs_new_entry,
             staged,
+            has_grown: false,
         })
     }
 }
@@ -88,9 +90,48 @@ impl Unsaved {
         let end = entry.content + self.size().next_multiple_of(BLOCK_SIZE as u64);
         !self.needs_new_entry
             && match &self.staged {
-                Some(staged) => end == entry.end && staged.edited().size() * 2 <= self.size(),
+                Some(_) if self.has_grown => true,
+                Some(staged) => end == entry.end && is_mostly_kept(staged, self.size()),
                 None => self.has_content() || entry.content == entry.end,
             }
+    }
+
+    /// Make the entry of a large file longer if that's all it needs, and if there's space after it.
+    /// Return whether that was done.
+    ///
+    /// If it stops halfway, what hasn't been synced of the file can be damaged. That can't happen
+    /// with a new entry, but writing one takes longer the larger the file is.
+    pub fn grow(&mut self, archive: &mut ArchiveWriter, archive_file: &File) -> io::Result<bool> {
+        let (Some(entry), Some(staged)) = (&self.entry, &self.staged) else {
+            return Ok(false);
+        };
+        let old_size = entry.end - entry.content;
+        let new_end = entry.content + self.size().next_multiple_of(BLOCK_SIZE as u64);
+        let is_growing = self.size() > MEMORY_LIMIT && new_end > entry.end;
+        if self.needs_new_entry
+            || !is_growing
+            || !is_mostly_kept(staged, old_size)
+            || !archive.has_space_after(entry, new_end)
+        {
+            return Ok(false);
+        }
+        let old_header = self.old_header(archive_file)?;
+        let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
+        if !archive.can_replace_header(entry, &header)? {
+            return Ok(false);
+        }
+
+        write_over(entry, staged, archive_file)?;
+        archive.grow(entry, new_end, &header, |writer| {
+            staged.read_edited(old_size..self.size(), |data, _| writer.write_all(data))?;
+            writer.finish_block()
+        })?;
+        self.has_grown = true;
+        self.entry = Some(Location {
+            end: new_end,
+            ..entry.clone()
+        });
+        Ok(true)
     }
 
     /// Write what has been edited over the old content, if a new header is enough for the rest.
@@ -103,17 +144,16 @@ impl Unsaved {
         let (Some(entry), Some(staged)) = (&self.entry, &self.staged) else {
             return Ok(false);
         };
+        if self.has_grown {
+            return Ok(false);
+        }
         let old_header = self.old_header(archive_file)?;
         let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
         if !self.fits_in(entry) || !archive.can_replace_header(entry, &header)? {
             return Ok(false);
         }
 
-        for range in staged.edited().iter() {
-            staged.read_edited(range, |data, start| {
-                archive_file.write_all_at(data, entry.content + start)
-            })?;
-        }
+        write_over(entry, staged, archive_file)?;
         let old_size = old_header.and_then(|header| header.entry_size().ok());
         if old_size != Some(self.size()) {
             let end = entry.content + self.size();
@@ -307,4 +347,22 @@ impl Unsaved {
             _ => 0,
         }
     }
+}
+
+/// Whether at least half of what an entry has room for stays as it was.
+fn is_mostly_kept(staged: &Staged, size: u64) -> bool {
+    let parts = staged.edited().split(0..size).into_iter();
+    let edited = parts.filter(|(_, is_edited)| *is_edited);
+    edited.map(|(part, _)| part.end - part.start).sum::<u64>() * 2 <= size
+}
+
+/// Write the edited parts to an entry, as far as it goes.
+fn write_over(entry: &Location, staged: &Staged, archive_file: &File) -> io::Result<()> {
+    let parts = staged.edited().split(0..entry.end - entry.content);
+    for (part, _) in parts.into_iter().filter(|(_, is_edited)| *is_edited) {
+        staged.read_edited(part, |data, start| {
+            archive_file.write_all_at(data, entry.content + start)
+        })?;
+    }
+    Ok(())
 }

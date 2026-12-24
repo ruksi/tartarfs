@@ -36,11 +36,6 @@ impl Ranges {
         self.ends.iter().map(|(start, end)| *start..*end)
     }
 
-    /// How many positions there are.
-    pub fn size(&self) -> u64 {
-        self.iter().map(|range| range.end - range.start).sum()
-    }
-
     /// Split a range into parts that are either covered or not.
     pub fn split(&self, range: Range<u64>) -> Vec<(Range<u64>, bool)> {
         let mut parts = Vec::new();
@@ -84,7 +79,6 @@ mod tests {
             ranges.add(range);
         }
         assert_eq!(ranges.iter().collect::<Vec<_>>(), [5..8, 10..25, 40..80]);
-        assert_eq!(ranges.size(), 58);
 
         ranges.cut(50);
         assert_eq!(
@@ -101,6 +95,6 @@ mod tests {
         assert_eq!(ranges.split(12..20), [(12..20, true)]);
         assert_eq!(ranges.split(30..35), [(30..35, false)]);
         ranges.cut(5);
-        assert_eq!(ranges.size(), 0);
+        assert_eq!(ranges.iter().next(), None);
     }
 }
