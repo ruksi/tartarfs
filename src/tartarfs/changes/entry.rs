@@ -1,10 +1,10 @@
 use crate::tartarfs::index::{ERASED_LABEL, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
 use fuser::FileType;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use tar::{Builder, EntryType, Header};
+use tar::{Builder, Entry, EntryType, Header};
 
 pub const BLOCK_SIZE: usize = 512;
 
@@ -28,6 +28,29 @@ pub fn encode_comment(size: u64) -> io::Result<Vec<u8>> {
         comment.extend(format!("{text_size} comment=").bytes());
     }
     Ok(comment)
+}
+
+/// An entry that has no effect anywhere before another one, which is extracted over it. There's
+/// none for some types, as Python can't extract them over anything.
+pub fn encode_older_version(entry: &Entry<impl Read>) -> Option<Vec<u8>> {
+    let mut header = match entry.header().entry_type() {
+        EntryType::Regular | EntryType::GNUSparse | EntryType::Symlink | EntryType::Link => {
+            let mut header = Header::new_gnu();
+            header.set_mode(0o600);
+            header.set_size(0);
+            header
+        }
+        // GNU tar can't add anything to a read-only directory that comes twice, and Python uses
+        // the attributes that came first
+        EntryType::Directory if entry.header().mode().ok()? & 0o300 == 0o300 => {
+            entry.header().clone()
+        }
+        _ => return None,
+    };
+    let mut archive = Builder::new(Vec::new());
+    let result = archive.append_data(&mut header, entry.path().ok()?, io::empty());
+    result.ok()?; // some paths can't be written
+    Some(archive.get_ref().clone())
 }
 
 fn skipped_header(entry_type: EntryType, name: &str, entry_size: u64) -> io::Result<Header> {

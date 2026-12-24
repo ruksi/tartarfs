@@ -1,16 +1,23 @@
-use super::entry::{encode_comment, encode_label, BLOCK_SIZE, MAX_COMMENT_SIZE};
+use super::entry::{
+    encode_comment, encode_label, encode_older_version, BLOCK_SIZE, MAX_COMMENT_SIZE,
+};
 use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use crate::tartarfs::index::Location;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use tar::Archive;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
+
+/// How many comments can follow each other. Python calls itself for every one of them, and gives up
+/// at about 330, or earlier if the program is deep in calls already.
+const MOST_COMMENTS: usize = 128;
 
 /// Two empty blocks, which mark the end of an archive.
 const END_MARKER: [u8; 2 * BLOCK_SIZE] = [0; 2 * BLOCK_SIZE];
@@ -214,6 +221,58 @@ impl ArchiveWriter {
         self.blanks
             .extend(blanks.map(|piece| (piece.start, piece.end)));
         Ok(())
+    }
+
+    /// Keep the archive readable with Python, by merging comments and writing entries between them.
+    pub fn split_long_gaps(&mut self) -> io::Result<()> {
+        let mut gaps = join_adjacent(self.blanks.iter());
+        gaps.retain(|start, end| self.blanks.range(start..end).count() > MOST_COMMENTS);
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        for (start, end) in &gaps {
+            let count = self.blanks.range(start..end).count();
+            if count > pieces(*start..*end).count() {
+                self.blanks
+                    .retain(|blank, _| !(start..end).contains(&blank));
+                self.outdated.insert(*start, *end);
+            }
+        }
+        self.discard(Vec::new())?;
+
+        let mut entries = Vec::new();
+        for (start, end) in gaps {
+            let Some(entry) = self.older_version_of_next(end)? else {
+                continue;
+            };
+            // one less, as the last entry has no place if there's only a small comment left
+            let comments = self.blanks.range(start..end).step_by(MOST_COMMENTS - 1);
+            for (start, _) in comments.skip(1) {
+                let place = *start..start + entry.len() as u64;
+                if place.end <= end {
+                    entries.push((place, entry.clone()));
+                }
+            }
+        }
+        self.fill(&entries, |entry, writer| writer.write_all(entry))
+    }
+
+    /// Get an entry that has no effect in the gap before a position.
+    fn older_version_of_next(&self, position: u64) -> io::Result<Option<Vec<u8>>> {
+        let mut file = &*self.archive_file;
+        file.seek(SeekFrom::Start(position))?;
+        let mut for_link = None;
+        for entry in Archive::new(file).entries()? {
+            let entry = entry?;
+            let older = encode_older_version(&entry);
+            if entry.header().entry_type().is_hard_link() {
+                // older versions of Python make a copy of the file if something has its name
+                for_link = for_link.or(older);
+            } else if older.is_some() {
+                return Ok(older);
+            }
+        }
+        Ok(for_link)
     }
 
     /// Write over entries so that the archive is valid at every step, and none of them can be seen

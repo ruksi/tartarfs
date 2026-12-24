@@ -68,6 +68,7 @@ impl Changes {
             let mut result = self.save_round(&mut archive, &round);
             if round.is_last {
                 result = result.and_then(|()| self.move_misplaced(&mut archive));
+                result = result.and_then(|()| archive.split_long_gaps());
             }
             let error = result.as_ref().err().map(error_number);
             self.state_mut().save_error = error;

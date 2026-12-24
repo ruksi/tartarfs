@@ -97,10 +97,18 @@ impl TestSetup {
     /// Extract the archive with GNU tar, which must have nothing to complain about.
     pub fn extract(&self) -> std::io::Result<TempDir> {
         let mut archive = tar::Archive::new(fs::File::open(&self.archive_path)?);
-        if let Some(last) = archive.entries()?.last() {
-            let is_comment = last?.header().entry_type().is_pax_global_extensions();
-            assert!(!is_comment, "Python can't read an archive that ends so");
+        let mut comments_in_a_row = 0;
+        for entry in archive.entries()? {
+            match entry?.header().entry_type().is_pax_global_extensions() {
+                true => comments_in_a_row += 1,
+                false => comments_in_a_row = 0,
+            }
+            assert!(comments_in_a_row <= 128, "too many comments for Python");
         }
+        assert_eq!(
+            comments_in_a_row, 0,
+            "Python can't read a comment at the end"
+        );
 
         let target_dir = TempDir::new()?;
         let output = Command::new("tar")

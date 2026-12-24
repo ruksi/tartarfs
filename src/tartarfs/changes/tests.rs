@@ -4,7 +4,7 @@ use crate::TartarFS;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -861,6 +861,37 @@ fn test_delete_original_items() -> io::Result<()> {
     let mounted = mounted.remount()?;
     assert_eq!(fs::read_dir(mounted.extract()?.path())?.count(), 0);
     assert_eq!(fs::read(&mounted.archive_path)?, [0; 1024]);
+    Ok(())
+}
+
+#[test]
+fn test_delete_more_than_fits_in_a_few_comments() -> io::Result<()> {
+    let large = 130 * 1024 * 1024;
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_mode(0o400);
+    header.set_size(large);
+    builder.append_data(&mut header, "large.bin", io::repeat(1).take(large))?;
+    for number in 100..300 {
+        let content = number.to_string();
+        header.set_size(3);
+        builder.append_data(&mut header, &content, content.as_bytes())?;
+    }
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    let directory = fs::File::open(&mounted.mount_path)?;
+
+    fs::remove_file(mounted.mount_path.join("large.bin"))?;
+    for number in (101..299).rev() {
+        fs::remove_file(mounted.mount_path.join(number.to_string()))?;
+        directory.sync_all()?;
+    }
+
+    drop(directory);
+    let expected = describe(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert_eq!(describe(&mounted.mount_path)?, expected);
+    let extracted = mounted.extract()?;
+    assert_eq!(describe(extracted.path())?, expected);
     Ok(())
 }
 
