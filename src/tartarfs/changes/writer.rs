@@ -260,6 +260,7 @@ impl State {
                 }
                 _ => {}
             }
+            item.move_count += 1;
             older.extend(item.entry.replace(entry));
             older.extend(item.names.iter_mut().filter_map(|name| name.link.take()));
         }

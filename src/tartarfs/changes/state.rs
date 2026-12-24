@@ -42,6 +42,7 @@ pub struct Item {
     pub version: u64,
     pub names_version: u64,
     pub content_version: u64,
+    pub move_count: u64, // of the content inside the archive
 }
 
 pub struct Name {
@@ -304,6 +305,7 @@ impl Item {
             version: 0,
             names_version: 0,
             content_version: 0,
+            move_count: 0,
         }
     }
 

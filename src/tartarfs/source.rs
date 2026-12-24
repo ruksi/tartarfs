@@ -24,6 +24,7 @@ pub enum Staged {
 pub struct Source {
     pub size: u64,
     pub data: Data,
+    pub move_count: u64, // tells apart what the archive has had at the same place
 }
 
 pub enum Data {
@@ -45,6 +46,7 @@ impl Source {
         Ok(Source {
             size,
             data: staged.map_or(archived, Data::Staged),
+            move_count: 0,
         })
     }
 
@@ -89,7 +91,7 @@ impl Source {
         use Staged::{InMemory, OnDisk};
         match (&self.data, &other.data) {
             (Data::Archived { offset: one }, Data::Archived { offset: another }) => {
-                one == another && self.size == other.size
+                one == another && self.size == other.size && self.move_count == other.move_count
             }
             (Data::ArchivedPieces(one), Data::ArchivedPieces(another)) => Arc::ptr_eq(one, another),
             (Data::Staged(InMemory(one)), Data::Staged(InMemory(another))) => {

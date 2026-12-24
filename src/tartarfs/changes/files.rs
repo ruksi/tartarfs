@@ -196,8 +196,13 @@ impl State {
     }
 
     pub fn source(&self, inode: Inode) -> Result<Source, Errno> {
-        let staged = self.items.get(&inode).and_then(|item| item.staged.clone());
-        Source::new(self.attributes(inode).ok_or(Errno::ENOENT)?, staged)
+        let item = self.items.get(&inode);
+        let staged = item.and_then(|item| item.staged.clone());
+        let source = Source::new(self.attributes(inode).ok_or(Errno::ENOENT)?, staged)?;
+        Ok(Source {
+            move_count: item.map_or(0, |item| item.move_count),
+            ..source
+        })
     }
 
     fn has_source(&self, inode: Inode, source: &Source) -> bool {
