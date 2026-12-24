@@ -19,7 +19,7 @@ impl Changes {
         if !attributes.is_changed_by(new) {
             return Ok(());
         }
-        if self.index.get(inode).is_some() && self.index.children(inode).is_none() {
+        if attributes.links > 1 {
             return Err(Errno::EPERM);
         }
         let item = state.item_mut(inode).ok_or(Errno::ENOENT)?;

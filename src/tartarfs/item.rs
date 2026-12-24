@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tar::{Entry, EntryType, GnuExtSparseHeader, GnuSparseHeader, Header};
 
@@ -16,13 +17,12 @@ pub type Children = IndexMap<OsString, Inode>;
 pub enum Content {
     Directory(Children),
     File { size: u64, offset: u64 },
-    SparseFile { size: u64, pieces: Vec<Piece> },
+    SparseFile { size: u64, pieces: Arc<[Piece]> },
     Symlink { target: OsString },
     Special { file_type: FileType, device: u32 },
 }
 
 /// A part of a file that the archive has data for.
-#[derive(Clone)]
 pub struct Piece {
     pub start: u64, // in the file
     pub length: u64,
@@ -92,7 +92,7 @@ impl ArchiveItem {
             },
             EntryType::GNUSparse => Content::SparseFile {
                 size: entry.size(),
-                pieces: sparse_pieces(entry, archive_file)?,
+                pieces: sparse_pieces(entry, archive_file)?.into(),
             },
             _ => Content::File {
                 size: entry.size(),

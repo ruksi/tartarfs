@@ -1,4 +1,5 @@
 use super::entry::{encode_comment, encode_label, BLOCK_SIZE, MAX_COMMENT_SIZE};
+use crate::tartarfs::index::Location;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
@@ -74,19 +75,19 @@ impl Tail {
 
     /// Change a header that differs in one block at most, as only that is safe to do in place.
     /// Return whether the archive has the new header now.
-    pub fn replace_header(&self, range: &Range<u64>, header: &[u8]) -> io::Result<bool> {
-        if range.end - range.start != header.len() as u64 {
+    pub fn replace_header(&self, entry: &Location, header: &[u8]) -> io::Result<bool> {
+        if entry.content - entry.start != header.len() as u64 {
             return Ok(false);
         }
         let mut old_header = vec![0; header.len()];
         self.archive_file
-            .read_exact_at(&mut old_header, range.start)?;
+            .read_exact_at(&mut old_header, entry.start)?;
         let blocks = old_header.chunks(BLOCK_SIZE).zip(header.chunks(BLOCK_SIZE));
         let mut changed = blocks.enumerate().filter(|(_, (old, new))| old != new);
         match (changed.next(), changed.next()) {
             (None, _) => Ok(true),
             (Some((number, (_, block))), None) => {
-                let position = range.start + (number * BLOCK_SIZE) as u64;
+                let position = entry.start + (number * BLOCK_SIZE) as u64;
                 self.archive_file.write_all_at(block, position)?;
                 Ok(true)
             }

@@ -1,11 +1,12 @@
 use crate::tartarfs::index::ERASED_LABEL;
-use crate::test_utils::TestSetup;
+use crate::test_utils::{write_sparse_file, TestSetup};
 use crate::TartarFS;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{chown, symlink, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime};
 use tar::{Archive, Builder, EntryType, Header};
@@ -217,6 +218,7 @@ fn test_change_attributes() -> io::Result<()> {
     let changed = [
         ("", 0o750),
         ("original", 0o700),
+        ("original/note.txt", 0o600),
         ("new", 0o2755),
         ("new/note.txt", 0o604),
     ];
@@ -230,11 +232,8 @@ fn test_change_attributes() -> io::Result<()> {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
         fs::File::open(&path)?.set_modified(time)?;
     }
-    let path = mounted.mount_path.join("original/note.txt");
-    let original = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     let given_away = chown(mounted.mount_path.join("new"), Some(0), None);
 
-    assert_eq!(original.unwrap_err().kind(), ErrorKind::PermissionDenied);
     assert_eq!(given_away.unwrap_err().kind(), ErrorKind::PermissionDenied);
     let assert_same = |mounted: &TestSetup| -> io::Result<()> {
         for (path, mode) in changed {
@@ -242,7 +241,7 @@ fn test_change_attributes() -> io::Result<()> {
             assert_eq!(metadata.mode() & 0o7777, mode, "mode of {path}");
             assert_eq!(metadata.modified()?, time, "time of {path}");
         }
-        mounted.assert_is_file("original/note.txt", Some(0o644), Some("hello"));
+        mounted.assert_is_file("original/note.txt", None, Some("hello"));
         mounted.assert_is_file("new/note.txt", None, Some("hello"));
         Ok(())
     };
@@ -257,6 +256,72 @@ fn test_change_attributes() -> io::Result<()> {
     // only the mount point gets an entry, as the archive has one for everything else
     let size_after = fs::metadata(&mounted.archive_path)?.len();
     assert_eq!(size_after, size_before + 512);
+    Ok(())
+}
+
+#[test]
+fn test_change_attributes_of_every_type() -> io::Result<()> {
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let long_name = "long".repeat(50);
+    let source_dir = TempDir::new()?;
+    let source = |name: &str| source_dir.path().join(name);
+    fs::write(source("note.txt"), "hello")?;
+    fs::write(source(&long_name), "long")?;
+    symlink("note.txt", source("link"))?;
+    write_sparse_file(&source("disk.img"))?;
+    let made_pipe = Command::new("mkfifo").arg(source("pipe")).status()?;
+    assert!(made_pipe.success());
+    let owner = |archive_path: &Path| -> io::Result<_> {
+        let mut archive = Archive::new(fs::File::open(archive_path)?);
+        let entry = archive
+            .entries()?
+            .last()
+            .expect("nothing is in the archive")?;
+        let name = entry.header().username_bytes().map(|name| name.to_owned());
+        Ok(name.filter(|name| !name.is_empty()))
+    };
+
+    for format in ["gnu", "pax", "ustar"] {
+        let option = format!("--format={format}");
+        let mut args = vec![
+            &option,
+            "--sort=name",
+            "disk.img",
+            "link",
+            "note.txt",
+            "pipe",
+        ];
+        args.extend((format == "gnu").then_some("--sparse"));
+        args.extend((format != "ustar").then_some(&*long_name));
+        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
+        let old_owner = owner(&mounted.archive_path)?;
+        let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+        for name in mounted.list("") {
+            let path = mounted.mount_path.join(name);
+            let changed = Command::new("touch")
+                .args(["--no-dereference", "--date=@1000000000"])
+                .arg(path)
+                .status()?;
+            assert!(changed.success());
+        }
+
+        let mounted = mounted.remount()?;
+        let extracted = mounted.extract()?;
+        for directory in [&mounted.mount_path, extracted.path()] {
+            for name in mounted.list("") {
+                let path = directory.join(&name);
+                let metadata = fs::symlink_metadata(&path)?;
+                let expected = fs::symlink_metadata(source_dir.path().join(&name))?;
+                assert_eq!(metadata.modified()?, time, "{format} {name:?}");
+                assert_eq!(metadata.mode(), expected.mode(), "{format} {name:?}");
+                if metadata.is_file() {
+                    let content = fs::read(source_dir.path().join(&name))?;
+                    assert!(fs::read(path)? == content, "{format} {name:?}");
+                }
+            }
+        }
+        assert_eq!(owner(&mounted.archive_path)?, old_owner, "{format}");
+    }
     Ok(())
 }
 

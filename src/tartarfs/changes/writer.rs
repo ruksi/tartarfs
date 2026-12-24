@@ -1,11 +1,11 @@
-use super::content::Source;
-use super::entry::encode_header;
 use super::tail::Tail;
-use super::{Changes, Item, Place, State};
+use super::unsaved::Unsaved;
+use super::{Changes, Place, State};
 use crate::inode::Inode;
-use crate::tartarfs::item::Content;
+use crate::tartarfs::index::Location;
+use crate::tartarfs::item::{Content, Piece};
 use fuser::Errno;
-use std::io::{self, Write};
+use std::io;
 use std::mem;
 use std::ops::Range;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -46,15 +46,6 @@ struct Round {
     is_last: bool,
 }
 
-/// An item as it was when saving it started.
-struct Unsaved {
-    inode: Inode,
-    version: u64,
-    header: Vec<u8>,
-    old_header: Option<Range<u64>>, // when the archive has the content
-    content: Option<Source>,        // only files have one
-}
-
 impl Changes {
     pub(super) fn save_until_finished(
         &self,
@@ -85,7 +76,7 @@ impl Changes {
     }
 
     fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
-        let mut batch = self.take_batch(round)?;
+        let mut batch = self.take_batch(round);
         debug!("Saving {} items", batch.len());
         // deleted entries come later than some that take over their path now, and would hide them
         let deleted = mem::take(&mut self.state_mut().deleted);
@@ -99,7 +90,7 @@ impl Changes {
         let mut batch = Vec::new();
         for inode in state.misplaced_items() {
             if state.item_mut(inode).is_some() {
-                batch.extend(self.unsaved(&state, inode).transpose()?);
+                batch.extend(state.unsaved(inode));
             }
         }
         drop(state);
@@ -111,12 +102,7 @@ impl Changes {
         if !batch.is_empty() {
             tail.append(|archive| {
                 for unsaved in batch {
-                    let start = archive.position();
-                    archive.write_all(&unsaved.header)?;
-                    if let Some(content) = &unsaved.content {
-                        content.copy_to(archive, &self.archive_file)?;
-                    }
-                    entries.push(start..archive.position());
+                    entries.push(unsaved.write_to(archive, &self.archive_file)?);
                 }
                 Ok(())
             })?;
@@ -135,8 +121,11 @@ impl Changes {
     fn save_changed_headers(&self, tail: &Tail, batch: &mut Vec<Unsaved>) -> io::Result<()> {
         let mut saved = Vec::new();
         for unsaved in mem::take(batch) {
-            let is_replaced = match &unsaved.old_header {
-                Some(old_header) => tail.replace_header(old_header, &unsaved.header)?,
+            let is_replaced = match unsaved.entry_with_same_content() {
+                Some(entry) => {
+                    let header = unsaved.encode_header(&self.archive_file)?;
+                    tail.replace_header(entry, &header)?
+                }
                 None => false,
             };
             match is_replaced {
@@ -158,7 +147,7 @@ impl Changes {
         Ok(())
     }
 
-    fn take_batch(&self, round: &Round) -> io::Result<Vec<Unsaved>> {
+    fn take_batch(&self, round: &Round) -> Vec<Unsaved> {
         let mut state = self.state_mut();
         if round.is_last {
             state.forget_deleted();
@@ -169,24 +158,10 @@ impl Changes {
             .unsaved
             .iter()
             .filter(|inode| {
-                let is_open = state.items[inode].writers > 0;
-                !is_open || round.includes_open_file(**inode)
+                !state.is_open_for_writing(**inode) || round.includes_open_file(**inode)
             })
-            .filter_map(|inode| self.unsaved(&state, *inode))
+            .filter_map(|inode| state.unsaved(*inode))
             .collect()
-    }
-
-    fn unsaved(&self, state: &State, inode: Inode) -> Option<io::Result<Unsaved>> {
-        let item = state.items.get(&inode)?;
-        let path = state.path(inode)?;
-        let header = encode_header(&path, &item.attributes);
-        Some(header.map(|header| Unsaved {
-            inode,
-            version: item.version,
-            header,
-            old_header: item.saved_header(),
-            content: state.source(inode).ok(),
-        }))
     }
 }
 
@@ -204,18 +179,26 @@ impl State {
 
     /// Note where the archive has an item now, unless it has changed since. Return the entries
     /// that nothing needs anymore.
-    fn mark_saved(&mut self, saved: &Unsaved, entry: Range<u64>) -> Vec<Range<u64>> {
+    fn mark_saved(&mut self, saved: &Unsaved, entry: Location) -> Vec<Range<u64>> {
         let item = self.items.get_mut(&saved.inode);
         let Some(item) = item.filter(|item| item.version == saved.version) else {
-            return vec![entry];
+            return vec![entry.range()];
         };
-        if let Content::File { offset, .. } = &mut item.attributes.content {
-            *offset = entry.start + saved.header.len() as u64;
+        match (&mut item.attributes.content, &saved.entry) {
+            (Content::File { offset, .. }, _) => *offset = entry.content,
+            (Content::SparseFile { pieces, .. }, Some(old_entry)) => {
+                let moved = pieces.iter().map(|piece| Piece {
+                    offset: piece.offset - old_entry.content + entry.content,
+                    ..*piece
+                });
+                *pieces = moved.collect();
+            }
+            _ => {}
         }
         item.staged = None;
         self.unsaved.remove(&saved.inode);
         let mut outdated = mem::take(&mut item.replaced);
-        outdated.extend(item.entry.replace(entry));
+        outdated.extend(item.entry.replace(entry).map(|entry| entry.range()));
         outdated
     }
 
@@ -227,17 +210,6 @@ impl State {
             .map(|(inode, _)| *inode)
             .collect();
         deleted.into_iter().for_each(|inode| self.forget(inode));
-    }
-}
-
-impl Item {
-    /// Where the archive has the header, if the rest of the entry is up to date.
-    pub fn saved_header(&self) -> Option<Range<u64>> {
-        let entry = self.entry.as_ref().filter(|_| self.staged.is_none())?;
-        match self.attributes.content {
-            Content::File { offset, .. } => Some(entry.start..offset),
-            _ => Some(entry.clone()),
-        }
     }
 }
 

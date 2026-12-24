@@ -1,5 +1,4 @@
 mod attributes;
-mod content;
 mod directories;
 mod entry;
 mod files;
@@ -7,13 +6,14 @@ mod original;
 mod tail;
 #[cfg(test)]
 mod tests;
+mod unsaved;
 mod writer;
 
-use super::index::{Index, ROOT};
+use super::index::{Index, Location, ROOT};
 use super::item::{ArchiveItem, Content};
+use super::source::Staged;
 use crate::inode::Inode;
 pub use attributes::NewAttributes;
-use content::Staged;
 use fuser::{Errno, FileAttr, FileType};
 use original::Original;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -37,8 +37,8 @@ pub const LONGEST_NAME: usize = 255;
 
 const NOT_POISONED: &str = "nothing panics while holding it";
 
-/// Items added while mounted. They are kept apart from the index, which never changes, and saved
-/// to the archive by a thread of their own.
+/// What has changed while mounted. It's kept apart from the index, which never changes, and saved
+/// to the archive by a thread of its own.
 pub struct Changes {
     archive_file: Arc<File>,
     index: Arc<Index>,
@@ -53,6 +53,7 @@ struct State {
     original: Original,
     items: HashMap<Inode, Item>,
     children: HashMap<Inode, AddedChildren>,
+    open_files: HashMap<Inode, Handles>,
     last_inode: Inode,
     unsaved: BTreeSet<Inode>,
     deleted: Vec<Range<u64>>, // entries that the archive still has
@@ -66,10 +67,8 @@ struct Item {
     place: Place,
     attributes: ArchiveItem,
     staged: Option<Staged>,
-    entry: Option<Range<u64>>, // the newest version in the archive
+    entry: Option<Location>,   // the newest version in the archive
     replaced: Vec<Range<u64>>, // deleted items that stay in the archive until it has this one
-    handles: u32,              // how many times a file is open
-    writers: u32,              // how many of them are for writing
     version: u64,
 }
 
@@ -77,6 +76,13 @@ enum Place {
     Root,
     Linked { parent: Inode, name: OsString },
     Deleted, // but still open
+}
+
+/// How many times a file is open.
+#[derive(Default)]
+struct Handles {
+    count: u32,
+    for_writing: u32,
 }
 
 /// What has been added to a directory. Listing goes by inode, as those never change.
@@ -102,6 +108,7 @@ impl Changes {
                 original: Original::new(Arc::clone(&index)),
                 items: HashMap::new(),
                 children: HashMap::new(),
+                open_files: HashMap::new(),
                 last_inode: Inode(index.len() as u64),
                 unsaved: BTreeSet::new(),
                 deleted: index.half_erased().to_vec(),
@@ -409,27 +416,33 @@ impl State {
         if let Some(item) = self.items.get_mut(&inode) {
             item.attributes.links = 0;
             item.version += 1;
-            if item.is_forgotten() {
-                self.forget(inode);
-            }
+            self.forget_if_deleted(inode);
         }
     }
 
     /// Delete an item, but let the archive have it for as long as it doesn't have the new one.
     fn replace(&mut self, inode: Inode, new_inode: Inode) {
         if let [Some(new), Some(old)] = self.items.get_disjoint_mut([&new_inode, &inode])
-            && new.saved_header().is_none()
-            && old.handles == 0
+            && !new.is_content_saved()
+            && !self.open_files.contains_key(&inode)
         {
-            new.replaced.extend(old.entry.take());
+            new.replaced
+                .extend(old.entry.take().map(|entry| entry.range()));
             new.replaced.append(&mut old.replaced);
         }
         self.delete(inode);
     }
 
+    fn forget_if_deleted(&mut self, inode: Inode) {
+        let is_deleted = |item: &Item| matches!(item.place, Place::Deleted);
+        if self.items.get(&inode).is_some_and(is_deleted) && !self.open_files.contains_key(&inode) {
+            self.forget(inode);
+        }
+    }
+
     fn forget(&mut self, inode: Inode) {
         if let Some(item) = self.items.remove(&inode) {
-            self.deleted.extend(item.entry);
+            self.deleted.extend(item.entry.map(|entry| entry.range()));
             self.deleted.extend(item.replaced);
         }
     }
@@ -443,13 +456,11 @@ impl Item {
             staged: None,
             entry: None,
             replaced: Vec::new(),
-            handles: 0,
-            writers: 0,
             version: 0,
         }
     }
 
-    fn is_forgotten(&self) -> bool {
-        matches!(self.place, Place::Deleted) && self.handles == 0
+    fn is_content_saved(&self) -> bool {
+        self.entry.is_some() && self.staged.is_none()
     }
 }

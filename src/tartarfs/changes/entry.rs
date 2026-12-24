@@ -1,5 +1,6 @@
 use crate::tartarfs::index::{ERASED_LABEL, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
+use fuser::FileType;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -45,12 +46,23 @@ fn skipped_header(entry_type: EntryType, name: &str, entry_size: u64) -> io::Res
 
 /// The blocks that come before the content of an entry, of which there are more when its path is
 /// long.
-pub fn encode_header(path: &Path, item: &ArchiveItem) -> io::Result<Vec<u8>> {
-    let mut header = Header::new_gnu();
+pub fn encode_header(
+    path: &Path,
+    item: &ArchiveItem,
+    old_header: Option<&Header>,
+) -> io::Result<Vec<u8>> {
+    let mut header = match (&item.content, old_header) {
+        // it has the start of the list of pieces, and the archive has the rest
+        (Content::SparseFile { .. }, Some(old_header)) => old_header.clone(),
+        _ => Header::new_gnu(),
+    };
     header.set_mode(item.mode.into());
     header.set_uid(item.uid.into());
     header.set_gid(item.gid.into());
     header.set_mtime(item.mtime_in_seconds());
+    if let Some(old_header) = old_header {
+        copy_owner_names(old_header, &mut header);
+    }
 
     let mut archive = Builder::new(Vec::new());
     match &item.content {
@@ -67,6 +79,7 @@ pub fn encode_header(path: &Path, item: &ArchiveItem) -> io::Result<Vec<u8>> {
             header.set_size(*size);
             archive.append_data(&mut header, path, io::empty())?;
         }
+        Content::SparseFile { .. } => archive.append_data(&mut header, path, io::empty())?,
         Content::Symlink { target } => {
             header.set_entry_type(EntryType::Symlink);
             header.set_size(0);
@@ -76,7 +89,38 @@ pub fn encode_header(path: &Path, item: &ArchiveItem) -> io::Result<Vec<u8>> {
                 Err(_) => archive.append_link(&mut header, path, target)?,
             }
         }
-        _ => unreachable!("nothing else can be added"),
+        Content::Special { file_type, device } => {
+            header.set_entry_type(match file_type {
+                FileType::CharDevice => EntryType::Char,
+                FileType::BlockDevice => EntryType::Block,
+                _ => EntryType::Fifo,
+            });
+            header.set_size(0);
+            header.set_device_major(libc::major((*device).into()))?;
+            header.set_device_minor(libc::minor((*device).into()))?;
+            archive.append_data(&mut header, path, io::empty())?;
+        }
     }
     Ok(archive.get_ref().clone())
+}
+
+/// Programs prefer the names of the owners to their numbers.
+fn copy_owner_names(from: &Header, to: &mut Header) {
+    let names = from.as_gnu().map(|gnu| (gnu.uname, gnu.gname));
+    let names = names.or_else(|| from.as_ustar().map(|ustar| (ustar.uname, ustar.gname)));
+    let (user, group) = names.unwrap_or_default();
+    let is_same_user = from.uid().ok() == to.uid().ok();
+    let is_same_group = from.gid().ok() == to.gid().ok();
+    if let Some(gnu) = to.as_gnu_mut() {
+        gnu.uname = if is_same_user {
+            user
+        } else {
+            Default::default()
+        };
+        gnu.gname = if is_same_group {
+            group
+        } else {
+            Default::default()
+        };
+    }
 }

@@ -2,7 +2,7 @@ use super::*;
 use fuser::BackgroundSession;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -199,4 +199,14 @@ impl TestSetup {
         names.sort();
         names
     }
+}
+
+/// A file with holes, in more pieces than fit in the first header of an archive.
+pub fn write_sparse_file(path: &Path) -> std::io::Result<()> {
+    let file = fs::File::create(path)?;
+    file.set_len(4_000_000)?;
+    for piece in 1..=30 {
+        file.write_all_at(&[piece as u8; 5_000], piece * 131_072)?;
+    }
+    Ok(())
 }

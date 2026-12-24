@@ -1,11 +1,8 @@
 use crate::inode::Inode;
-use crate::tartarfs::item::{Content, Piece};
+use crate::tartarfs::source::Source;
 use crate::TartarFS;
 use fuser::{Errno, FileHandle, LockOwner, OpenFlags, ReplyData, Request};
-use std::fs::File;
-use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use tracing::error;
 
 impl TartarFS {
@@ -20,53 +17,24 @@ impl TartarFS {
         _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let inode = Inode(inode_number);
         let range = offset..offset + u64::from(size);
-        let Some(item) = self.index.get(Inode(inode_number)) else {
-            let added = self
-                .changes()
-                .and_then(|changes| changes.read(Inode(inode_number), range));
-            return match added {
-                Ok(data) => reply.data(&data),
-                Err(e) => reply.error(e),
-            };
+        let data = match &self.changes {
+            Some(changes) => changes.read(inode, range),
+            None => self.read_original(inode, range),
         };
-        let whole_file;
-        let (file_size, pieces) = match &item.content {
-            Content::File { size, offset } => {
-                whole_file = [Piece {
-                    start: 0,
-                    length: *size,
-                    offset: *offset,
-                }];
-                (*size, &whole_file[..])
-            }
-            Content::SparseFile { size, pieces } => (*size, &pieces[..]),
-            _ => return reply.error(Errno::EISDIR),
-        };
-
-        let (start, end) = (range.start.min(file_size), range.end.min(file_size));
-        match read_pieces(&self.archive_file, pieces, start..end) {
+        match data {
             Ok(data) => reply.data(&data),
-            Err(e) => {
-                error!("Failed to read inode {} at {}: {}", inode_number, start, e);
-                reply.error(Errno::EIO);
-            }
+            Err(e) => reply.error(e),
         }
     }
-}
 
-/// Read a range of a file, with zeros where it has no pieces.
-fn read_pieces(archive_file: &File, pieces: &[Piece], range: Range<u64>) -> io::Result<Vec<u8>> {
-    let mut data = vec![0; (range.end - range.start) as usize];
-    let first = pieces.partition_point(|piece| piece.start + piece.length <= range.start);
-    for piece in &pieces[first..] {
-        if piece.start >= range.end {
-            break;
-        }
-        let start = piece.start.max(range.start);
-        let end = range.end.min(piece.start + piece.length);
-        let target = (start - range.start) as usize..(end - range.start) as usize;
-        archive_file.read_exact_at(&mut data[target], piece.offset + (start - piece.start))?;
+    fn read_original(&self, inode: Inode, range: Range<u64>) -> Result<Vec<u8>, Errno> {
+        let item = self.index.get(inode).ok_or(Errno::ENOENT)?;
+        let source = Source::new(item, None)?;
+        source.read(&self.archive_file, range).map_err(|e| {
+            error!("Failed to read inode {}: {}", inode.0, e);
+            Errno::EIO
+        })
     }
-    Ok(data)
 }

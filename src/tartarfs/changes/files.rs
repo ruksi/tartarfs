@@ -1,8 +1,9 @@
-use super::content::{Source, Staged, MEMORY_LIMIT};
 use super::{Changes, Item, State};
 use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
+use crate::tartarfs::source::{Data, Source, Staged, MEMORY_LIMIT};
 use fuser::{Errno, FileAttr};
+use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::io;
 use std::ops::Range;
@@ -20,39 +21,28 @@ impl Changes {
     ) -> Result<FileAttr, Errno> {
         let mut state = self.changeable_state()?;
         let inode = self.insert(&mut state, parent, name, attributes)?;
+        state.open(inode, true);
         let item = state.file_mut(inode)?;
-        item.handles = 1;
-        item.writers = 1;
         Ok(item.attributes.get_file_attributes(inode))
     }
 
     pub fn open(&self, inode: Inode, is_for_writing: bool) -> Result<(), Errno> {
-        if self.index.get(inode).is_some() {
-            return match is_for_writing {
-                true => Err(Errno::EPERM),
-                false => Ok(()),
-            };
+        if is_for_writing && self.index.get(inode).is_some() {
+            return Err(Errno::EPERM);
         }
         let mut state = match is_for_writing {
             true => self.changeable_state()?,
             false => self.state_mut(),
         };
-        let item = state.items.get_mut(&inode).ok_or(Errno::ENOENT)?;
-        item.handles += 1;
-        item.writers += u32::from(is_for_writing);
+        state.attributes(inode).ok_or(Errno::ENOENT)?;
+        state.open(inode, is_for_writing);
         Ok(())
     }
 
     pub fn close(&self, inode: Inode, is_for_writing: bool) {
         let mut state = self.state_mut();
-        let Some(item) = state.items.get_mut(&inode) else {
-            return;
-        };
-        item.handles -= 1;
-        item.writers -= u32::from(is_for_writing);
-        if item.is_forgotten() {
-            state.forget(inode);
-        }
+        state.close(inode, is_for_writing);
+        state.forget_if_deleted(inode);
         if !state.unsaved.is_empty() || !state.deleted.is_empty() {
             self.save_soon(&mut state);
         }
@@ -61,12 +51,12 @@ impl Changes {
     pub fn read(&self, inode: Inode, range: Range<u64>) -> Result<Vec<u8>, Errno> {
         loop {
             let source = self.state().source(inode)?;
-            let (start, end) = (range.start.min(source.size()), range.end.min(source.size()));
-            let data = source.read(&self.archive_file, start..end);
+            let data = source.read(&self.archive_file, range.clone());
             // the archive can have something else there if the file was moved meanwhile
-            if source.staged.is_some() || self.state().has_source(inode, &source) {
+            let is_staged = matches!(source.data, Data::Staged(_));
+            if is_staged || self.state().has_source(inode, &source) {
                 return data.map_err(|e| {
-                    error!("Failed to read inode {} at {}: {}", inode.0, start, e);
+                    error!("Failed to read inode {}: {}", inode.0, e);
                     Errno::EIO
                 });
             }
@@ -104,8 +94,8 @@ impl Changes {
         loop {
             let mut state = self.changeable_state()?;
             let source = state.source(inode)?;
-            let new_size = edit.new_size(source.size());
-            if let Some(Staged::InMemory(_)) = source.staged
+            let new_size = edit.new_size(source.size);
+            if let Data::Staged(Staged::InMemory(_)) = source.data
                 && new_size <= MEMORY_LIMIT
             {
                 drop(source); // otherwise the content would be copied
@@ -118,8 +108,10 @@ impl Changes {
             drop(state);
 
             // others can go on during the slow part, so check afterwards what they did
-            let mut staged = match &source.staged {
-                Some(staged @ Staged::OnDisk(_)) if new_size >= source.size() => staged.clone(),
+            let mut staged = match &source.data {
+                Data::Staged(staged @ Staged::OnDisk(_)) if new_size >= source.size => {
+                    staged.clone()
+                }
                 _ => source.stage(&self.archive_file, &self.staging_directory, new_size)?,
             };
             edit.apply(&mut staged)?;
@@ -184,21 +176,35 @@ impl Edit<'_> {
 }
 
 impl State {
+    fn open(&mut self, inode: Inode, is_for_writing: bool) {
+        let handles = self.open_files.entry(inode).or_default();
+        handles.count += 1;
+        handles.for_writing += u32::from(is_for_writing);
+    }
+
+    fn close(&mut self, inode: Inode, is_for_writing: bool) {
+        if let Entry::Occupied(mut handles) = self.open_files.entry(inode) {
+            handles.get_mut().count -= 1;
+            handles.get_mut().for_writing -= u32::from(is_for_writing);
+            if handles.get().count == 0 {
+                handles.remove();
+            }
+        }
+    }
+
+    pub fn is_open_for_writing(&self, inode: Inode) -> bool {
+        let handles = self.open_files.get(&inode);
+        handles.is_some_and(|handles| handles.for_writing > 0)
+    }
+
     fn file_mut(&mut self, inode: Inode) -> Result<&mut Item, Errno> {
         // what the archive had when it was mounted isn't here, and never changes
         self.items.get_mut(&inode).ok_or(Errno::EPERM)
     }
 
     pub fn source(&self, inode: Inode) -> Result<Source, Errno> {
-        let item = self.items.get(&inode).ok_or(Errno::ENOENT)?;
-        match item.attributes.content {
-            Content::File { size, offset } => Ok(Source {
-                staged: item.staged.clone(),
-                location: offset..offset + size,
-            }),
-            Content::Directory(_) => Err(Errno::EISDIR),
-            _ => Err(Errno::EINVAL),
-        }
+        let staged = self.items.get(&inode).and_then(|item| item.staged.clone());
+        Source::new(self.attributes(inode).ok_or(Errno::ENOENT)?, staged)
     }
 
     fn has_source(&self, inode: Inode, source: &Source) -> bool {

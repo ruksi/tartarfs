@@ -3,6 +3,7 @@ mod index;
 mod item;
 mod operations;
 mod skipping_reader;
+mod source;
 
 use crate::inode::Inode;
 use changes::{Changes, NewAttributes};
@@ -228,12 +229,11 @@ fn lock(result: Result<(), TryLockError>) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::TestSetup;
+    use crate::test_utils::{write_sparse_file, TestSetup};
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{symlink, FileExt, FileTypeExt, MetadataExt, PermissionsExt};
-    use std::path::Path;
+    use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
     use std::process::Command;
     use tempfile::TempDir;
 
@@ -491,16 +491,6 @@ mod tests {
         )?;
 
         assert_eq!(mounted.list(""), ["note.txt"]);
-        Ok(())
-    }
-
-    /// A file with holes, in more pieces than fit in the first header of an archive.
-    fn write_sparse_file(path: &Path) -> std::io::Result<()> {
-        let file = fs::File::create(path)?;
-        file.set_len(4_000_000)?;
-        for piece in 1..=30 {
-            file.write_all_at(&[piece as u8; 5_000], piece * 131_072)?;
-        }
         Ok(())
     }
 

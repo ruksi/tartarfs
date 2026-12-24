@@ -19,10 +19,24 @@ pub const VOLUME_LABEL: u8 = b'V';
 /// The name of deleted entries that are being erased.
 pub const ERASED_LABEL: &str = "erased by tartarfs";
 
+/// Where an entry is in the archive.
+#[derive(Clone)]
+pub struct Location {
+    pub start: u64,
+    pub content: u64, // after the header
+    pub end: u64,
+}
+
+impl Location {
+    pub fn range(&self) -> Range<u64> {
+        self.start..self.end
+    }
+}
+
 /// The items of an archive as a tree, where an inode is a position in the list, counted from 1.
 pub struct Index {
     items: Vec<ArchiveItem>,
-    entries: Vec<Option<Range<u64>>>, // where the archive has the newest one of each item
+    entries: Vec<Option<Location>>, // the newest one of each item
     half_erased: Vec<Range<u64>>,
     end: u64,
 }
@@ -49,7 +63,12 @@ impl Index {
                 }
             } else if !entry_type.is_pax_global_extensions() {
                 refuse_pax_sparse_file(&mut entry)?;
-                index.add_entry(&entry, start..index.end, archive_file)?;
+                let location = Location {
+                    start,
+                    content: entry.raw_file_position(),
+                    end: index.end,
+                };
+                index.add_entry(&entry, location, archive_file)?;
             }
         }
 
@@ -98,14 +117,14 @@ impl Index {
         self.children(parent)?.get(name).copied()
     }
 
-    pub fn entry(&self, inode: Inode) -> Option<&Range<u64>> {
+    pub fn entry(&self, inode: Inode) -> Option<&Location> {
         self.entries.get(inode.0 as usize - 1)?.as_ref()
     }
 
     fn add_entry(
         &mut self,
         entry: &Entry<impl Read>,
-        range: Range<u64>,
+        location: Location,
         archive_file: &File,
     ) -> io::Result<()> {
         let path = entry.path()?;
@@ -114,7 +133,7 @@ impl Index {
         let names = names_inside_archive(&path);
         let Some((name, ancestors)) = names.split_last() else {
             self.update_directory(ROOT, ArchiveItem::from_entry(entry, archive_file)?);
-            self.entries[ROOT.0 as usize - 1] = Some(range);
+            self.entries[ROOT.0 as usize - 1] = Some(location);
             return Ok(());
         };
 
@@ -128,7 +147,7 @@ impl Index {
         } else {
             let item = ArchiveItem::from_entry(entry, archive_file)?;
             let inode = self.insert(parent, name, item);
-            self.entries[inode.0 as usize - 1] = Some(range);
+            self.entries[inode.0 as usize - 1] = Some(location);
         }
         Ok(())
     }
