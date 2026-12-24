@@ -3,7 +3,7 @@
 > The most delicious of filesystems, although a bit raw. 😋
 
 TartarFS is a simple FUSE filesystem that allows you to navigate [tar](https://en.wikipedia.org/wiki/Tar_(computing))
-file's contents as if it were a directory. You can also add files to it with `--write`.
+file's contents as if it were a directory. With `--write`, you can also create, edit, move and delete files in it.
 
 Dependencies:
 
@@ -28,18 +28,22 @@ fusermount3 -u out
 umount out
 ```
 
-Adding files:
+Changing files:
 
 ```bash
 # creates the tar file if it doesn't exist
 cargo run -- --write $PWD/files.tar $PWD/out
 ```
 
-What you add is saved to the tar file as you go, and you can change, rename and delete it until you unmount.
-What the tar file already had when it was mounted can't be changed.
+You can then create, edit, move, link and delete files as in any other directory, also the ones that the tar file
+already had. Changes are saved to the tar file as you go.
 
-- After unmounting, wait for the process to exit, as it saves the last files before that.
-- If the process is killed, you can lose files from the last few seconds and files that were still open.
+- There is no undo. What you delete or replace is erased from the tar file.
+- After unmounting, wait for the process to exit, as it saves the last changes before that.
+- If the process is killed, you can lose changes from the last few seconds and changes to files that were still open.
   The tar file stays readable, and everything that a program has synced with `fsync` is there.
-- Rewriting or deleting something erases the old content, but can leave a gap of the same size in the tar file.
-- Hard links, pipes and devices can't be added.
+- Editing any part of a file saves the whole file again and leaves a gap where it was. Gaps take no disk space on most
+  filesystems, but they count in the size of the tar file, and copying or uploading it can fill them with zeros.
+  Files that change all the time, like databases, work but are slow and make the tar file grow a lot.
+- Extended attributes that the tar file has for a file, like ACLs, are lost when you change the file.
+- Pipes and devices can't be added.

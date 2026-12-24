@@ -12,7 +12,7 @@ pub struct Args {
     pub archive_path: String,
     pub mount_path: String,
 
-    /// Allow adding files, which are saved to the archive
+    /// Allow changing files, which saves them to the archive
     #[arg(long)]
     pub write: bool,
 }

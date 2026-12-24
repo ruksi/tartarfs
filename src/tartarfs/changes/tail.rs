@@ -321,7 +321,7 @@ fn refuse_data_after_end(archive_file: &File, end: u64) -> io::Result<()> {
                 true => Ok(()),
                 false => Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "it has something after its end, which adding files would write over",
+                    "it has something after its end, which saving changes would write over",
                 )),
             };
         }
