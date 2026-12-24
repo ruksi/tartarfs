@@ -7,6 +7,14 @@ pub struct Ranges {
     ends: BTreeMap<u64, u64>, // by where they start, and never next to each other
 }
 
+impl From<Range<u64>> for Ranges {
+    fn from(range: Range<u64>) -> Self {
+        let mut ranges = Ranges::default();
+        ranges.add(range);
+        ranges
+    }
+}
+
 impl Ranges {
     pub fn add(&mut self, range: Range<u64>) {
         if range.is_empty() {

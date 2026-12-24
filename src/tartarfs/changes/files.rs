@@ -1,4 +1,4 @@
-use super::state::State;
+use super::state::{Item, State};
 use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
@@ -7,9 +7,48 @@ use fuser::{Errno, FileAttr};
 use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::ops::Range;
-use tracing::error;
+use std::sync::RwLockWriteGuard;
+use tracing::{error, warn};
+
+/// How large a deleted file can be to copy it for the programs that have it open. The archive has
+/// the others until they are closed.
+const MOST_COPIED: u64 = 64 * 1024 * 1024;
+
+/// How often to try, as something can change the file while it's copied.
+const MOST_COPIES: usize = 3;
 
 impl Changes {
+    /// Get the state to take a name from an item. If that will delete a file which programs have
+    /// open, get a copy too, so that the archive doesn't have to keep it.
+    pub(super) fn copy_if_open<'a>(
+        &'a self,
+        parent: Inode,
+        name: &OsStr,
+        lock_state: impl Fn(&'a Self) -> Result<RwLockWriteGuard<'a, State>, Errno>,
+    ) -> Result<(RwLockWriteGuard<'a, State>, Option<Staged>), Errno> {
+        let mut state = lock_state(self)?;
+        for _ in 0..MOST_COPIES {
+            let Some((inode, source)) = state.only_in_archive(parent, name) else {
+                break;
+            };
+            drop(state);
+            let copy = source.stage_everything(&self.archive_file, &self.staging_directory);
+            state = lock_state(self)?;
+            let is_same = state
+                .only_in_archive(parent, name)
+                .is_some_and(|(other, current)| other == inode && current.is_same_as(&source));
+            match copy {
+                Ok(copy) if is_same => return Ok((state, Some(copy))),
+                Err(e) if is_same => {
+                    warn!("Failed to copy a deleted file that is still open: {}", e);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok((state, None))
+    }
+
     /// Add an empty file that is open for writing.
     pub fn create(
         &self,
@@ -161,6 +200,18 @@ impl State {
                 handles.remove();
             }
         }
+    }
+
+    /// Get an open file that has only one name, and that couldn't be read without the archive.
+    fn only_in_archive(&self, parent: Inode, name: &OsStr) -> Option<(Inode, Source)> {
+        let inode = self.child(parent, name)?;
+        let needs_archive = self.items.get(&inode).is_none_or(Item::needs_archive);
+        let is_last_name = self.attributes(inode)?.links == 1;
+        if !needs_archive || !is_last_name || !self.open_files.contains_key(&inode) {
+            return None;
+        }
+        let source = self.source(inode).ok()?;
+        (source.size <= MOST_COPIED).then_some((inode, source))
     }
 
     pub fn is_open_for_writing(&self, inode: Inode) -> bool {

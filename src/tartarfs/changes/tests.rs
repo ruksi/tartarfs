@@ -1516,6 +1516,54 @@ fn test_delete_an_open_file() -> io::Result<()> {
 }
 
 #[test]
+fn test_archive_without_deleted_files_that_are_open() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    let large = "large".repeat(300_000);
+    let contents = [
+        ("small", "small"),
+        ("large", &large),
+        ("edited", &large),
+        ("replaced", "old"),
+    ];
+    let mut open = Vec::new();
+    for (name, content) in contents {
+        write_synced(path(name), content)?;
+        let mut options = fs::OpenOptions::new();
+        open.push((
+            options.read(true).write(true).open(path(name))?,
+            content.to_owned(),
+        ));
+    }
+    let (file, content) = &mut open[2];
+    file.write_all_at(b"edited", 700_000)?;
+    content.replace_range(700_000..700_006, "edited");
+
+    for name in ["small", "large", "edited"] {
+        fs::remove_file(path(name))?;
+    }
+    fs::write(path("new"), "new")?;
+    fs::rename(path("new"), path("replaced"))?;
+    fs::File::open(path("replaced"))?.sync_all()?;
+
+    let extracted = describe(mounted.extract()?.path())?;
+    assert_eq!(extracted, describe(&mounted.mount_path)?);
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    assert!(!archive.contains("large"), "deleted content is left");
+    for (file, content) in &mut open {
+        file.write_all_at(b"more", content.len() as u64)?;
+        content.push_str("more");
+        let mut found = vec![0; content.len()];
+        file.read_exact_at(&mut found, 0)?;
+        assert!(found == content.as_bytes(), "a deleted file has changed");
+    }
+    drop(open);
+    let mounted = mounted.remount()?;
+    assert_eq!(describe(&mounted.mount_path)?, extracted);
+    Ok(())
+}
+
+#[test]
 fn test_write_in_parallel() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let shared = fs::File::create(mounted.mount_path.join("shared.bin"))?;

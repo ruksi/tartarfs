@@ -44,7 +44,8 @@ pub struct Item {
     pub version: u64,
     pub names_version: u64,
     pub content_version: u64,
-    pub move_count: u64, // of the content inside the archive
+    pub move_count: u64, // of the content inside the archive, and out of it
+    pub is_apart: bool,  // staged as a whole, as it's only for the programs that have it open
 }
 
 #[derive(Clone)]
@@ -267,8 +268,10 @@ impl State {
         }
     }
 
-    /// Take a name from an item, which is deleted if it has no others.
-    pub fn unlink(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
+    /// Take a name from an item, which is deleted if it has no others. Programs that have it open
+    /// can go on with a copy.
+    pub fn unlink(&mut self, parent: Inode, name: &OsStr, inode: Inode, copy: Option<Staged>) {
+        self.set_apart(inode, copy);
         self.remove_child(parent, name);
         self.remove_name(parent, name, inode);
         self.forget_if_deleted(inode);
@@ -276,12 +279,19 @@ impl State {
 
     /// Take a name from an item that a new one has now. If it's deleted, let the archive have it
     /// for as long as it doesn't have the new one.
-    pub fn replace(&mut self, parent: Inode, name: &OsStr, inode: Inode, new_inode: Inode) {
+    pub fn replace(
+        &mut self,
+        parent: Inode,
+        name: &OsStr,
+        (inode, copy): (Inode, Option<Staged>),
+        new_inode: Inode,
+    ) {
+        self.set_apart(inode, copy);
         self.remove_name(parent, name, inode);
         let is_open = self.open_files.contains_key(&inode);
         if let Some(old) = self
             .item_mut(inode)
-            .filter(|old| old.is_deleted() && !is_open)
+            .filter(|old| old.is_deleted() && !(is_open && old.needs_archive()))
         {
             let mut entries = mem::take(&mut old.replaced);
             entries.extend(old.entry.take());
@@ -290,6 +300,16 @@ impl State {
             }
         }
         self.forget_if_deleted(inode);
+    }
+
+    fn set_apart(&mut self, inode: Inode, copy: Option<Staged>) {
+        if copy.is_some()
+            && let Some(item) = self.item_mut(inode)
+        {
+            item.staged = copy;
+            item.is_apart = true;
+            item.move_count += 1;
+        }
     }
 
     fn remove_name(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
@@ -347,17 +367,27 @@ impl State {
     }
 
     pub fn forget_if_deleted(&mut self, inode: Inode) {
-        let is_deleted = self.items.get(&inode).is_some_and(Item::is_deleted);
-        if is_deleted && !self.open_files.contains_key(&inode) {
+        let Some(item) = self.items.get(&inode).filter(|item| item.is_deleted()) else {
+            return;
+        };
+        if !self.open_files.contains_key(&inode) {
             self.forget(inode);
+        } else if !item.needs_archive() {
+            self.delete_entries(inode);
         }
     }
 
     pub fn forget(&mut self, inode: Inode) {
-        if let Some(item) = self.items.remove(&inode) {
+        self.delete_entries(inode);
+        if self.items.remove(&inode).is_some() {
             self.original.delete(inode);
+        }
+    }
+
+    fn delete_entries(&mut self, inode: Inode) {
+        if let Some(item) = self.items.get_mut(&inode) {
             self.moved.remove(&inode);
-            let entries = item.replaced.into_iter().chain(item.entry);
+            let entries = item.replaced.drain(..).chain(item.entry.take());
             match self.detached.remove(&inode) {
                 true => self.uncovered.extend(entries),
                 false => self.deleted.extend(entries),
@@ -381,6 +411,7 @@ impl Item {
             names_version: 0,
             content_version: 0,
             move_count: 0,
+            is_apart: false,
         }
     }
 
@@ -395,6 +426,11 @@ impl Item {
     /// Whether it only exists for the programs that have it open.
     pub fn is_deleted(&self) -> bool {
         self.attributes.links == 0
+    }
+
+    /// Whether some of the content is only in the archive.
+    pub fn needs_archive(&self) -> bool {
+        self.entry.is_some() && !self.is_apart
     }
 
     fn position(&self, parent: Inode, name: &OsStr) -> Option<usize> {

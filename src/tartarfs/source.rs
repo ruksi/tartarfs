@@ -106,37 +106,50 @@ impl Source {
         new_size: u64,
     ) -> io::Result<Staged> {
         let size = self.size.min(new_size);
-        let mut staged = match (&self.staged, &self.archived) {
-            (Some(staged), _) => staged.clone(),
-            (None, archived) => {
-                let mut edited = Ranges::default();
-                if let Archived::Pieces(_) = archived {
-                    edited.add(0..size); // since new entries have all of it
-                }
-                Staged {
-                    store: Store::InMemory(Arc::default()),
-                    recent: Arc::new(edited.clone()),
-                    edited: Arc::new(edited),
-                }
-            }
+        let (mut edited, mut recent) = match (&self.staged, &self.archived) {
+            (Some(staged), _) => (Ranges::clone(&staged.edited), Ranges::clone(&staged.recent)),
+            (None, Archived::Whole { .. }) => Default::default(),
+            // since new entries have all of it
+            (None, Archived::Pieces(_)) => (Ranges::from(0..size), Ranges::from(0..size)),
         };
-        Arc::make_mut(&mut staged.edited).cut(size);
-        Arc::make_mut(&mut staged.recent).cut(size);
-        if new_size <= MEMORY_LIMIT {
-            staged.store = Store::InMemory(Arc::new(self.read(archive_file, 0..size)?));
-            return Ok(staged);
-        }
+        edited.cut(size);
+        recent.cut(size);
+        let store = match new_size <= MEMORY_LIMIT {
+            true => Store::InMemory(Arc::new(self.read(archive_file, 0..size)?)),
+            false => Store::OnDisk(self.copy(&edited, archive_file, directory)?),
+        };
+        Ok(Staged {
+            store,
+            edited: Arc::new(edited),
+            recent: Arc::new(recent),
+        })
+    }
 
-        // without a name, so that it goes away with the program
+    /// Copy everything to where it can be edited, so that nothing needs the archive to have it.
+    pub fn stage_everything(&self, archive_file: &File, directory: &Path) -> io::Result<Staged> {
+        let everything = Arc::new(Ranges::from(0..self.size));
+        let store = match self.size <= MEMORY_LIMIT {
+            true => Store::InMemory(Arc::new(self.read(archive_file, 0..self.size)?)),
+            false => Store::OnDisk(self.copy(&everything, archive_file, directory)?),
+        };
+        Ok(Staged {
+            store,
+            edited: Arc::clone(&everything),
+            recent: everything,
+        })
+    }
+
+    /// Copy parts to the same places in a file without a name, so that it goes away with the
+    /// program.
+    fn copy(&self, parts: &Ranges, archive_file: &File, directory: &Path) -> io::Result<Arc<File>> {
         let file = tempfile::tempfile_in(directory).or_else(|_| tempfile::tempfile())?;
-        for range in staged.edited.iter() {
-            for start in range.clone().step_by(COPY_SIZE) {
-                let end = range.end.min(start + COPY_SIZE as u64);
+        for part in parts.iter() {
+            for start in part.clone().step_by(COPY_SIZE) {
+                let end = part.end.min(start + COPY_SIZE as u64);
                 file.write_all_at(&self.read(archive_file, start..end)?, start)?;
             }
         }
-        staged.store = Store::OnDisk(Arc::new(file));
-        Ok(staged)
+        Ok(Arc::new(file))
     }
 
     /// Whether nothing has happened to the file between two looks at it.

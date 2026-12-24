@@ -342,7 +342,9 @@ impl State {
     fn mark_saved(&mut self, saved: &Unsaved, written: Written) -> Vec<Location> {
         let is_hiding = saved.hidden_by(&written).map(|entry| entry.start);
         let mut links = written.links;
-        let Some(item) = self.items.get_mut(&saved.inode) else {
+        let item = self.items.get_mut(&saved.inode);
+        let item = item.filter(|item| !item.is_deleted() || item.needs_archive());
+        let Some(item) = item else {
             let links = links.into_iter().flatten();
             return links.chain(written.content).collect();
         };

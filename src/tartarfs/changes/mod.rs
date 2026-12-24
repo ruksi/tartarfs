@@ -191,13 +191,13 @@ impl Changes {
     }
 
     pub fn remove(&self, parent: Inode, name: &OsStr) -> Result<(), Errno> {
-        let mut state = self.unfinished_state()?;
+        let (mut state, copy) = self.copy_if_open(parent, name, Self::unfinished_state)?;
         let inode = state.child(parent, name).ok_or(Errno::ENOENT)?;
         if state.has_children(inode) {
             return Err(Errno::ENOTEMPTY);
         }
 
-        state.unlink(parent, name, inode);
+        state.unlink(parent, name, inode, copy);
         state.mark_children_changed(parent);
         self.save_soon(&mut state);
         Ok(())
@@ -212,7 +212,7 @@ impl Changes {
         if new_name.len() > LONGEST_NAME {
             return Err(Errno::ENAMETOOLONG);
         }
-        let mut state = self.changeable_state()?;
+        let (mut state, copy) = self.copy_if_open(new_parent, new_name, Self::changeable_state)?;
         let replaced = state.child(new_parent, new_name);
         if !is_replacing && replaced.is_some() {
             return Err(Errno::EEXIST);
@@ -227,7 +227,7 @@ impl Changes {
 
         state.rename(inode, (parent, name), (new_parent, new_name));
         if let Some(replaced) = replaced {
-            state.replace(new_parent, new_name, replaced, inode);
+            state.replace(new_parent, new_name, (replaced, copy), inode);
         }
         state.mark_moved(inode, new_parent, new_name);
         state.mark_children_changed(parent);
