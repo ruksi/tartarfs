@@ -186,20 +186,20 @@ impl Changes {
         saved: impl Iterator<Item = (&'a Unsaved, Written)>,
     ) -> io::Result<()> {
         let mut state = self.state_mut();
-        let mut hiding = Vec::new();
+        let mut first = Vec::new();
         let mut others = Vec::new();
         for (unsaved, written) in saved {
-            let is_hiding = unsaved.hidden_by(&written).map(|entry| entry.start);
+            let erased_first = unsaved.erased_first(&written);
             let outdated = state.mark_saved(unsaved, written).into_iter();
             for entry in outdated {
-                match is_hiding == Some(entry.start) {
-                    true => hiding.push(entry),
+                match erased_first.contains(&entry.start) {
+                    true => first.push(entry),
                     false => others.push(entry),
                 }
             }
         }
         drop(state);
-        self.discard_in_order(archive, [hiding, others])
+        self.discard_in_order(archive, [first, others])
     }
 
     /// Erase entries in steps, as the disk could otherwise get the later ones first.
@@ -341,7 +341,7 @@ impl State {
     /// The new entries stay even if the item has changed again, as the archive can already have
     /// something else at the path of the older ones.
     fn mark_saved(&mut self, saved: &Unsaved, written: Written) -> Vec<Location> {
-        let is_hiding = saved.hidden_by(&written).map(|entry| entry.start);
+        let erased_first = saved.erased_first(&written);
         let mut links = written.links;
         let item = self.items.get_mut(&saved.inode);
         let item = item.filter(|item| !item.is_deleted() || item.needs_archive());
@@ -374,13 +374,13 @@ impl State {
             let has_links = has_links || older.iter().any(|entry| entry.is_hard_link);
             item.replaced.extend(older);
             item.replaced.extend(links.into_iter().flatten());
-            let hiding = |entry: &mut Location| Some(entry.start) == is_hiding;
-            let hiding = item.replaced.extract_if(.., hiding).collect();
+            let is_first = |entry: &mut Location| erased_first.contains(&entry.start);
+            let first = item.replaced.extract_if(.., is_first).collect();
             if has_new_entry || has_links {
                 item.needs_new_entry = has_links || item.is_before_replaced();
             }
             self.moved.insert(saved.inode);
-            return hiding;
+            return first;
         }
         for (name, link) in item.names.iter_mut().skip(1).zip(&mut links) {
             name.link = link.take().or(name.link.take());

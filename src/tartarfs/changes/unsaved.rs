@@ -28,6 +28,7 @@ pub struct Unsaved {
     replaced: Vec<Location>,
     links: Vec<HardLink>,
     pub needs_new_entry: bool,
+    is_covered: bool, // so that older entries would show without something else in the archive
     pub staged: Option<Staged>,
     has_grown: bool, // so that the archive has the content already
 }
@@ -63,6 +64,7 @@ impl State {
         let staged = self.items.get_mut(&inode)?.staged.as_mut();
         let staged = staged.map(Staged::start_saving);
         let item = self.items.get(&inode)?;
+        let is_covered = self.detached.contains(&inode);
         let links = item.names.iter().skip(1).map(|name| {
             Some(HardLink {
                 path: self.path_in(name.parent, &name.name)?,
@@ -80,7 +82,8 @@ impl State {
             hidden_above: self.end_of_hidden_above(inode),
             replaced: item.replaced.clone(),
             links: links.collect::<Option<_>>()?,
-            needs_new_entry: item.needs_new_entry,
+            needs_new_entry: item.needs_new_entry || is_covered,
+            is_covered,
             staged,
             has_grown: false,
         })
@@ -262,7 +265,7 @@ impl Unsaved {
         let hidden = self.hidden.iter();
         let others = self.replaced.iter().chain(&self.entry);
         let links = self.links.iter().filter_map(|link| link.entry.as_ref());
-        let before: Vec<_> = match self.erased_first() {
+        let before: Vec<_> = match self.shown_next() {
             Some(_) => hidden.collect(),
             None => hidden.chain(others).chain(links).collect(),
         };
@@ -272,7 +275,7 @@ impl Unsaved {
 
     /// The older entry that new ones can come before, as they show once it's erased. There's none if
     /// they have to come after all of them.
-    fn erased_first(&self) -> Option<&Location> {
+    fn shown_next(&self) -> Option<&Location> {
         match &self.replaced[..] {
             _ if !self.needs_new_entry => None, // links have to come after the content
             [] => self.entry.as_ref(),
@@ -281,11 +284,24 @@ impl Unsaved {
         }
     }
 
-    /// The older entry that the new ones came before, and which has to be erased before the others.
-    pub fn hidden_by(&self, written: &Written) -> Option<&Location> {
-        let content = written.content.as_ref()?;
-        self.erased_first()
-            .filter(|entry| entry.start > content.start)
+    /// Where the older entries start that have to be erased before the others: the one that the new
+    /// ones came before, or the ones that something else covers for now.
+    pub fn erased_first(&self, written: &Written) -> Vec<u64> {
+        let Some(content) = &written.content else {
+            return Vec::new();
+        };
+        let replaced = self.replaced.iter().map(|entry| entry.start);
+        if self.is_covered {
+            let last = replaced.clone().max();
+            let entry = self.entry.iter().map(|entry| entry.start);
+            return replaced
+                .chain(entry.filter(|start| Some(*start) < last))
+                .collect();
+        }
+        let next = self.shown_next().map(|entry| entry.start);
+        next.into_iter()
+            .filter(|start| *start > content.start)
+            .collect()
     }
 
     fn needs_new_link(&self, link: &HardLink) -> bool {

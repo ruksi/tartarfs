@@ -940,6 +940,41 @@ fn test_change_original_hard_links() -> io::Result<()> {
 }
 
 #[test]
+fn test_replace_a_link_to_an_older_version() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
+    for (entry_type, path, content) in [
+        (EntryType::Regular, "file", "older"),
+        (EntryType::Link, "link", ""),
+        (EntryType::Regular, "file", "newer"),
+    ] {
+        let mut header = Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_entry_type(entry_type);
+        header.set_size(content.len() as u64);
+        match entry_type {
+            EntryType::Link => builder.append_link(&mut header, path, "file")?,
+            _ => builder.append_data(&mut header, path, content.as_bytes())?,
+        }
+    }
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+
+    let mut replacing = fs::File::create(path("replacing"))?;
+    fs::rename(path("replacing"), path("link"))?;
+    fs::remove_file(path("file"))?;
+    fs::File::open(&mounted.mount_path)?.sync_all()?;
+
+    let extracted = describe(mounted.extract()?.path())?;
+    assert_eq!(extracted, describe(&mounted.mount_path)?);
+    replacing.write_all(b"new")?;
+    drop(replacing);
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("link", None, Some("new"));
+    assert_eq!(mounted.list(""), ["link"]);
+    Ok(())
+}
+
+#[test]
 fn test_add_hard_links() -> io::Result<()> {
     let source_dir = TempDir::new()?;
     let source = source_dir.path();

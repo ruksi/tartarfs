@@ -23,7 +23,7 @@ pub struct State {
     pub last_listing: u64,
     pub unsaved: BTreeSet<Inode>,
     pub moved: HashSet<Inode>, // the archive has them at a path that others can take
-    pub detached: HashSet<Inode>, // the archive has something else over them
+    pub detached: HashSet<Inode>, // the archive has something else over their older entries
     pub deleted: Vec<Location>, // entries that the archive still has
     pub uncovered: Vec<Location>, // older ones that would show without the deleted ones
     pub requested: Option<Urgency>,
@@ -298,6 +298,9 @@ impl State {
             if let Some(new) = self.item_mut(new_inode) {
                 new.replaced.append(&mut entries);
             }
+            if self.detached.remove(&inode) {
+                self.detached.insert(new_inode);
+            }
         }
         self.forget_if_deleted(inode);
     }
@@ -387,10 +390,16 @@ impl State {
     fn delete_entries(&mut self, inode: Inode) {
         if let Some(item) = self.items.get_mut(&inode) {
             self.moved.remove(&inode);
-            let entries = item.replaced.drain(..).chain(item.entry.take());
-            match self.detached.remove(&inode) {
-                true => self.uncovered.extend(entries),
-                false => self.deleted.extend(entries),
+            let is_before_replaced = item.is_before_replaced();
+            let replaced = item.replaced.drain(..);
+            let is_detached = self.detached.remove(&inode);
+            match is_detached {
+                true => self.uncovered.extend(replaced),
+                false => self.deleted.extend(replaced),
+            }
+            match is_detached && is_before_replaced {
+                true => self.uncovered.extend(item.entry.take()),
+                false => self.deleted.extend(item.entry.take()),
             }
         }
     }
