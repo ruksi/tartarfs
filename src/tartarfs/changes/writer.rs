@@ -24,9 +24,12 @@ const MOST_UNSAVED: u64 = 64 * 1024 * 1024;
 
 pub enum Request {
     Save(Urgency),
-    Reply(Waiting),
+    ReplyWhenTaken(Reply),
+    ReplyWhenSaved(Inode, Reply), // saves the inode even if it's open for writing
     Finish,
 }
+
+pub type Reply = Box<dyn FnOnce(Result<(), Errno>) + Send>;
 
 #[derive(Copy, Clone, PartialEq, PartialOrd)]
 pub enum Urgency {
@@ -34,16 +37,11 @@ pub enum Urgency {
     Now,
 }
 
-/// A program that waits until the archive has what has been added.
-pub struct Waiting {
-    pub inode: Option<Inode>, // saved even if it's open for writing
-    pub reply: Box<dyn FnOnce(Result<(), Errno>) + Send>,
-}
-
 /// What is saved at a time.
 #[derive(Default)]
 struct Round {
-    waiting: Vec<Waiting>,
+    waiting_for_room: Vec<Reply>,
+    waiting: Vec<(Inode, Reply)>,
     is_last: bool,
 }
 
@@ -63,15 +61,16 @@ impl Changes {
     ) -> io::Result<()> {
         let mut retry_at = None;
         loop {
-            let round = wait_for_round(&requests, retry_at);
-            let mut result = self.save_round(&mut archive, &round);
+            let mut round = wait_for_round(&requests, retry_at);
+            let mut result = self.save_round(&mut archive, &mut round);
             if round.is_last && result.is_ok() {
                 result = self.finish_archive(&mut archive);
             }
             let error = result.as_ref().err().map(error_number);
             self.state_mut().save_error = error;
-            for waiting in round.waiting {
-                (waiting.reply)(error.map_or(Ok(()), Err));
+            let replies = round.waiting.into_iter().map(|(_, reply)| reply);
+            for reply in replies.chain(round.waiting_for_room) {
+                reply(error.map_or(Ok(()), Err));
             }
             if let Err(e) = &result {
                 error!("Failed to save to the archive: {}", e);
@@ -98,9 +97,13 @@ impl Changes {
         )
     }
 
-    fn save_round(&self, archive: &mut ArchiveWriter, round: &Round) -> io::Result<()> {
+    fn save_round(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
         self.save_detached(archive)?;
         let mut batch = self.take_batch(round);
+        let last_error = self.state().save_error;
+        for reply in round.waiting_for_room.drain(..) {
+            reply(last_error.map_or(Ok(()), Err));
+        }
         debug!("Saving {} items", batch.items.len());
         // deleted entries come later than some that take over their path now, and would hide them
         self.discard_in_order(archive, [batch.uncovered, batch.deleted])?;
@@ -423,13 +426,14 @@ impl Round {
             || self
                 .waiting
                 .iter()
-                .any(|waiting| waiting.inode == Some(inode))
+                .any(|(waiting_for, _)| *waiting_for == inode)
     }
 
     fn add(&mut self, request: Request) {
         match request {
             Request::Save(_) => {}
-            Request::Reply(waiting) => self.waiting.push(waiting),
+            Request::ReplyWhenTaken(reply) => self.waiting_for_room.push(reply),
+            Request::ReplyWhenSaved(inode, reply) => self.waiting.push((inode, reply)),
             Request::Finish => self.is_last = true,
         }
     }

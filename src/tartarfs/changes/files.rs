@@ -1,4 +1,5 @@
 use super::state::{Item, State};
+use super::writer::Request;
 use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
@@ -116,7 +117,7 @@ impl Changes {
     ) {
         let written = self.write(inode, offset, data);
         if written.is_ok() && self.state().has_too_much_unsaved() {
-            self.reply_when_saved(None, reply);
+            let _ = self.requests.send(Request::ReplyWhenTaken(Box::new(reply)));
         } else {
             reply(written);
         }

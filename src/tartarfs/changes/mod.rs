@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
-use writer::{Request, Waiting};
+use writer::Request;
 
 /// About how much an entry takes in addition to its content.
 const ENTRY_SIZE: u64 = 1024;
@@ -129,16 +129,8 @@ impl Changes {
         inode: Inode,
         reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
     ) {
-        self.reply_when_saved(Some(inode), reply);
-    }
-
-    fn reply_when_saved(
-        &self,
-        inode: Option<Inode>,
-        reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
-    ) {
-        let reply = Box::new(reply);
-        let _ = self.requests.send(Request::Reply(Waiting { inode, reply }));
+        let request = Request::ReplyWhenSaved(inode, Box::new(reply));
+        let _ = self.requests.send(request);
     }
 
     pub fn attributes(&self, inode: Inode) -> Option<FileAttr> {
