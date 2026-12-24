@@ -10,17 +10,17 @@ impl TartarFS {
     pub fn create_impl(
         &self,
         _req: &Request,
-        parent_inode_number: u64,
+        parent: Inode,
         name: &OsStr,
         mode: u32,
         owner: Owner,
         reply: ReplyCreate,
     ) {
-        debug!("create(parent={}, name={:?})", parent_inode_number, name);
+        debug!("create(parent={}, name={:?})", parent.0, name);
         let file = ArchiveItem::new(Content::File { size: 0, offset: 0 }, mode, owner);
         let created = self
             .changes()
-            .and_then(|changes| changes.create(Inode(parent_inode_number), name, file));
+            .and_then(|changes| changes.create(parent, name, file));
         match created {
             Ok(attributes) => reply.created(
                 &TIME_TO_LIVE,

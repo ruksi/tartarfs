@@ -8,12 +8,12 @@ impl TartarFS {
     pub fn getattr_impl(
         &self,
         _req: &Request,
-        inode_number: u64,
+        inode: Inode,
         _fh: Option<FileHandle>,
         reply: ReplyAttr,
     ) {
-        debug!("getattr(inode={})", inode_number);
-        let Some(attributes) = self.attributes(Inode(inode_number)) else {
+        debug!("getattr(inode={})", inode.0);
+        let Some(attributes) = self.attributes(inode) else {
             return reply.error(Errno::ENOENT);
         };
 

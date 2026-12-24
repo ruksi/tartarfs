@@ -6,9 +6,8 @@ use std::os::unix::ffi::OsStrExt;
 use tracing::debug;
 
 impl TartarFS {
-    pub fn readlink_impl(&self, _req: &Request, inode_number: u64, reply: ReplyData) {
-        debug!("readlink(inode={})", inode_number);
-        let inode = Inode(inode_number);
+    pub fn readlink_impl(&self, _req: &Request, inode: Inode, reply: ReplyData) {
+        debug!("readlink(inode={})", inode.0);
         if let Some(changes) = &self.changes {
             return match changes.link_target(inode) {
                 Some(target) => reply.data(target.as_bytes()),

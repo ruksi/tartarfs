@@ -6,7 +6,7 @@ impl TartarFS {
     pub fn write_impl(
         &self,
         _req: &Request,
-        inode_number: u64,
+        inode: Inode,
         offset: u64,
         data: &[u8],
         reply: ReplyWrite,
@@ -18,7 +18,7 @@ impl TartarFS {
         };
         match self.changes() {
             Ok(changes) => {
-                changes.write_and_reply(Inode(inode_number), offset, data, reply);
+                changes.write_and_reply(inode, offset, data, reply);
             }
             Err(e) => reply(Err(e)),
         }

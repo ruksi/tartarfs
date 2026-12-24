@@ -8,13 +8,13 @@ impl TartarFS {
     pub fn lookup_impl(
         &self,
         _req: &Request,
-        parent_inode_number: u64,
+        parent: Inode,
         name: &std::ffi::OsStr,
         reply: ReplyEntry,
     ) {
-        debug!("lookup(parent={}, name={:?})", parent_inode_number, name);
+        debug!("lookup(parent={}, name={:?})", parent.0, name);
         let attributes = self
-            .child(Inode(parent_inode_number), name)
+            .child(parent, name)
             .and_then(|inode| self.attributes(inode));
         match attributes {
             Some(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),

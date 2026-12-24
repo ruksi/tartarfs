@@ -106,6 +106,10 @@ impl TartarFS {
         }
     }
 
+    fn inode(&self, number: INodeNo) -> Inode {
+        Inode(number.0)
+    }
+
     pub(crate) fn mount_config(&self) -> Config {
         let mut config = Config::default();
         config.mount_options = vec![
@@ -130,11 +134,11 @@ impl Filesystem for TartarFS {
     }
 
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        self.lookup_impl(req, parent.0, name, reply);
+        self.lookup_impl(req, self.inode(parent), name, reply);
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
-        self.getattr_impl(req, ino.0, fh, reply);
+        self.getattr_impl(req, self.inode(ino), fh, reply);
     }
 
     #[rustfmt::skip]
@@ -143,69 +147,69 @@ impl Filesystem for TartarFS {
             TimeOrNow::SpecificTime(time) => time,
             TimeOrNow::Now => SystemTime::now(),
         });
-        self.setattr_impl(req, ino.0, size, NewAttributes { mode, uid, gid, mtime }, reply);
+        self.setattr_impl(req, self.inode(ino), size, NewAttributes { mode, uid, gid, mtime }, reply);
     }
 
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
-        self.readlink_impl(req, ino.0, reply);
+        self.readlink_impl(req, self.inode(ino), reply);
     }
 
     #[rustfmt::skip]
     fn mknod(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, rdev: u32, owner: Owner, reply: ReplyEntry) {
-        self.mknod_impl(parent.0, name, mode, rdev, owner, reply);
+        self.mknod_impl(self.inode(parent), name, mode, rdev, owner, reply);
     }
 
     #[rustfmt::skip]
     fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, owner: Owner, reply: ReplyEntry) {
-        self.mkdir_impl(req, parent.0, name, mode, owner, reply);
+        self.mkdir_impl(req, self.inode(parent), name, mode, owner, reply);
     }
 
     #[rustfmt::skip]
     fn symlink(&self, req: &Request, parent: INodeNo, name: &OsStr, target: &Path, owner: Owner, reply: ReplyEntry) {
-        self.symlink_impl(req, parent.0, name, target, owner, reply);
+        self.symlink_impl(req, self.inode(parent), name, target, owner, reply);
     }
 
     #[rustfmt::skip]
     fn link(&self, req: &Request, ino: INodeNo, new_parent: INodeNo, new_name: &OsStr, reply: ReplyEntry) {
-        self.link_impl(req, ino.0, new_parent.0, new_name, reply);
+        self.link_impl(req, self.inode(ino), self.inode(new_parent), new_name, reply);
     }
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        self.unlink_impl(req, parent.0, name, reply);
+        self.unlink_impl(req, self.inode(parent), name, reply);
     }
 
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        self.unlink_impl(req, parent.0, name, reply);
+        self.unlink_impl(req, self.inode(parent), name, reply);
     }
 
     #[rustfmt::skip]
     fn rename(&self, req: &Request, parent: INodeNo, name: &OsStr, new_parent: INodeNo, new_name: &OsStr, flags: RenameFlags, _owner: Option<Owner>, reply: ReplyEmpty) {
-        self.rename_impl(req, parent.0, name, new_parent.0, new_name, flags, reply);
+        self.rename_impl(req, self.inode(parent), name, self.inode(new_parent), new_name, flags, reply);
     }
 
     #[rustfmt::skip]
     fn create(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _flags: i32, _kill_suid_gid: bool, owner: Owner, reply: ReplyCreate) {
-        self.create_impl(req, parent.0, name, mode, owner, reply);
+        self.create_impl(req, self.inode(parent), name, mode, owner, reply);
     }
 
     #[rustfmt::skip]
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
-        self.open_impl(req, ino.0, flags, reply);
+        self.open_impl(req, self.inode(ino), flags, reply);
     }
 
     #[rustfmt::skip]
     fn release(&self, req: &Request, ino: INodeNo, _fh: FileHandle, flags: OpenFlags, _lock: Option<LockOwner>, _flush: bool, reply: ReplyEmpty) {
-        self.release_impl(req, ino.0, flags, reply);
+        self.release_impl(req, self.inode(ino), flags, reply);
     }
 
     #[rustfmt::skip]
     fn fsync(&self, req: &Request, ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
-        self.fsync_impl(req, ino.0, reply);
+        self.fsync_impl(req, self.inode(ino), reply);
     }
 
     #[rustfmt::skip]
     fn fsyncdir(&self, req: &Request, ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
-        self.fsync_impl(req, ino.0, reply);
+        self.fsync_impl(req, self.inode(ino), reply);
     }
 
     // answering makes every close wait, and there is nothing to do
@@ -222,26 +226,26 @@ impl Filesystem for TartarFS {
 
     #[rustfmt::skip]
     fn read(&self, req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, size: u32, flags: OpenFlags, lock: Option<LockOwner>, reply: ReplyData) {
-        self.read_impl(req, ino.0, fh, offset, size, flags, lock, reply);
+        self.read_impl(req, self.inode(ino), fh, offset, size, flags, lock, reply);
     }
 
     #[rustfmt::skip]
     fn write(&self, req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, data: &[u8], _write_flags: WriteFlags, _flags: OpenFlags, _lock: Option<LockOwner>, reply: ReplyWrite) {
-        self.write_impl(req, ino.0, offset, data, reply);
+        self.write_impl(req, self.inode(ino), offset, data, reply);
     }
 
     fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        self.opendir_impl(req, ino.0, flags, reply);
+        self.opendir_impl(req, self.inode(ino), flags, reply);
     }
 
     #[rustfmt::skip]
     fn releasedir(&self, req: &Request, ino: INodeNo, fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) {
-        self.releasedir_impl(req, ino.0, fh, reply);
+        self.releasedir_impl(req, self.inode(ino), fh, reply);
     }
 
     #[rustfmt::skip]
     fn readdir(&self, req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, reply: ReplyDirectory) {
-        self.readdir_impl(req, ino.0, fh, offset, reply);
+        self.readdir_impl(req, self.inode(ino), fh, offset, reply);
     }
 
     fn statfs(&self, req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
@@ -249,7 +253,7 @@ impl Filesystem for TartarFS {
     }
 
     fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        self.access_impl(req, ino.0, mask, reply);
+        self.access_impl(req, self.inode(ino), mask, reply);
     }
 }
 

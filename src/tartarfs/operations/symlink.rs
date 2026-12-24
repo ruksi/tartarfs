@@ -11,18 +11,18 @@ impl TartarFS {
     pub fn symlink_impl(
         &self,
         _req: &Request,
-        parent_inode_number: u64,
+        parent: Inode,
         name: &OsStr,
         target: &Path,
         owner: Owner,
         reply: ReplyEntry,
     ) {
-        debug!("symlink(parent={}, name={:?})", parent_inode_number, name);
+        debug!("symlink(parent={}, name={:?})", parent.0, name);
         let target = target.as_os_str().to_owned();
         let link = ArchiveItem::new(Content::Symlink { target }, 0o777, owner);
         let added = self
             .changes()
-            .and_then(|changes| changes.add(Inode(parent_inode_number), name, link));
+            .and_then(|changes| changes.add(parent, name, link));
         match added {
             Ok(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),
             Err(e) => reply.error(e),

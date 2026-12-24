@@ -9,7 +9,7 @@ impl TartarFS {
     pub fn read_impl(
         &self,
         _req: &Request,
-        inode_number: u64,
+        inode: Inode,
         _fh: FileHandle,
         offset: u64,
         size: u32,
@@ -17,7 +17,6 @@ impl TartarFS {
         _lock: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let inode = Inode(inode_number);
         let range = offset..offset + u64::from(size);
         let data = match &self.changes {
             Some(changes) => changes.read(inode, range),

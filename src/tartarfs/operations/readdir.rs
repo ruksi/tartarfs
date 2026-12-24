@@ -10,13 +10,12 @@ impl TartarFS {
     pub fn readdir_impl(
         &self,
         _req: &Request,
-        inode_number: u64,
+        directory: Inode,
         listing: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        debug!("readdir(inode={}, offset={})", inode_number, offset);
-        let directory = Inode(inode_number);
+        debug!("readdir(inode={}, offset={})", directory.0, offset);
         let is_directory = match &self.changes {
             Some(changes) => changes.is_directory(directory),
             None => self.index.children(directory).is_some(),

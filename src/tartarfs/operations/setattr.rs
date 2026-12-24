@@ -9,13 +9,12 @@ impl TartarFS {
     pub fn setattr_impl(
         &self,
         req: &Request,
-        inode_number: u64,
+        inode: Inode,
         size: Option<u64>,
         new: NewAttributes,
         reply: ReplyAttr,
     ) {
-        debug!("setattr(inode={})", inode_number);
-        let inode = Inode(inode_number);
+        debug!("setattr(inode={})", inode.0);
         let changed = self.changes().and_then(|changes| {
             // `cp` tries this, and couldn't go on with a file that belongs to somebody else
             let owner = self.attributes(inode).map(|attributes| attributes.uid);

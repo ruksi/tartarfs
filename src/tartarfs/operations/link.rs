@@ -9,19 +9,15 @@ impl TartarFS {
     pub fn link_impl(
         &self,
         _req: &Request,
-        inode_number: u64,
-        new_parent_inode_number: u64,
+        inode: Inode,
+        new_parent: Inode,
         new_name: &OsStr,
         reply: ReplyEntry,
     ) {
-        debug!("link(inode={}, name={:?})", inode_number, new_name);
-        let linked = self.changes().and_then(|changes| {
-            changes.link(
-                Inode(inode_number),
-                Inode(new_parent_inode_number),
-                new_name,
-            )
-        });
+        debug!("link(inode={}, name={:?})", inode.0, new_name);
+        let linked = self
+            .changes()
+            .and_then(|changes| changes.link(inode, new_parent, new_name));
         match linked {
             Ok(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),
             Err(e) => reply.error(e),

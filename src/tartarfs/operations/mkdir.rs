@@ -10,17 +10,17 @@ impl TartarFS {
     pub fn mkdir_impl(
         &self,
         _req: &Request,
-        parent_inode_number: u64,
+        parent: Inode,
         name: &OsStr,
         mode: u32,
         owner: Owner,
         reply: ReplyEntry,
     ) {
-        debug!("mkdir(parent={}, name={:?})", parent_inode_number, name);
+        debug!("mkdir(parent={}, name={:?})", parent.0, name);
         let directory = ArchiveItem::new(Content::Directory(Children::new()), mode, owner);
         let added = self
             .changes()
-            .and_then(|changes| changes.add(Inode(parent_inode_number), name, directory));
+            .and_then(|changes| changes.add(parent, name, directory));
         match added {
             Ok(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),
             Err(e) => reply.error(e),

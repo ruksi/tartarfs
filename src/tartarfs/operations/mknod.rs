@@ -9,14 +9,14 @@ use tracing::debug;
 impl TartarFS {
     pub fn mknod_impl(
         &self,
-        parent_inode_number: u64,
+        parent: Inode,
         name: &OsStr,
         mode: u32,
         device: u32,
         owner: Owner,
         reply: ReplyEntry,
     ) {
-        debug!("mknod(parent={}, name={:?})", parent_inode_number, name);
+        debug!("mknod(parent={}, name={:?})", parent.0, name);
         let special = |file_type, device| Ok(Content::Special { file_type, device });
         let content = match mode & libc::S_IFMT {
             libc::S_IFREG => Ok(Content::File { size: 0, offset: 0 }),
@@ -27,7 +27,7 @@ impl TartarFS {
         };
         let added = content.and_then(|content| {
             let item = ArchiveItem::new(content, mode, owner);
-            self.changes()?.add(Inode(parent_inode_number), name, item)
+            self.changes()?.add(parent, name, item)
         });
         match added {
             Ok(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),
