@@ -91,6 +91,7 @@ impl Changes {
             warn!("Failed to make the archive smaller: {}", e);
         }
         self.move_misplaced(archive)?;
+        archive.remove_unfinished_entries()?;
         archive.finish_all_separators(
             |path| self.state().directory_entry(path),
             || self.state().directory_entries(),

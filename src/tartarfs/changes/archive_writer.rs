@@ -38,6 +38,7 @@ pub struct ArchiveWriter {
     blanks: Blanks,
     grown: HashMap<u64, u64>, // where entries end now by where they start
     has_unsynced_headers: bool,
+    has_unfinished_entries: bool, // after the end, when it was opened
     is_changed: bool,
 }
 
@@ -48,7 +49,7 @@ impl ArchiveWriter {
         comments: impl Iterator<Item = Range<u64>>,
         separators: impl Iterator<Item = (u64, u64)>,
     ) -> io::Result<Self> {
-        refuse_data_after_end(&archive_file, end)?;
+        let has_unfinished_entries = has_unfinished_entries(&archive_file, end)?;
         let mut blanks = Blanks::default();
         for (start, header) in separators {
             let is_temporary = false;
@@ -80,6 +81,7 @@ impl ArchiveWriter {
             blanks,
             grown: HashMap::new(),
             has_unsynced_headers: false,
+            has_unfinished_entries,
             is_changed: false,
         };
         if is_new {
@@ -120,6 +122,14 @@ impl ArchiveWriter {
         self.end = end;
         self.is_changed = true;
         Ok(())
+    }
+
+    /// Remove what was left when adding entries stopped halfway, unless nothing else has changed.
+    pub fn remove_unfinished_entries(&self) -> io::Result<()> {
+        match self.has_unfinished_entries && self.is_changed {
+            true => self.cut(self.end),
+            false => Ok(()),
+        }
     }
 
     pub fn end(&self) -> u64 {
@@ -735,21 +745,22 @@ fn is_blank(archive_file: &File, comment: &Range<u64>) -> io::Result<bool> {
     Ok(start == expected)
 }
 
-/// Another archive can follow the end of the first one, and adding entries would write over it.
-fn refuse_data_after_end(archive_file: &File, end: u64) -> io::Result<()> {
+/// Whether adding entries stopped halfway. Refuse everything else after the end, as another archive
+/// can follow the first one, and adding entries would write over it.
+fn has_unfinished_entries(archive_file: &File, end: u64) -> io::Result<bool> {
     let second_block = end + BLOCK_SIZE as u64;
     let mut position = second_block;
     let mut buffer = vec![0; BUFFER_SIZE];
     loop {
         let count = archive_file.read_at(&mut buffer, position)?;
         if count == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(found) = buffer[..count].iter().position(|byte| *byte != 0) {
             // entries that were never finished have only one empty block before them
             let is_unfinished = position == second_block && found < BLOCK_SIZE;
             return match is_unfinished {
-                true => Ok(()),
+                true => Ok(true),
                 false => Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "it has something after its end, which saving changes would write over",

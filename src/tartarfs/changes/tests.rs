@@ -1762,18 +1762,31 @@ fn test_archive_that_ends_without_a_marker() -> io::Result<()> {
 }
 
 #[test]
-fn test_unfinished_entries_are_replaced() -> io::Result<()> {
+fn test_unfinished_entries_are_removed() -> io::Result<()> {
     let mut archive = padded_archive()?;
     archive.truncate(1536);
     archive.extend([0; 512]); // where the first of the entries would start
     archive.extend([b'x'; 5_000]);
-    let mounted = TestSetup::writable(&archive)?;
 
-    fs::create_dir(mounted.mount_path.join("new"))?;
+    for names in [&["original"][..], &["new", "original"]] {
+        let mounted = TestSetup::writable(&archive)?;
+        for name in names {
+            let path = mounted.mount_path.join(name);
+            match path.exists() {
+                true => fs::set_permissions(path, PermissionsExt::from_mode(0o700))?,
+                false => fs::create_dir(path)?,
+            }
+        }
 
-    let mounted = mounted.remount()?;
-    assert_eq!(mounted.list(""), ["new", "original"]);
-    mounted.extract()?;
+        let mounted = mounted.remount()?;
+        assert_eq!(mounted.list(""), names);
+        let saved = fs::read(&mounted.archive_path)?;
+        assert!(!saved.ends_with(b"x"), "unfinished entries are left");
+        mounted.extract()?;
+    }
+
+    let mounted = TestSetup::writable(&archive)?.remount()?;
+    assert!(fs::read(&mounted.archive_path)? == archive);
     Ok(())
 }
 
