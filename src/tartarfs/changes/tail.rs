@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
@@ -144,13 +145,17 @@ impl Tail {
         self.write_labels(ranges)?;
 
         let mut first_blocks = Vec::with_capacity(ranges.len());
-        for (first_start, end) in ranges {
-            for start in (*first_start..*end).step_by(MAX_COMMENT_SIZE) {
-                let size = (end - start).min(MAX_COMMENT_SIZE as u64);
-                let comment = encode_comment(size as usize)?;
+        for (first_start, range_end) in ranges {
+            self.erase(first_start + BLOCK_SIZE as u64..*range_end)?;
+            for start in (*first_start..*range_end).step_by(MAX_COMMENT_SIZE as usize) {
+                let end = (start + MAX_COMMENT_SIZE).min(*range_end);
+                let comment = encode_comment(end - start)?;
                 let (header, text) = comment.split_at(BLOCK_SIZE);
-                self.archive_file
-                    .write_all_at(text, start + BLOCK_SIZE as u64)?;
+                if !text.is_empty() {
+                    self.archive_file
+                        .write_all_at(text, start + BLOCK_SIZE as u64)?;
+                    self.archive_file.write_all_at(b"\n", end - 1)?;
+                }
                 match start == *first_start {
                     true => first_blocks.push((start, header.to_owned())),
                     false => self.archive_file.write_all_at(header, start)?,
@@ -174,6 +179,27 @@ impl Tail {
             self.archive_file.write_all_at(&label, *start)?;
         }
         self.archive_file.sync_data()
+    }
+
+    /// Leave only empty bytes in a range, which don't take any space if the filesystem has holes.
+    fn erase(&self, range: Range<u64>) -> io::Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+        let size = range.end - range.start;
+        let descriptor = self.archive_file.as_raw_fd();
+        // SAFETY: the file stays open for the call, which uses no memory of the program
+        let result =
+            unsafe { libc::fallocate64(descriptor, mode, range.start as i64, size as i64) };
+        if result == 0 {
+            return Ok(());
+        }
+        for start in range.clone().step_by(BUFFER_SIZE) {
+            let size = (range.end - start).min(BUFFER_SIZE as u64) as usize;
+            self.archive_file.write_all_at(&vec![0; size], start)?;
+        }
+        Ok(())
     }
 
     /// Let others write to the archive, which would otherwise wait for every copy of the file to

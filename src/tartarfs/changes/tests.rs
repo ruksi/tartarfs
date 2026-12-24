@@ -865,6 +865,8 @@ fn test_erasing_that_was_interrupted() -> io::Result<()> {
     let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
     assert!(!archive.contains("secret"), "deleted content is left");
     assert!(!archive.contains(ERASED_LABEL), "the label is left");
+    let used = fs::metadata(&mounted.archive_path)?.blocks() * 512;
+    assert!(used < 1_000_000, "deleted content still takes space");
     Ok(())
 }
 

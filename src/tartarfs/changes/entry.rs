@@ -9,7 +9,7 @@ use tar::{Builder, EntryType, Header};
 pub const BLOCK_SIZE: usize = 512;
 
 /// The largest that every version of libarchive reads.
-pub const MAX_COMMENT_SIZE: usize = 1024 * 1024;
+pub const MAX_COMMENT_SIZE: u64 = 1024 * 1024;
 
 /// The header of a volume label, which programs skip whatever its content is. Python and 7-Zip
 /// don't, so it's only for the time that writing a comment takes.
@@ -18,15 +18,14 @@ pub fn encode_label(size: u64) -> io::Result<Vec<u8>> {
     Ok(header.as_bytes().to_vec())
 }
 
-/// An entry with a comment on the whole archive, like the one that `git archive` writes.
-pub fn encode_comment(size: usize) -> io::Result<Vec<u8>> {
-    let text_size = size - BLOCK_SIZE;
-    let header = skipped_header(EntryType::XGlobalHeader, "pax_global_header", size as u64)?;
+/// The start of an entry with a comment on the whole archive, like the one that `git archive`
+/// writes. The rest of the text can be anything that ends with a newline.
+pub fn encode_comment(size: u64) -> io::Result<Vec<u8>> {
+    let text_size = size - BLOCK_SIZE as u64;
+    let header = skipped_header(EntryType::XGlobalHeader, "pax_global_header", size)?;
     let mut comment = header.as_bytes().to_vec();
     if text_size > 0 {
         comment.extend(format!("{text_size} comment=").bytes());
-        comment.resize(size - 1, b' ');
-        comment.push(b'\n');
     }
     Ok(comment)
 }
