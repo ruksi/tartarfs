@@ -165,6 +165,7 @@ impl State {
                 link: None,
             });
             item.attributes.links += 1;
+            item.attributes.mark_status_changed();
             self.set_child(parent, name, inode);
         }
     }

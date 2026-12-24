@@ -141,6 +141,11 @@ impl Filesystem for TartarFS {
         self.symlink_impl(req, parent.0, name, target, owner, reply);
     }
 
+    #[rustfmt::skip]
+    fn link(&self, req: &Request, ino: INodeNo, new_parent: INodeNo, new_name: &OsStr, reply: ReplyEntry) {
+        self.link_impl(req, ino.0, new_parent.0, new_name, reply);
+    }
+
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         self.unlink_impl(req, parent.0, name, reply);
     }

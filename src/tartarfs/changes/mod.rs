@@ -158,6 +158,23 @@ impl Changes {
         Ok(state.items[&inode].attributes.get_file_attributes(inode))
     }
 
+    /// Give a file another name.
+    pub fn link(&self, inode: Inode, parent: Inode, name: &OsStr) -> Result<FileAttr, Errno> {
+        let mut state = self.changeable_state()?;
+        check_new_name(&state, parent, name)?;
+        // one that is open can already be deleted
+        let attributes = state.attributes(inode).filter(|item| item.links > 0);
+        attributes.ok_or(Errno::ENOENT)?;
+
+        state.link(parent, name, inode);
+        state.written += ENTRY_SIZE;
+        state.mark_changed(inode);
+        state.mark_children_changed(parent);
+        self.save_soon(&mut state);
+        let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
+        Ok(attributes.get_file_attributes(inode))
+    }
+
     pub fn remove(&self, parent: Inode, name: &OsStr) -> Result<(), Errno> {
         let mut state = self.unfinished_state()?;
         let inode = state.child(parent, name).ok_or(Errno::ENOENT)?;
@@ -211,16 +228,7 @@ impl Changes {
         name: &OsStr,
         attributes: ArchiveItem,
     ) -> Result<Inode, Errno> {
-        if name.len() > LONGEST_NAME {
-            return Err(Errno::ENAMETOOLONG);
-        }
-        if !state.is_directory(parent) {
-            return Err(Errno::ENOENT);
-        }
-        if state.child(parent, name).is_some() {
-            return Err(Errno::EEXIST);
-        }
-
+        check_new_name(state, parent, name)?;
         let inode = Inode(state.last_inode.0 + 1);
         state.last_inode = inode;
         state.items.insert(inode, Item::new(attributes));
@@ -264,5 +272,17 @@ impl Changes {
                 Ok(state)
             }
         }
+    }
+}
+
+fn check_new_name(state: &State, parent: Inode, name: &OsStr) -> Result<(), Errno> {
+    if name.len() > LONGEST_NAME {
+        Err(Errno::ENAMETOOLONG)
+    } else if !state.is_directory(parent) {
+        Err(Errno::ENOENT)
+    } else if state.child(parent, name).is_some() {
+        Err(Errno::EEXIST)
+    } else {
+        Ok(())
     }
 }

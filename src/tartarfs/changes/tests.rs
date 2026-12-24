@@ -675,6 +675,53 @@ fn test_change_original_hard_links() -> io::Result<()> {
 }
 
 #[test]
+fn test_add_hard_links() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let source = source_dir.path();
+    fs::write(source.join("file"), "original")?;
+    fs::write(source.join("renamed"), "original too")?;
+    let mounted = TestSetup::from_gnu_tar(source, &["file", "renamed"])?;
+    let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+
+    let long_name = "long".repeat(50);
+    let add = |directory: &Path| -> io::Result<()> {
+        let link = |from: &str, to: &str| fs::hard_link(directory.join(from), directory.join(to));
+        fs::write(directory.join("new"), "new")?;
+        symlink("new", directory.join("symlink"))?;
+        fs::create_dir(directory.join("directory"))?;
+        link("file", "directory/file")?;
+        link("directory/file", &long_name)?;
+        link("new", "directory/new")?;
+        link("symlink", "directory/symlink")?;
+        link("renamed", "directory/renamed")?;
+        fs::rename(directory.join("renamed"), directory.join("again"))
+    };
+    let add_again = |directory: &Path| -> io::Result<()> {
+        fs::hard_link(directory.join("directory/new"), directory.join("newest"))?;
+        fs::write(directory.join("new"), "changed")?;
+        fs::write(directory.join("directory/file"), "changed too")
+    };
+    for add in [&add as &dyn Fn(&Path) -> _, &add_again] {
+        add(source)?;
+        add(&mounted.mount_path)?;
+        sync_files(&mounted.mount_path)?;
+        let expected = describe(source)?;
+        assert_eq!(describe(&mounted.mount_path)?, expected);
+        assert_eq!(describe(mounted.extract()?.path())?, expected);
+    }
+    let duplicate = fs::hard_link(
+        mounted.mount_path.join("new"),
+        mounted.mount_path.join("file"),
+    );
+    assert_eq!(duplicate.unwrap_err().kind(), ErrorKind::AlreadyExists);
+
+    let mounted = mounted.remount()?;
+    assert_eq!(describe(&mounted.mount_path)?, describe(source)?);
+    assert_eq!(describe(mounted.extract()?.path())?, describe(source)?);
+    Ok(())
+}
+
+#[test]
 fn test_replace_an_open_file() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = mounted.mount_path.join("note.txt");

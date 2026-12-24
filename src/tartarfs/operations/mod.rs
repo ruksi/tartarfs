@@ -2,6 +2,7 @@ mod access;
 mod create;
 mod fsync;
 mod getattr;
+mod link;
 mod lookup;
 mod mkdir;
 mod open;
