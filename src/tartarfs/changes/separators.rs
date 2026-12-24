@@ -29,7 +29,7 @@ impl Separator {
         blanks: &Blanks,
         changing: &Ranges,
     ) -> io::Result<Option<Self>> {
-        let reader = SkippingReader::starting_at(archive_file, position)?;
+        let reader = SkippingReader::starting_at(archive_file, position);
         let mut for_link = None;
         let mut skipped: Vec<PathBuf> = Vec::new();
         let mut targets = Vec::new();

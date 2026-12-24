@@ -105,7 +105,7 @@ impl TakenPaths {
 }
 
 fn read_path(archive_file: &File, entry: &Location) -> io::Result<PathBuf> {
-    let reader = SkippingReader::starting_at(archive_file, entry.start)?;
+    let reader = SkippingReader::starting_at(archive_file, entry.start);
     let mut archive = Archive::new(reader);
     match archive.entries()?.next() {
         Some(entry) => Ok(path_inside_archive(&entry?.path()?)),
