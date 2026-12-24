@@ -72,7 +72,12 @@ impl ArchiveItem {
         }
     }
 
-    pub fn from_entry(entry: &Entry<impl Read>, archive_file: &File) -> io::Result<Self> {
+    pub fn from_entry(entry: &mut Entry<impl Read>, archive_file: &File) -> io::Result<Self> {
+        let records = entry.pax_extensions()?.into_iter().flatten().flatten();
+        let times = records.filter(|record| record.key_bytes() == b"mtime");
+        let precise_mtime = times
+            .last()
+            .and_then(|time| whole_seconds(time.value_bytes()));
         let header = entry.header();
         let content = match header.entry_type() {
             EntryType::Directory => Content::Directory(Children::new()),
@@ -110,9 +115,8 @@ impl ArchiveItem {
         let uid = header.uid().ok().and_then(|uid| uid.try_into().ok());
         let gid = header.gid().ok().and_then(|gid| gid.try_into().ok());
 
-        let mtime = header
-            .mtime()
-            .ok()
+        let mtime = precise_mtime
+            .or(header.mtime().ok()) // Python rounds it, so it can be the next second
             .and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t)))
             .unwrap_or_else(SystemTime::now);
 
@@ -234,6 +238,12 @@ fn in_whole_seconds(time: SystemTime) -> SystemTime {
 fn seconds_since_epoch(time: SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+/// Read the time from a pax record like `1700000000.123456789`, unless a header can't have it.
+pub fn whole_seconds(time: &[u8]) -> Option<u64> {
+    let seconds = std::str::from_utf8(time).ok()?.split('.').next()?;
+    seconds.parse().ok()
 }
 
 pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {

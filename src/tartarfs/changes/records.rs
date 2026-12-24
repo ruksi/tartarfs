@@ -1,5 +1,5 @@
 use super::entry::BLOCK_SIZE;
-use crate::tartarfs::item::{ArchiveItem, Content};
+use crate::tartarfs::item::{whole_seconds, ArchiveItem, Content};
 use crate::tartarfs::pax_sparse::{KEY_START, NAME_KEY};
 use tar::{EntryType, Header};
 
@@ -33,6 +33,7 @@ pub struct Changed<'a> {
     pub is_mode_new: bool,
     pub is_user_new: bool,
     pub is_group_new: bool,
+    pub is_mtime_new: bool,
 }
 
 impl Records {
@@ -55,6 +56,10 @@ impl Records {
 
     pub fn number(&self, key: &str) -> Option<u64> {
         std::str::from_utf8(self.get(key)?).ok()?.parse().ok()
+    }
+
+    pub fn mtime(&self) -> Option<u64> {
+        whole_seconds(self.get("mtime")?)
     }
 
     pub fn has(&self, key: &str) -> bool {
@@ -96,7 +101,7 @@ impl Records {
                 "gid" => value == new.item.gid.to_string().as_bytes(),
                 "uname" => !new.is_user_new,
                 "gname" => !new.is_group_new,
-                "mtime" => whole_seconds(value) == Some(new.item.mtime_in_seconds()),
+                "mtime" => !new.is_mtime_new,
                 "SCHILY.acl.access" if new.is_mode_new => {
                     *record = Record::new(&key, &with_mode(value, new.item.mode));
                     true
@@ -167,11 +172,6 @@ fn read_lines(mut content: &[u8]) -> Vec<Record> {
         content = &content[size..];
     }
     records
-}
-
-fn whole_seconds(time: &[u8]) -> Option<u64> {
-    let seconds = std::str::from_utf8(time).ok()?.split('.').next()?;
-    seconds.parse().ok()
 }
 
 /// Change the permissions in an access control list like `user::rw-,user:bob:r--,mask::r--` as

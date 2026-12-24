@@ -190,6 +190,10 @@ impl OldHeader {
         self.records.number("gid").or(self.header.gid().ok())
     }
 
+    fn mtime(&self) -> Option<u64> {
+        self.records.mtime().or(self.header.mtime().ok())
+    }
+
     /// The records that are still right for a new header.
     fn records_for(
         &self,
@@ -211,6 +215,7 @@ impl OldHeader {
                 != Some(item.mode.into()),
             is_user_new: self.uid() != Some(item.uid.into()),
             is_group_new: self.gid() != Some(item.gid.into()),
+            is_mtime_new: self.mtime() != Some(item.mtime_in_seconds()),
         });
         records
     }

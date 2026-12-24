@@ -509,7 +509,7 @@ fn test_change_files_with_extended_attributes() -> io::Result<()> {
     let capability = "SCHILY.xattr.security.capability=\u{1}\0\0\u{2}\n";
     let acl = "SCHILY.acl.access=user::rw-,user:bob:rw-,group::r--,mask::rw-,other::r--\n";
     let new_acl = "SCHILY.acl.access=user::rwx,user:bob:rw-,group::r--,mask::r-x,other::---\n";
-    let time = "mtime=1000000000.25\n";
+    let time = "mtime=1000000000.75\n";
     let long_path = format!("path={}\n", "long".repeat(50));
     let long_name = "long".repeat(50);
 
@@ -518,7 +518,7 @@ fn test_change_files_with_extended_attributes() -> io::Result<()> {
     header.set_mode(0o644);
     header.set_uid(1000);
     header.set_gid(1000);
-    header.set_mtime(1_000_000_000);
+    header.set_mtime(1_000_000_001); // rounded, as Python does
     header.set_size(5);
     let records = [color, capability, acl, time].map(|record| record.split_once('=').unwrap());
     let records = records.map(|(key, value)| (key, value.trim_end_matches('\n').as_bytes()));
@@ -550,6 +550,7 @@ fn test_change_files_with_extended_attributes() -> io::Result<()> {
         (&long_path, 1),
     ];
     assert_has(&before, &everything, "at first");
+    assert_eq!(fs::metadata(path("note.txt"))?.mtime(), 1_000_000_000);
 
     fs::rename(path("note.txt"), path("renamed.txt"))?;
     fs::set_permissions(path(&long_name), fs::Permissions::from_mode(0o600))?;
