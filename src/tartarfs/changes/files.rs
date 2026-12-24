@@ -1,4 +1,5 @@
-use super::{Changes, State};
+use super::state::State;
+use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::source::{Data, Source, Staged, MEMORY_LIMIT};

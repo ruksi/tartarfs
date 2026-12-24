@@ -1,6 +1,6 @@
 use super::entry::{encode_header, BLOCK_SIZE};
+use super::state::State;
 use super::tail::TailWriter;
-use super::State;
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::item::{ArchiveItem, Content};

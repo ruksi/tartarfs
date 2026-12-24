@@ -1,6 +1,7 @@
+use super::state::{Place, State};
 use super::tail::Tail;
 use super::unsaved::Unsaved;
-use super::{Changes, Place, State};
+use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::item::{Content, Piece};

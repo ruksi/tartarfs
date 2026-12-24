@@ -1,4 +1,4 @@
-use super::State;
+use super::state::State;
 use crate::inode::Inode;
 use crate::tartarfs::item::Content;
 use std::collections::{BTreeSet, HashSet};
