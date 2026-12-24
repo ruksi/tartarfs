@@ -15,7 +15,14 @@ Requirements:
 sudo apt install fuse3 gcc
 ```
 
-The tar file can't be compressed. For example, use `gunzip --keep files.tar.gz` first to get `files.tar`.
+The tar file can't be compressed. These turn a compressed one into `files.tar` without unpacking the files in it:
+
+```bash
+gunzip --keep files.tar.gz
+unxz --keep files.tar.xz
+bunzip2 --keep files.tar.bz2
+unzstd --keep files.tar.zst
+```
 
 Ubuntu 26.04 and later only allow mounting inside your home directory, `/mnt`, `/media`, `/tmp` or `/run/user`.
 
