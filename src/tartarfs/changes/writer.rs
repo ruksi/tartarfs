@@ -217,7 +217,7 @@ impl Changes {
         archive.discard(others)
     }
 
-    /// Save the items that differ only in a block of their headers.
+    /// Save the items that differ only in a block of their headers and a part of their content.
     fn replace_headers(
         &self,
         archive: &ArchiveWriter,
@@ -236,6 +236,15 @@ impl Changes {
         }
 
         while !ready.is_empty() {
+            let mut has_longer_content = false;
+            for position in &ready {
+                has_longer_content |=
+                    batch[*position].replace_content(archive, &self.archive_file)?;
+            }
+            if has_longer_content {
+                archive.sync()?;
+            }
+
             let mut free = Vec::new();
             for position in ready.drain(..) {
                 let item = &mut batch[position];

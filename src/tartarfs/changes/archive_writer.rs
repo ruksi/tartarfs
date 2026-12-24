@@ -163,23 +163,39 @@ impl ArchiveWriter {
     /// Change a header that differs in one block at most, as only that is safe to do in place.
     /// Return whether the archive has the new header now.
     pub fn replace_header(&self, entry: &Location, header: &[u8]) -> io::Result<bool> {
-        if entry.content - entry.start != header.len() as u64 {
+        let Some(changed) = self.changed_blocks(entry, header)? else {
             return Ok(false);
+        };
+        if let [(position, block)] = changed[..] {
+            self.archive_file.write_all_at(block, position)?;
+        }
+        Ok(changed.len() <= 1)
+    }
+
+    pub fn can_replace_header(&self, entry: &Location, header: &[u8]) -> io::Result<bool> {
+        let changed = self.changed_blocks(entry, header)?;
+        Ok(changed.is_some_and(|changed| changed.len() <= 1))
+    }
+
+    /// Compare a header to the old one, which there's no point to if it isn't as long.
+    fn changed_blocks<'a>(
+        &self,
+        entry: &Location,
+        header: &'a [u8],
+    ) -> io::Result<Option<Vec<(u64, &'a [u8])>>> {
+        if entry.content - entry.start != header.len() as u64 {
+            return Ok(None);
         }
         let mut old_header = vec![0; header.len()];
         self.archive_file
             .read_exact_at(&mut old_header, entry.start)?;
         let blocks = old_header.chunks(BLOCK_SIZE).zip(header.chunks(BLOCK_SIZE));
-        let mut changed = blocks.enumerate().filter(|(_, (old, new))| old != new);
-        match (changed.next(), changed.next()) {
-            (None, _) => Ok(true),
-            (Some((number, (_, block))), None) => {
-                let position = entry.start + (number * BLOCK_SIZE) as u64;
-                self.archive_file.write_all_at(block, position)?;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        let positions = (entry.start..).step_by(BLOCK_SIZE);
+        let changed = positions
+            .zip(blocks)
+            .filter(|(_, (old, new))| old != new)
+            .map(|(position, (_, new))| (position, new));
+        Ok(Some(changed.collect()))
     }
 
     pub fn sync(&self) -> io::Result<()> {

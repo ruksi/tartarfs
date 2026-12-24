@@ -249,6 +249,48 @@ fn test_change_a_large_file() -> io::Result<()> {
 }
 
 #[test]
+fn test_edit_in_place() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    write_synced(path("large.bin"), &"secret".repeat(500_000))?;
+    write_synced(path("small.bin"), &"secret".repeat(500))?;
+    fs::hard_link(path("small.bin"), path("link.bin"))?;
+    sync_files(&mounted.mount_path)?;
+    let size_before = fs::metadata(&mounted.archive_path)?.len();
+
+    for name in ["large.bin", "small.bin"] {
+        let mut expected = fs::read(path(name))?;
+        let file = fs::OpenOptions::new().write(true).open(path(name))?;
+        for (position, text) in [
+            (1_000, "in the middle"),
+            (expected.len() - 2, "after the end"),
+        ] {
+            expected.resize(expected.len().max(position + text.len()), 0);
+            expected[position..position + text.len()].copy_from_slice(text.as_bytes());
+            file.write_all_at(text.as_bytes(), position as u64)?;
+            assert!(fs::read(path(name))? == expected, "{name} before saving");
+            file.sync_all()?;
+            assert!(fs::read(path(name))? == expected, "{name} after saving");
+        }
+        file.set_len(expected.len() as u64 - 50)?;
+        file.sync_all()?;
+    }
+
+    assert_eq!(fs::metadata(&mounted.archive_path)?.len(), size_before);
+    let expected = describe(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert_eq!(fs::metadata(&mounted.archive_path)?.len(), size_before);
+    assert!(describe(&mounted.mount_path)? == expected);
+    assert!(describe(mounted.extract()?.path())? == expected);
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    assert!(
+        !archive.contains("after the end"),
+        "what was cut off is left"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_change_attributes() -> io::Result<()> {
     let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     let changed = [

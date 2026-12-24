@@ -82,20 +82,55 @@ impl State {
 }
 
 impl Unsaved {
-    /// Save the item without writing its content again, if a new header is enough. Return whether
-    /// it was.
+    /// Whether the archive can have the item where the entry is, without another version of it.
+    /// That's only worth it as long as most of the content stays the same.
+    fn fits_in(&self, entry: &Location) -> bool {
+        let end = entry.content + self.size().next_multiple_of(BLOCK_SIZE as u64);
+        !self.needs_new_entry
+            && match &self.staged {
+                Some(staged) => end == entry.end && staged.edited().size() * 2 <= self.size(),
+                None => self.has_content() || entry.content == entry.end,
+            }
+    }
+
+    /// Write what has been edited over the old content, if a new header is enough for the rest.
+    /// Return whether the content has to be on the disk before the header, as it's longer now.
+    pub fn replace_content(
+        &self,
+        archive: &ArchiveWriter,
+        archive_file: &File,
+    ) -> io::Result<bool> {
+        let (Some(entry), Some(staged)) = (&self.entry, &self.staged) else {
+            return Ok(false);
+        };
+        let old_header = self.old_header(archive_file)?;
+        let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
+        if !self.fits_in(entry) || !archive.can_replace_header(entry, &header)? {
+            return Ok(false);
+        }
+
+        for range in staged.edited().iter() {
+            staged.read_edited(range, |data, start| {
+                archive_file.write_all_at(data, entry.content + start)
+            })?;
+        }
+        let old_size = old_header.and_then(|header| header.entry_size().ok());
+        if old_size != Some(self.size()) {
+            let end = entry.content + self.size();
+            archive_file.write_all_at(&vec![0; (entry.end - end) as usize], end)?;
+        }
+        Ok(old_size < Some(self.size()))
+    }
+
+    /// Save the item without writing all of its content again, if that's enough. Return whether it
+    /// was.
     pub fn replace_header(
         &mut self,
         archive: &ArchiveWriter,
         archive_file: &File,
     ) -> io::Result<bool> {
-        let has_right_size = |entry: &Location| self.has_content() || entry.content == entry.end;
-        let is_enough = self.staged.is_none() && !self.needs_new_entry;
-        let Some(entry) = self
-            .entry
-            .as_ref()
-            .filter(|entry| is_enough && has_right_size(entry))
-        else {
+        let entry = self.entry.as_ref().filter(|entry| self.fits_in(entry));
+        let Some(entry) = entry else {
             self.needs_new_entry = true;
             return Ok(false);
         };
