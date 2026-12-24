@@ -4,6 +4,7 @@ use super::entry::{
 use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use crate::tartarfs::index::Location;
+use crate::tartarfs::skipping_reader::SkippingReader;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -259,10 +260,10 @@ impl ArchiveWriter {
 
     /// Get an entry that has no effect in the gap before a position.
     fn older_version_of_next(&self, position: u64) -> io::Result<Option<Vec<u8>>> {
-        let mut file = &*self.archive_file;
-        file.seek(SeekFrom::Start(position))?;
+        let mut reader = SkippingReader::new(&self.archive_file);
+        reader.seek(SeekFrom::Start(position))?;
         let mut for_link = None;
-        for entry in Archive::new(file).entries()? {
+        for entry in Archive::new(reader).entries_with_seek()? {
             let entry = entry?;
             let older = encode_older_version(&entry);
             if entry.header().entry_type().is_hard_link() {

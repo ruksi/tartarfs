@@ -1,10 +1,12 @@
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use tar::Header;
 
 // small files are faster to read past than to seek over, and large ones the other way around
 const BUFFER_SIZE: usize = 64 * 1024;
 
-/// A `BufReader` that keeps its buffer when it seeks to a position inside it.
+/// Reads an archive for the tar crate, and keeps what it has read ahead when it skips to a position
+/// inside that.
 pub struct SkippingReader<'a> {
     reader: BufReader<&'a File>,
     position: u64,
@@ -31,6 +33,11 @@ impl Read for SkippingReader<'_> {
         let count = self.reader.read(buffer)?;
         self.position += count as u64;
         self.is_at_end = count == 0;
+        if let Some(header) = buffer[..count].first_chunk_mut()
+            && count == header.len()
+        {
+            fill_in_size(header);
+        }
         Ok(count)
     }
 }
@@ -44,5 +51,20 @@ impl Seek for SkippingReader<'_> {
             self.position = self.reader.seek(target)?;
         }
         Ok(self.position)
+    }
+}
+
+/// GNU tar leaves the size of a label empty and reads that as zero, but the tar crate doesn't.
+fn fill_in_size(block: &mut [u8; 512]) {
+    let header = Header::from_byte_slice(block);
+    if header.as_old().size != [0; 12] {
+        return;
+    }
+    let mut filled_in = header.clone();
+    filled_in.set_cksum();
+    if filled_in.cksum().ok() == header.cksum().ok() {
+        filled_in.set_size(0);
+        filled_in.set_cksum();
+        *block = *filled_in.as_bytes();
     }
 }

@@ -1179,6 +1179,47 @@ fn test_change_directories_while_listing() -> io::Result<()> {
 }
 
 #[test]
+fn test_archives_with_labels() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let tar = |args: &[&str]| {
+        Command::new("tar")
+            .current_dir(&source_dir)
+            .args(args)
+            .output()
+    };
+    fs::write(source_dir.path().join("one.txt"), "one")?;
+    fs::write(source_dir.path().join("two.txt"), "two")?;
+    for (name, label, file) in [
+        ("1.tar", "First", "one.txt"),
+        ("2.tar", "Second", "two.txt"),
+    ] {
+        assert!(tar(&["-cf", name, "--label", label, file])?
+            .status
+            .success());
+    }
+    assert!(tar(&["--concatenate", "-f", "1.tar", "2.tar"])?
+        .status
+        .success());
+    let mounted = TestSetup::writable(&fs::read(source_dir.path().join("1.tar"))?)?;
+    assert_eq!(mounted.list(""), ["one.txt", "two.txt"]);
+
+    fs::remove_file(mounted.mount_path.join("one.txt"))?;
+    fs::write(mounted.mount_path.join("three.txt"), "three")?;
+
+    let mounted = mounted.remount()?;
+    assert_eq!(mounted.list(""), ["three.txt", "two.txt"]);
+    let archive_path = mounted.archive_path.to_str().unwrap();
+    let label = tar(&["--test-label", "-f", archive_path])?;
+    assert_eq!(String::from_utf8_lossy(&label.stdout), "First\n");
+    let listed = tar(&["-tf", archive_path])?;
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stdout),
+        "First\nthree.txt\nSecond\ntwo.txt\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_archive_that_ends_without_a_marker() -> io::Result<()> {
     let mut archive = padded_archive()?;
     archive.truncate(1536);
