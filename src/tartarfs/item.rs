@@ -1,4 +1,5 @@
 use super::changes::NewAttributes;
+use super::pax_records::restore_line_breaks;
 use crate::inode::Inode;
 use fuser::{FileAttr, FileType, INodeNo, Owner};
 use indexmap::IndexMap;
@@ -248,7 +249,7 @@ pub fn whole_seconds(time: &[u8]) -> Option<u64> {
 
 pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {
     match entry.link_name()? {
-        Some(target) => Ok(target.into_owned()),
+        Some(target) => Ok(restore_line_breaks(target.into_owned())),
         None => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "a link has no target",

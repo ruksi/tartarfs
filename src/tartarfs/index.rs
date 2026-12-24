@@ -1,6 +1,6 @@
 use super::changes::{encode_other_version, is_placeholder, repeat_directory};
 use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
-use super::pax_sparse::PaxSparseFile;
+use super::pax_sparse::{path_of, PaxSparseFile};
 use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
 use fuser::FileType;
@@ -244,11 +244,8 @@ impl Index {
         location: Location,
         archive_file: &File,
     ) -> io::Result<()> {
-        let mut sparse_file = PaxSparseFile::read(entry, archive_file)?;
-        let path = match sparse_file.as_mut().and_then(|file| file.path.take()) {
-            Some(path) => path,
-            None => entry.path()?.into_owned(),
-        };
+        let sparse_file = PaxSparseFile::read(entry, archive_file)?;
+        let path = path_of(entry)?;
         debug!("Found archive item: {}", path.display());
 
         let names = names_inside_archive(&path);
@@ -276,7 +273,7 @@ impl Index {
         }
 
         let mut item = ArchiveItem::from_entry(entry, archive_file)?;
-        if let Some(PaxSparseFile { size, pieces, .. }) = sparse_file {
+        if let Some(PaxSparseFile { size, pieces }) = sparse_file {
             let pieces = pieces.into();
             item.content = Content::SparseFile { size, pieces };
         }

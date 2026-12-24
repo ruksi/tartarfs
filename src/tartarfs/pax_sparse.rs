@@ -1,4 +1,5 @@
 use super::item::Piece;
+use super::pax_records::restore_line_breaks;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
@@ -18,7 +19,6 @@ pub const NAME_KEY: &str = "GNU.sparse.name";
 /// A sparse file in the pax format. The tar crate, like every program that doesn't know them, reads
 /// it as a regular file at another path, whose content can start with the list of pieces.
 pub struct PaxSparseFile {
-    pub path: Option<PathBuf>, // if it isn't the one of the entry
     pub size: u64,
     pub pieces: Vec<Piece>,
 }
@@ -26,7 +26,6 @@ pub struct PaxSparseFile {
 impl PaxSparseFile {
     pub fn read(entry: &mut Entry<impl Read>, archive_file: &File) -> io::Result<Option<Self>> {
         let content = entry.raw_file_position()..entry.raw_file_position() + entry.size();
-        let mut path = None;
         let mut size = None;
         let mut numbers = Vec::new(); // where each piece starts and how long it is
         let mut version = 0;
@@ -39,7 +38,6 @@ impl PaxSparseFile {
             let value = extension.value_bytes();
             is_sparse = true;
             match key {
-                "name" => path = Some(OsString::from_vec(value.to_vec()).into()),
                 "size" | "realsize" => size = Some(parse(value)?),
                 "major" => version = parse(value)?,
                 "offset" | "numbytes" => numbers.push(parse(value)?),
@@ -84,7 +82,7 @@ impl PaxSparseFile {
             last_end = end;
             offset += length;
         }
-        Ok(Some(PaxSparseFile { path, size, pieces }))
+        Ok(Some(PaxSparseFile { size, pieces }))
     }
 }
 
@@ -93,10 +91,11 @@ pub fn path_of(entry: &mut Entry<impl Read>) -> io::Result<PathBuf> {
     let extensions = entry.pax_extensions()?.into_iter().flatten().flatten();
     let mut names = extensions.filter(|extension| extension.key_bytes() == NAME_KEY.as_bytes());
     let name = names.next().map(|name| name.value_bytes().to_vec());
-    match name {
-        Some(name) => Ok(OsString::from_vec(name).into()),
-        None => Ok(entry.path()?.into_owned()),
-    }
+    let path = match name {
+        Some(name) => OsString::from_vec(name).into(),
+        None => entry.path()?.into_owned(),
+    };
+    Ok(restore_line_breaks(path))
 }
 
 /// The path for the programs that don't know sparse files, like the one from GNU tar.

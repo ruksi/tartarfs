@@ -2,6 +2,7 @@ mod changes;
 mod index;
 mod item;
 mod operations;
+mod pax_records;
 mod pax_sparse;
 mod ranges;
 mod skipping_reader;
@@ -255,6 +256,7 @@ mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::Path;
     use std::process::Command;
     use tar::{Builder, EntryType, Header};
     use tempfile::TempDir;
@@ -497,6 +499,63 @@ mod tests {
         let mounted = TestSetup::from_archive(&builder.into_inner()?)?;
 
         mounted.assert_is_file("note.txt", Some(0o6640), Some("readable"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_attributes_with_line_breaks() -> std::io::Result<()> {
+        let values = [
+            "one line",
+            "two\nlines",
+            "an empty\n\nline",
+            "a record\n14 path=wrong\n",
+            "user::rw-\nuser:bob:r--\ngroup::r--\nmask::r--\nother::r--\n",
+        ];
+        let name = |number: usize| format!("{}\nof {number}", "long".repeat(40));
+        let mut builder = tar::Builder::new(Vec::new());
+        for (number, value) in values.iter().enumerate() {
+            let content = format!("content {number}");
+            let records = [
+                ("SCHILY.xattr.user.note", *value),
+                ("path", &name(number)),
+                ("linkpath", &name(0)),
+                ("size", &content.len().to_string()),
+                ("uid", "3000000"),
+                ("mtime", "1000000000.75"),
+            ];
+            let mut header = tar::Header::new_ustar();
+            header.set_path("cut")?;
+            header.set_mode(0o644);
+            header.set_size(0); // as it is for a file that is too large for the field
+            header.set_cksum();
+            builder.append_pax_extensions(records.map(|(key, value)| (key, value.as_bytes())))?;
+            builder.append(&header, content.as_bytes())?;
+
+            header.set_path("cut link")?;
+            header.set_entry_type(EntryType::Symlink);
+            header.set_cksum();
+            let link_name = format!("{number}\nlink");
+            let records = [records[0], ("path", &link_name), records[2]];
+            builder.append_pax_extensions(records.map(|(key, value)| (key, value.as_bytes())))?;
+            builder.append(&header, std::io::empty())?;
+        }
+        let mounted = TestSetup::from_archive(&builder.into_inner()?)?;
+
+        assert_eq!(mounted.list("").len(), 2 * values.len());
+        for number in 0..values.len() {
+            mounted.assert_is_file(
+                &name(number),
+                Some(0o644),
+                Some(&format!("content {number}")),
+            );
+            let metadata = fs::metadata(mounted.mount_path.join(name(number)))?;
+            assert_eq!(
+                (metadata.uid(), metadata.mtime()),
+                (3_000_000, 1_000_000_000)
+            );
+            let link = mounted.mount_path.join(format!("{number}\nlink"));
+            assert_eq!(fs::read_link(link)?, Path::new(&name(0)));
+        }
         Ok(())
     }
 

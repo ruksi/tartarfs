@@ -1,7 +1,9 @@
+use super::pax_records::hide_line_breaks;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::mem;
 use std::os::unix::fs::FileExt;
-use tar::Header;
+use tar::{EntryType, Header};
 
 // small files are faster to read past than to seek over, and large ones the other way around
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -11,6 +13,7 @@ const SMALL_BUFFER_SIZE: usize = 2 * 1024;
 /// inside that.
 pub struct SkippingReader<'a> {
     reader: BufReader<PositionedReader<'a>>,
+    records: Cursor<Vec<u8>>, // the part before what the reader reads next, after their header
     position: u64,
     is_at_end: bool,
 }
@@ -34,6 +37,7 @@ impl<'a> SkippingReader<'a> {
     fn with_buffer(file: &'a File, position: u64, size: usize) -> Self {
         SkippingReader {
             reader: BufReader::with_capacity(size, PositionedReader { file, position }),
+            records: Cursor::default(),
             position: 0,
             is_at_end: false,
         }
@@ -67,28 +71,57 @@ impl Seek for PositionedReader<'_> {
 
 impl Read for SkippingReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.reader.read(buffer)?;
+        let mut count = self.records.read(buffer)?;
+        if count == 0 {
+            count = read_all(&mut self.reader, buffer)?;
+            if let Ok(header) = <&mut [u8; 512]>::try_from(&mut buffer[..count]) {
+                fill_in_size(header);
+                self.records = read_records(header, &mut self.reader)?;
+            }
+        }
         self.position += count as u64;
         self.is_at_end = count == 0;
-        if let Some(header) = buffer[..count].first_chunk_mut()
-            && count == header.len()
-        {
-            fill_in_size(header);
-        }
         Ok(count)
     }
 }
 
 impl Seek for SkippingReader<'_> {
     fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let records = mem::take(&mut self.records);
         if let SeekFrom::Current(distance) = target {
-            self.reader.seek_relative(distance)?;
+            let unread = records.get_ref().len() as u64 - records.position();
+            self.reader.seek_relative(distance - unread as i64)?;
             self.position = self.position.saturating_add_signed(distance);
         } else {
             self.position = self.reader.seek(target)?;
         }
         Ok(self.position)
     }
+}
+
+/// Fill a buffer unless there isn't enough left, so that headers are always read at once.
+fn read_all(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut count = 0;
+    while count < buffer.len() {
+        match reader.read(&mut buffer[count..])? {
+            0 => break,
+            more => count += more,
+        }
+    }
+    Ok(count)
+}
+
+/// Read the pax records that follow a header, if it's one for them.
+fn read_records(header: &[u8; 512], reader: &mut impl Read) -> io::Result<Cursor<Vec<u8>>> {
+    let header = Header::from_byte_slice(header);
+    let mut records = Vec::new();
+    if header.entry_type() == EntryType::XHeader
+        && let Ok(size) = header.entry_size()
+    {
+        reader.take(size).read_to_end(&mut records)?;
+        hide_line_breaks(&mut records);
+    }
+    Ok(Cursor::new(records))
 }
 
 /// GNU tar leaves the size of a label empty and reads that as zero, but the tar crate doesn't.

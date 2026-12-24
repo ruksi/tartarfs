@@ -1,5 +1,6 @@
 use super::entry::BLOCK_SIZE;
 use crate::tartarfs::item::{whole_seconds, ArchiveItem, Content};
+use crate::tartarfs::pax_records::size_of_first;
 use crate::tartarfs::pax_sparse::{KEY_START, NAME_KEY};
 use tar::{EntryType, Header};
 
@@ -178,12 +179,9 @@ impl Record {
 /// Read records one after another, up to one that isn't valid.
 fn read_lines(mut content: &[u8]) -> Vec<Record> {
     let mut records = Vec::new();
-    while let Some(space) = content.iter().position(|byte| *byte == b' ')
-        && let Ok(size) = std::str::from_utf8(&content[..space])
-        && let Ok(size) = size.parse::<usize>()
-        && let Some(line) = content.get(..size)
-        && line.len() > space + 1
-        && line.ends_with(b"\n")
+    while let Some(size) = size_of_first(content)
+        && let (line, others) = content.split_at(size)
+        && let Some(space) = line.iter().position(|byte| *byte == b' ')
         && let Some(key_size) = line[space + 1..].iter().position(|byte| *byte == b'=')
     {
         records.push(Record {
@@ -191,7 +189,7 @@ fn read_lines(mut content: &[u8]) -> Vec<Record> {
             key_start: space + 1,
             value_start: space + key_size + 2,
         });
-        content = &content[size..];
+        content = others;
     }
     records
 }
