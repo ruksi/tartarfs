@@ -29,6 +29,7 @@ pub struct Piece {
     pub offset: u64, // in the archive
 }
 
+#[derive(Clone)]
 pub struct ArchiveItem {
     pub content: Content,
     pub links: u32, // how many names it has

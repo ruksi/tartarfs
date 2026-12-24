@@ -113,7 +113,11 @@ impl Changes {
             edit.apply(&mut staged)?;
             let mut state = self.changeable_state()?;
             if state.has_source(inode, &source) {
-                state.item_mut(inode).ok_or(Errno::ENOENT)?.staged = Some(staged);
+                let item = state.item_mut(inode).ok_or(Errno::ENOENT)?;
+                if item.staged.is_none() {
+                    item.before_edits = Some(item.current_version());
+                }
+                item.staged = Some(staged);
                 self.mark_edited(&mut state, inode, &edit);
                 return Ok(());
             }

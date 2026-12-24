@@ -1,10 +1,10 @@
 use super::archive_writer::ArchiveWriter;
 use super::entry::{encode_hard_link, encode_header, BLOCK_SIZE};
 use super::entry_writer::EntryWriter;
-use super::state::State;
+use super::state::{State, Version};
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
-use crate::tartarfs::item::{ArchiveItem, Content};
+use crate::tartarfs::item::Content;
 use crate::tartarfs::source::Staged;
 use std::fs::File;
 use std::io::{self, Write};
@@ -15,14 +15,12 @@ use tar::Header;
 /// An item as it was when saving it started.
 pub struct Unsaved {
     pub inode: Inode,
-    pub version: u64,
+    pub version: Version,
     pub names_version: u64,
-    pub content_version: u64,
     pub path: PathBuf,
     pub entry: Option<Location>, // the version that the archive has
     links: Vec<HardLink>,
     pub needs_new_entry: bool,
-    attributes: ArchiveItem,
     staged: Option<Staged>,
 }
 
@@ -39,6 +37,20 @@ pub struct Written {
 }
 
 impl State {
+    /// Get an item to save, but only its new names if somebody is editing it.
+    pub fn unsaved_without_edits(&self, inode: Inode) -> Option<Unsaved> {
+        let unsaved = self.unsaved(inode)?;
+        let before_edits = self.items.get(&inode)?.before_edits.clone();
+        match before_edits.filter(|_| self.is_open_for_writing(inode)) {
+            Some(version) => Some(Unsaved {
+                version,
+                staged: None,
+                ..unsaved
+            }),
+            None => Some(unsaved),
+        }
+    }
+
     pub fn unsaved(&self, inode: Inode) -> Option<Unsaved> {
         let item = self.items.get(&inode)?;
         let links = item.names.iter().skip(1).map(|name| {
@@ -49,14 +61,12 @@ impl State {
         });
         Some(Unsaved {
             inode,
-            version: item.version,
+            version: item.current_version(),
             names_version: item.names_version,
-            content_version: item.content_version,
             path: self.path(inode)?,
             entry: item.entry.clone(),
             links: links.collect::<Option<_>>()?,
             needs_new_entry: item.needs_new_entry,
-            attributes: item.attributes.without_children(),
             staged: item.staged.clone(),
         })
     }
@@ -82,7 +92,7 @@ impl Unsaved {
         };
 
         let old_header = self.old_header(archive_file)?;
-        let header = encode_header(&self.path, &self.attributes, old_header.as_ref())?;
+        let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
         let mut is_replaced = archive.replace_header(entry, &header)?;
         for link in &self.links {
             if let Some(entry) = link.entry.as_ref().filter(|_| is_replaced) {
@@ -103,7 +113,7 @@ impl Unsaved {
         let old_header = self.old_header(archive_file)?;
         let mut content = None;
         if self.needs_new_entry {
-            let header = encode_header(&self.path, &self.attributes, old_header.as_ref())?;
+            let header = encode_header(&self.path, &self.version.attributes, old_header.as_ref())?;
             let start = writer.position();
             writer.write_all(&header)?;
             let content_start = writer.position();
@@ -148,7 +158,7 @@ impl Unsaved {
     }
 
     fn encode_link(&self, link: &HardLink, old_header: Option<&Header>) -> io::Result<Vec<u8>> {
-        encode_hard_link(&link.path, &self.path, &self.attributes, old_header)
+        encode_hard_link(&link.path, &self.path, &self.version.attributes, old_header)
     }
 
     fn old_header(&self, archive_file: &File) -> io::Result<Option<Header>> {
@@ -163,13 +173,13 @@ impl Unsaved {
 
     fn has_content(&self) -> bool {
         matches!(
-            self.attributes.content,
+            self.version.attributes.content,
             Content::File { .. } | Content::SparseFile { .. }
         )
     }
 
     fn size(&self) -> u64 {
-        match self.attributes.content {
+        match self.version.attributes.content {
             Content::File { size, .. } | Content::SparseFile { size, .. } => size,
             _ => 0,
         }

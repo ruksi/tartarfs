@@ -35,14 +35,22 @@ pub struct Item {
     pub names: Vec<Name>, // the first one is where the archive has the content
     pub attributes: ArchiveItem,
     pub staged: Option<Staged>,
-    pub entry: Option<Location>, // the newest version in the archive
-    pub needs_new_entry: bool,   // as changing that one wouldn't be enough
-    pub hidden: Vec<Location>,   // older versions, which only the newest one keeps out of sight
+    pub before_edits: Option<Version>, // what the archive has while there's something staged
+    pub entry: Option<Location>,       // the newest version in the archive
+    pub needs_new_entry: bool,         // as changing that one wouldn't be enough
+    pub hidden: Vec<Location>, // older versions, which only the newest one keeps out of sight
     pub replaced: Vec<Location>, // deleted entries that the archive needs until it has this one
     pub version: u64,
     pub names_version: u64,
     pub content_version: u64,
     pub move_count: u64, // of the content inside the archive
+}
+
+#[derive(Clone)]
+pub struct Version {
+    pub attributes: ArchiveItem,
+    pub number: u64,
+    pub content_number: u64,
 }
 
 pub struct Name {
@@ -298,6 +306,7 @@ impl Item {
             names: Vec::new(),
             attributes,
             staged: None,
+            before_edits: None,
             entry: None,
             needs_new_entry: false,
             hidden: Vec::new(),
@@ -306,6 +315,14 @@ impl Item {
             names_version: 0,
             content_version: 0,
             move_count: 0,
+        }
+    }
+
+    pub fn current_version(&self) -> Version {
+        Version {
+            attributes: self.attributes.without_children(),
+            number: self.version,
+            content_number: self.content_version,
         }
     }
 

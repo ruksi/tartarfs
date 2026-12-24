@@ -722,6 +722,28 @@ fn test_add_hard_links() -> io::Result<()> {
 }
 
 #[test]
+fn test_rename_an_open_file() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name: &str| mounted.mount_path.join("original").join(name);
+    let mut file = fs::OpenOptions::new().append(true).open(path("note.txt"))?;
+    file.write_all(b" world")?;
+
+    fs::rename(path("note.txt"), path("note.1"))?;
+    write_synced(path("note.txt"), "new")?;
+
+    // as if the process was killed now, before the file is closed
+    let extracted = mounted.extract()?;
+    let extracted = |name: &str| fs::read_to_string(extracted.path().join("original").join(name));
+    assert_eq!(extracted("note.txt")?, "new");
+    assert_eq!(extracted("note.1")?, "hello");
+    file.write_all(b"!")?;
+    drop(file);
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("original/note.1", None, Some("hello world!"));
+    Ok(())
+}
+
+#[test]
 fn test_replace_an_open_file() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = mounted.mount_path.join("note.txt");

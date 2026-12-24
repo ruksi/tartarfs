@@ -105,8 +105,7 @@ impl Changes {
         let mut state = self.state_mut();
         let detached = state.detached.iter();
         let batch: Vec<_> = detached
-            .filter(|inode| !state.is_open_for_writing(**inode))
-            .filter_map(|inode| state.unsaved(*inode))
+            .filter_map(|inode| state.unsaved_without_edits(*inode))
             .collect();
         if batch.is_empty() {
             return Ok(());
@@ -209,12 +208,15 @@ impl Changes {
         let uncovered = mem::take(&mut state.uncovered);
         let deleted = mem::take(&mut state.deleted);
         let unsaved = state.unsaved.iter();
-        let items = unsaved
-            .filter(|inode| {
-                !state.is_open_for_writing(**inode) || round.includes_open_file(**inode)
-            })
-            .filter_map(|inode| state.unsaved(*inode))
-            .collect();
+        let items = unsaved.filter_map(|inode| {
+            let is_ready = !state.is_open_for_writing(*inode) || round.includes_open_file(*inode);
+            match is_ready {
+                true => state.unsaved(*inode),
+                false if state.can_be_hidden(*inode) => state.unsaved_without_edits(*inode),
+                false => None,
+            }
+        });
+        let items = items.collect();
         Batch {
             items,
             moved: state.moved_items(),
@@ -234,6 +236,12 @@ impl State {
 
     pub fn has_too_much_unsaved(&self) -> bool {
         self.written >= MOST_UNSAVED
+    }
+
+    /// Whether the archive has an item at a path that others can take, and would then lose it.
+    fn can_be_hidden(&self, inode: Inode) -> bool {
+        let item = self.items.get(&inode);
+        self.moved.contains(&inode) && item.is_some_and(|item| item.entry.is_some())
     }
 
     /// Note what the archive has of an item now. Return the entries that nothing needs anymore.
@@ -264,9 +272,13 @@ impl State {
             older.extend(item.entry.replace(entry));
             older.extend(item.names.iter_mut().filter_map(|name| name.link.take()));
         }
-        if item.content_version == saved.content_version {
-            item.staged = None;
-        }
+        item.before_edits = match item.content_version == saved.version.content_number {
+            true => {
+                item.staged = None;
+                None
+            }
+            false => Some(saved.version.clone()),
+        };
 
         if item.names_version != saved.names_version {
             let has_links = links.iter().any(|link| link.is_some());
@@ -289,7 +301,7 @@ impl State {
         item.needs_new_entry = false;
         self.moved.remove(&saved.inode);
         self.detached.remove(&saved.inode);
-        if item.version == saved.version {
+        if item.version == saved.version.number {
             self.unsaved.remove(&saved.inode);
         }
         older
