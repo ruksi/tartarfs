@@ -1071,6 +1071,34 @@ fn test_fill_gaps_from_an_earlier_mount() -> io::Result<()> {
 }
 
 #[test]
+fn test_fill_gaps_before_older_versions_of_directories() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
+    let secret = "secret".repeat(1000);
+    for (path, content) in [("gap", &*secret), ("other", ""), ("directory", "a file")] {
+        let mut header = Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(content.len() as u64);
+        builder.append_data(&mut header, path, content.as_bytes())?;
+    }
+    let mut header = Header::new_gnu();
+    header.set_mode(0o755);
+    header.set_entry_type(EntryType::Directory);
+    header.set_size(0);
+    builder.append_data(&mut header, "directory/", io::empty())?;
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+    fs::remove_file(mounted.mount_path.join("gap"))?;
+    fs::create_dir(mounted.mount_path.join("directory/nested"))?;
+    fs::write(mounted.mount_path.join("directory/nested/1.txt"), "new")?;
+
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("directory/nested/1.txt", None, Some("new"));
+    let expected = describe(&mounted.mount_path)?;
+    assert_eq!(describe(mounted.extract()?.path())?, expected);
+    Ok(())
+}
+
+#[test]
 fn test_delete_everything_added() -> io::Result<()> {
     let archive = padded_archive()?;
     let mounted = TestSetup::writable(&archive)?;

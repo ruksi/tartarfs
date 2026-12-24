@@ -3,13 +3,14 @@ use super::entry::{encode_hard_link, encode_header, BLOCK_SIZE};
 use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use super::moves::TakenPaths;
-use super::state::{State, Version};
+use super::state::{Item, State, Version};
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::item::Content;
 use crate::tartarfs::source::{Staged, MEMORY_LIMIT};
 use std::fs::File;
 use std::io::{self, Write};
+use std::iter;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -23,6 +24,7 @@ pub struct Unsaved {
     pub path: PathBuf,
     pub entry: Option<Location>, // the version that the archive has
     hidden: Vec<Location>,
+    hidden_above: u64, // where the last older version of a directory that it's in ends
     replaced: Vec<Location>,
     links: Vec<HardLink>,
     pub needs_new_entry: bool,
@@ -74,12 +76,22 @@ impl State {
             path: self.path(inode)?,
             entry: item.entry.clone(),
             hidden: item.hidden.clone(),
+            hidden_above: self.end_of_hidden_above(item),
             replaced: item.replaced.clone(),
             links: links.collect::<Option<_>>()?,
             needs_new_entry: item.needs_new_entry,
             staged,
             has_grown: false,
         })
+    }
+
+    /// Where the last entry ends that a directory with the item has replaced. It could be a file,
+    /// which would replace everything that comes before it in the directory.
+    fn end_of_hidden_above(&self, item: &Item) -> u64 {
+        let parents = item.names.iter().map(|name| name.parent);
+        let above = parents.flat_map(|parent| iter::successors(Some(parent), |i| self.parent(*i)));
+        let hidden = above.flat_map(|directory| self.hidden_entries(directory));
+        hidden.map(|entry| entry.end).max().unwrap_or(0)
     }
 }
 
@@ -231,7 +243,8 @@ impl Unsaved {
             Some(_) => hidden.collect(),
             None => hidden.chain(others).chain(links).collect(),
         };
-        before.iter().map(|entry| entry.end).max().unwrap_or(0)
+        let ends = before.iter().map(|entry| entry.end);
+        ends.max().unwrap_or(0).max(self.hidden_above)
     }
 
     /// The older entry that new ones can come before, as they show once it's erased. There's none if

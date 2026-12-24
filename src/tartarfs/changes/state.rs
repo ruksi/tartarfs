@@ -102,6 +102,14 @@ impl State {
             .is_some_and(|item| matches!(item.content, Content::Directory(_)))
     }
 
+    /// The older versions of an item, which only the newest one keeps out of sight.
+    pub fn hidden_entries(&self, inode: Inode) -> &[Location] {
+        match self.items.get(&inode) {
+            Some(item) => &item.hidden,
+            None => self.original.hidden_entries(inode),
+        }
+    }
+
     /// The directory that the archive has an item in.
     pub fn parent(&self, inode: Inode) -> Option<Inode> {
         match self.items.get(&inode) {

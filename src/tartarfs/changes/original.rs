@@ -70,6 +70,10 @@ impl Original {
         self.index.children(inode)
     }
 
+    pub fn hidden_entries(&self, inode: Inode) -> &[Location] {
+        self.index.hidden_entries(inode)
+    }
+
     pub fn delete(&mut self, inode: Inode) {
         if self.index.get(inode).is_some() {
             self.deleted.insert(inode);
