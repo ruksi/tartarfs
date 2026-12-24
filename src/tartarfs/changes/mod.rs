@@ -32,7 +32,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
@@ -50,7 +49,7 @@ const NOT_POISONED: &str = "nothing panics while holding it";
 /// to the archive by a thread of its own.
 pub struct Changes {
     archive_file: Arc<File>,
-    staging_directory: PathBuf,
+    staging_directory: File,
     state: RwLock<State>,
     most_unsaved: u64,
     requests: Sender<Request>,
@@ -63,7 +62,7 @@ impl Changes {
     pub fn new(
         archive_file: Arc<File>,
         index: Arc<Index>,
-        staging_directory: PathBuf,
+        staging_directory: File,
     ) -> io::Result<Arc<Self>> {
         let comments = index.comments().iter().cloned();
         let separators = index.separators().filter_map(|(separator, later)| {

@@ -20,6 +20,7 @@ use index::Index;
 use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -55,12 +56,16 @@ impl TartarFS {
             .open(&archive_path)?;
         lock(archive_file.try_lock())?;
         let archive_path = archive_path.as_ref().canonicalize()?;
-        let directory = archive_path.parent().unwrap_or(Path::new("/"));
+        // open it now, as it can be mounted over
+        let directory = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(archive_path.parent().unwrap_or(Path::new("/")))?;
         let mut filesystem = Self::from_file(archive_file)?;
         filesystem.changes = Some(Changes::new(
             Arc::clone(&filesystem.archive_file),
             Arc::clone(&filesystem.index),
-            directory.to_owned(),
+            directory,
         )?);
         Ok(filesystem)
     }

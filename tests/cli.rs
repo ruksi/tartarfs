@@ -48,7 +48,12 @@ impl Cli {
         let child = configure(&mut command).spawn()?;
         Ok(Self {
             child,
-            mount_path: workspace.path().canonicalize()?.join(mount),
+            mount_path: workspace
+                .path()
+                .canonicalize()?
+                .join(mount)
+                .components()
+                .collect(),
             workspace,
         })
     }
@@ -237,6 +242,20 @@ fn test_saves_open_files_when_interrupted() -> io::Result<()> {
 
     assert!(cli.child.wait()?.success());
     assert_eq!(cli.read_from_archive("new.txt")?, b"unfinished");
+    Ok(())
+}
+
+#[test]
+fn test_mounted_over_the_directory_of_the_archive() -> io::Result<()> {
+    let large = vec![b'x'; 5_000_000];
+    let mut cli = Cli::start_with(&["--write"], ".", Some(&archive_with_file(b"hello")?))?;
+    assert!(cli.wait_for_mount()?);
+    fs::write(cli.mount_path.join("large.bin"), &large)?;
+
+    cli.signal(libc::SIGINT)?;
+
+    assert!(cli.child.wait()?.success());
+    assert!(cli.read_from_archive("large.bin")? == large);
     Ok(())
 }
 

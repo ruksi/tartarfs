@@ -4,8 +4,8 @@ use fuser::Errno;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
 use std::sync::Arc;
 
 /// Files larger than this don't stay in memory.
@@ -102,7 +102,7 @@ impl Source {
     pub fn stage(
         &self,
         archive_file: &File,
-        directory: &Path,
+        directory: &File,
         new_size: u64,
     ) -> io::Result<Staged> {
         let size = self.size.min(new_size);
@@ -126,7 +126,7 @@ impl Source {
     }
 
     /// Copy everything to where it can be edited, so that nothing needs the archive to have it.
-    pub fn stage_everything(&self, archive_file: &File, directory: &Path) -> io::Result<Staged> {
+    pub fn stage_everything(&self, archive_file: &File, directory: &File) -> io::Result<Staged> {
         let everything = Arc::new(Ranges::from(0..self.size));
         let store = match self.size <= MEMORY_LIMIT {
             true => Store::InMemory(Arc::new(self.read(archive_file, 0..self.size)?)),
@@ -141,7 +141,8 @@ impl Source {
 
     /// Copy parts to the same places in a file without a name, so that it goes away with the
     /// program.
-    fn copy(&self, parts: &Ranges, archive_file: &File, directory: &Path) -> io::Result<Arc<File>> {
+    fn copy(&self, parts: &Ranges, archive_file: &File, directory: &File) -> io::Result<Arc<File>> {
+        let directory = format!("/proc/self/fd/{}", directory.as_raw_fd());
         let file = tempfile::tempfile_in(directory).or_else(|_| tempfile::tempfile())?;
         for part in parts.iter() {
             for start in part.clone().step_by(COPY_SIZE) {
