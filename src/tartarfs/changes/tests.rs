@@ -64,7 +64,7 @@ fn describe(directory: &Path) -> io::Result<Vec<(PathBuf, String)>> {
     for entry in WalkDir::new(directory).sort_by_file_name() {
         let entry = entry?;
         let path = entry.path().strip_prefix(directory).unwrap().to_owned();
-        let metadata = entry.metadata()?;
+        let metadata = fs::symlink_metadata(entry.path())?;
         let content = match metadata.is_file() {
             true => {
                 let first_name = first_names.entry(metadata.ino()).or_insert(path.clone());

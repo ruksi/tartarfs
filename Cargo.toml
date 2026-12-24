@@ -15,4 +15,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "time"] }
 
 [dev-dependencies]
-walkdir = "2.5"
+walkdir = "3.1"
