@@ -321,6 +321,35 @@ fn test_folder_in_an_archive() -> io::Result<()> {
 }
 
 #[test]
+fn test_skipping_the_top_folder() -> io::Result<()> {
+    let single = archive_with_files(&["alpha-1.0/a.txt", "alpha-1.0/sub/b.txt"], b"hello")?;
+    let several = archive_with_files(&["beta-1.0/a.txt", "c.txt"], b"hello")?;
+    let file = archive_with_files(&["d.txt"], b"hello")?;
+    let archives = [
+        ("single.tar", &single[..]),
+        ("several.tar", &several),
+        ("file.tar", &file),
+    ];
+    let tars = [
+        "single.tar",
+        "several.tar",
+        "file.tar",
+        "single.tar/alpha-1.0=folder",
+    ];
+    let args = [&["--skip-root", "--into", "."], &tars[..]].concat();
+    let mounts = ["single", "several", "file", "folder"];
+    let cli = Cli::start_command(&args, &mounts, &archives, |command| command)?;
+    assert!(cli.wait_for_mount()?);
+
+    let shown = ["a.txt", "beta-1.0/a.txt", "d.txt", "a.txt"];
+
+    for (mount, path) in cli.mount_paths.iter().zip(shown) {
+        assert_eq!(fs::read(mount.join(path))?, b"hello");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_conflicting_archives_are_refused() -> io::Result<()> {
     let archive = archive_with_file(b"hello")?;
     let archives = [("alpha.tar", &archive[..]), ("beta.tar", b"not a tar")];

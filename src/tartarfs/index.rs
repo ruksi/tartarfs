@@ -213,6 +213,13 @@ impl Index {
         self.children(parent)?.get(name).copied()
     }
 
+    /// Get the directory that everything in the archive is in, if there is one.
+    pub fn top_directory(&self) -> Option<Inode> {
+        let mut children = self.children(ROOT)?.into_iter();
+        let (_, inode) = children.next().filter(|_| children.next().is_none())?;
+        self.children(*inode).map(|_| *inode)
+    }
+
     pub fn find_directory(&self, path: &Path) -> Option<Inode> {
         let mut names = names_inside_archive(path).into_iter();
         let inode = names.try_fold(ROOT, |parent, name| self.child(parent, name))?;

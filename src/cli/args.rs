@@ -22,6 +22,10 @@ pub struct Args {
     #[arg(long, value_name = "DIRECTORY")]
     into: Option<PathBuf>,
 
+    /// Leave out the top folder of each tar file that has everything in one, and show what's in it
+    #[arg(long)]
+    pub skip_root: bool,
+
     /// Allow changing files, which saves them to the tar file
     #[arg(long)]
     pub write: bool,
@@ -104,6 +108,10 @@ impl Place {
     fn new(folder: &str, target: PathBuf) -> Self {
         let folder = folder.trim_matches('/').into();
         Place { folder, target }
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.folder.as_os_str().is_empty()
     }
 }
 

@@ -52,6 +52,9 @@ cargo run -- --into data alpha.tar beta.tar=b gamma.tar=/mnt/gamma
 
 # mounts only the folder alpha-1.0 from alpha.tar at data/alpha
 cargo run -- --into data alpha.tar/alpha-1.0=alpha
+
+# mounts what's in the top folder of each tar file, or everything if it doesn't have just one folder
+cargo run -- --into data --skip-root *.tar
 ```
 
 After `=`, write `$HOME` instead of `~`, which the shell wouldn't replace there.

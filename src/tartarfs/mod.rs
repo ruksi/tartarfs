@@ -91,6 +91,11 @@ impl TartarFS {
         directory.is_some()
     }
 
+    /// Show only what's in the directory that everything in the archive is in, if there is one.
+    pub(crate) fn skip_top_directory(&mut self) {
+        self.root = self.index.top_directory().unwrap_or(self.root);
+    }
+
     /// Get what saves the changes, which has to be finished after unmounting.
     pub(crate) fn saver(&self) -> impl Fn() -> io::Result<()> + Clone + Send + Sync + 'static {
         let changes = self.changes.clone();

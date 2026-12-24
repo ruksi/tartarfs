@@ -25,7 +25,7 @@ struct Mounted<Save> {
 
 pub fn run(args: Args) -> ExitCode {
     let mounts = args.mounts().unwrap_or_else(|e| e.exit());
-    let result = mount_until_stopped(&mounts, args.write);
+    let result = mount_until_stopped(&mounts, &args);
     if let Err(e) = &result {
         eprintln!("error: {e}");
     }
@@ -36,13 +36,17 @@ pub fn run(args: Args) -> ExitCode {
 }
 
 /// Return whether all went well after mounting, as what didn't has been reported already.
-fn mount_until_stopped(mounts: &[Mount], is_writable: bool) -> io::Result<bool> {
-    if is_writable {
+fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<bool> {
+    if args.write {
         check_archives(mounts)?;
     }
-    let backlog = is_writable.then(Arc::<Backlog>::default);
+    let backlog = args.write.then(Arc::<Backlog>::default);
     let opened = mounts.iter().map(|mount| open(mount, backlog.clone()));
-    let opened = opened.collect::<io::Result<Vec<_>>>()?;
+    let mut opened = opened.collect::<io::Result<Vec<_>>>()?;
+    if args.skip_root {
+        let whole = opened.iter_mut().filter(|(place, _)| place.is_whole());
+        whole.for_each(|(_, filesystem)| filesystem.skip_top_directory());
+    }
     let places: Vec<_> = opened.iter().map(|(place, _)| *place).collect();
     check_targets(mounts, &places)?;
     for Place { target, .. } in &places {
