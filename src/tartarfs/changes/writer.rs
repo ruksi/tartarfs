@@ -1,6 +1,6 @@
+use super::archive_writer::ArchiveWriter;
 use super::moves::{Moved, TakenPaths};
 use super::state::State;
-use super::tail::Tail;
 use super::unsaved::{Unsaved, Written};
 use super::Changes;
 use crate::inode::Inode;
@@ -59,15 +59,15 @@ struct Batch {
 impl Changes {
     pub(super) fn save_until_finished(
         &self,
-        mut tail: Tail,
+        mut archive: ArchiveWriter,
         requests: Receiver<Request>,
     ) -> io::Result<()> {
         let mut retry_at = None;
         loop {
             let round = wait_for_round(&requests, retry_at);
-            let mut result = self.save_round(&mut tail, &round);
+            let mut result = self.save_round(&mut archive, &round);
             if round.is_last {
-                result = result.and_then(|()| self.move_misplaced(&mut tail));
+                result = result.and_then(|()| self.move_misplaced(&mut archive));
             }
             let error = result.as_ref().err().map(error_number);
             self.state_mut().save_error = error;
@@ -78,30 +78,30 @@ impl Changes {
                 error!("Failed to save to the archive: {}", e);
             }
             if round.is_last {
-                tail.unlock();
+                archive.unlock();
                 return result;
             }
             retry_at = result.is_err().then(|| Instant::now() + SAVE_DELAY);
         }
     }
 
-    fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
-        self.save_detached(tail)?;
+    fn save_round(&self, archive: &mut ArchiveWriter, round: &Round) -> io::Result<()> {
+        self.save_detached(archive)?;
         let mut batch = self.take_batch(round);
         debug!("Saving {} items", batch.items.len());
-        if let Err(e) = tail.discard(batch.uncovered) {
+        if let Err(e) = archive.discard(batch.uncovered) {
             self.state_mut().deleted.extend(batch.deleted);
             return Err(e);
         }
         // deleted entries come later than some that take over their path now, and would hide them
-        tail.discard(batch.deleted)?;
+        archive.discard(batch.deleted)?;
         let taken = TakenPaths::new(&batch.moved, &self.archive_file)?;
-        self.replace_headers(tail, &mut batch.items, taken)?;
-        self.append(tail, &batch.items)
+        self.replace_headers(archive, &mut batch.items, taken)?;
+        self.append(archive, &batch.items)
     }
 
     /// Save the original files that have something else over them, before it can be deleted.
-    fn save_detached(&self, tail: &mut Tail) -> io::Result<()> {
+    fn save_detached(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
         let mut state = self.state_mut();
         let detached = state.detached.iter();
         let batch: Vec<_> = detached
@@ -114,11 +114,11 @@ impl Changes {
         // some can be hard links to them
         let uncovered = mem::take(&mut state.uncovered);
         drop(state);
-        tail.discard(uncovered)?;
-        self.append(tail, &batch)
+        archive.discard(uncovered)?;
+        self.append(archive, &batch)
     }
 
-    fn move_misplaced(&self, tail: &mut Tail) -> io::Result<()> {
+    fn move_misplaced(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
         let mut state = self.state_mut();
         let mut batch = Vec::new();
         for inode in state.misplaced_items() {
@@ -128,21 +128,21 @@ impl Changes {
             }
         }
         drop(state);
-        self.append(tail, &batch)
+        self.append(archive, &batch)
     }
 
     /// Save what new headers weren't enough for.
-    fn append(&self, tail: &mut Tail, batch: &[Unsaved]) -> io::Result<()> {
+    fn append(&self, archive: &mut ArchiveWriter, batch: &[Unsaved]) -> io::Result<()> {
         let mut written = Vec::with_capacity(batch.len());
         if batch.iter().any(Unsaved::needs_new_entries) {
-            tail.append(|archive| {
+            archive.append(|writer| {
                 for unsaved in batch {
-                    written.push(unsaved.write_to(archive, &self.archive_file)?);
+                    written.push(unsaved.write_to(writer, &self.archive_file)?);
                 }
                 Ok(())
             })?;
         } else if !batch.is_empty() {
-            tail.sync()?;
+            archive.sync()?;
         }
         written.resize_with(batch.len(), Written::default);
 
@@ -152,13 +152,13 @@ impl Changes {
         let outdated = saved.flat_map(|(unsaved, written)| state.mark_saved(unsaved, written));
         let outdated = outdated.collect();
         drop(state);
-        tail.discard(outdated)
+        archive.discard(outdated)
     }
 
     /// Save the items that differ only in a block of their headers.
     fn replace_headers(
         &self,
-        tail: &Tail,
+        archive: &ArchiveWriter,
         batch: &mut [Unsaved],
         mut taken: TakenPaths,
     ) -> io::Result<()> {
@@ -177,7 +177,7 @@ impl Changes {
             let mut free = Vec::new();
             for position in ready.drain(..) {
                 let item = &mut batch[position];
-                if item.replace_header(tail, &self.archive_file)? {
+                if item.replace_header(archive, &self.archive_file)? {
                     free.extend(taken.release(item.inode));
                 }
             }
@@ -190,7 +190,7 @@ impl Changes {
             }
             if !ready.is_empty() {
                 // the disk could otherwise get these before the ones that they wait for
-                tail.sync()?;
+                archive.sync()?;
             }
         }
         for position in waiting.into_values() {

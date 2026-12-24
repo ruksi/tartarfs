@@ -1,12 +1,13 @@
+mod archive_writer;
 mod attributes;
 mod directories;
 mod entry;
+mod entry_writer;
 mod files;
 mod listing;
 mod moves;
 mod original;
 mod state;
-mod tail;
 #[cfg(test)]
 mod tests;
 mod unsaved;
@@ -15,6 +16,7 @@ mod writer;
 use super::index::Index;
 use super::item::{ArchiveItem, Content};
 use crate::inode::Inode;
+use archive_writer::ArchiveWriter;
 pub use attributes::NewAttributes;
 use fuser::{Errno, FileAttr};
 use original::Original;
@@ -27,7 +29,6 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::{self, JoinHandle};
-use tail::Tail;
 use writer::{Request, Waiting};
 
 /// About how much an entry takes in addition to its content.
@@ -57,7 +58,7 @@ impl Changes {
         staging_directory: PathBuf,
     ) -> io::Result<Arc<Self>> {
         let comments = index.comments().iter().cloned();
-        let tail = Tail::new(Arc::clone(&archive_file), index.end(), comments)?;
+        let archive = ArchiveWriter::new(Arc::clone(&archive_file), index.end(), comments)?;
         let (requests, received) = mpsc::channel();
         let changes = Arc::new(Changes {
             archive_file,
@@ -87,7 +88,7 @@ impl Changes {
             result: OnceLock::new(),
         });
         let writer = Arc::clone(&changes);
-        let thread = thread::spawn(move || writer.save_until_finished(tail, received));
+        let thread = thread::spawn(move || writer.save_until_finished(archive, received));
         *changes.writer.lock().expect(NOT_POISONED) = Some(thread);
         Ok(changes)
     }
