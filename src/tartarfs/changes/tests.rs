@@ -441,14 +441,8 @@ fn test_rename() -> io::Result<()> {
     fs::rename(path("8"), path("9"))?;
     fs::write(path("8"), "another")?;
     let not_empty = fs::rename(path("original/2"), path("moved")).is_err();
-    let from_original = fs::rename(path("original/note.txt"), path("note.txt"));
-    let to_original = fs::rename(path("5"), path("original/note.txt"));
 
     assert!(not_empty);
-    let from_original = from_original.unwrap_err().kind();
-    assert_eq!(from_original, ErrorKind::PermissionDenied);
-    let to_original = to_original.unwrap_err().kind();
-    assert_eq!(to_original, ErrorKind::PermissionDenied);
     let assert_moved = |directory: &Path| -> io::Result<()> {
         let mut names: Vec<_> = fs::read_dir(directory)?
             .map(|entry| Ok(entry?.file_name()))
@@ -477,6 +471,97 @@ fn test_rename() -> io::Result<()> {
     let mounted = mounted.remount()?;
     assert_moved(&mounted.mount_path)?;
     assert_moved(mounted.extract()?.path())
+}
+
+#[test]
+fn test_rename_original_items() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let source = source_dir.path();
+    for name in ["implied", "one/nested", "two/nested", "moved"] {
+        fs::create_dir_all(source.join(name))?;
+    }
+    let files = [
+        "implied/1",
+        "log",
+        "log.1",
+        "log.2",
+        "one/a",
+        "one/nested/b",
+        "open",
+        "over",
+        "swap.1",
+        "swap.2",
+        "two/a",
+        "two/nested/b",
+        "over.new",
+        "moved/c",
+        "closed",
+    ];
+    for name in files {
+        fs::write(source.join(name), format!("first {name}"))?;
+    }
+    symlink("../log", source.join("one/link"))?;
+    let archive = source.join("files.tar");
+    let tar = |args: &[&str]| Command::new("tar").current_dir(source).args(args).status();
+    let archived = [
+        &["-cf", "files.tar", "--no-recursion", "one", "one/link"],
+        &files[..],
+    ]
+    .concat();
+    assert!(tar(&archived)?.success());
+    for name in ["log.1", "one/a", "moved/c"] {
+        fs::write(source.join(name), format!("second {name}"))?;
+    }
+    assert!(tar(&["-rf", "files.tar", "log.1", "one/a", "moved"])?.success());
+    let mounted = TestSetup::writable(&fs::read(&archive)?)?;
+    fs::remove_file(archive)?;
+
+    let open_file = fs::File::open(mounted.mount_path.join("open"))?;
+    let long_name = "long".repeat(50);
+    for directory in [source, &mounted.mount_path] {
+        let rename = |from: &str, to: &str| fs::rename(directory.join(from), directory.join(to));
+        rename("log.1", "log.2")?;
+        rename("log", "log.1")?;
+        for name in ["swap", "one", "two"] {
+            let (one, two) = match name {
+                "swap" => ("swap.1", "swap.2"),
+                _ => ("one", "two"),
+            };
+            rename(one, "temporary")?;
+            rename(two, one)?;
+            rename("temporary", two)?;
+        }
+        fs::remove_file(directory.join("open"))?;
+        rename("closed", "open")?;
+        rename("over.new", "over")?;
+        rename("implied/1", "two/1")?;
+        rename("moved", &long_name)?;
+        fs::write(directory.join("log"), "new")?;
+    }
+    fs::File::open(&mounted.mount_path)?.sync_all()?;
+
+    let content = |directory: &Path| -> io::Result<Vec<_>> {
+        let entries = WalkDir::new(directory).sort_by_file_name().into_iter();
+        let mut content = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path().strip_prefix(directory).unwrap().to_owned();
+            let data = match entry.file_type().is_file() {
+                true => fs::read_to_string(entry.path())?,
+                false => format!("{:?}", fs::read_link(entry.path()).ok()),
+            };
+            content.push((path, data));
+        }
+        Ok(content)
+    };
+    let expected = content(source)?;
+    assert_eq!(content(&mounted.mount_path)?, expected);
+    assert_eq!(content(mounted.extract()?.path())?, expected);
+    assert_eq!(io::read_to_string(open_file)?, "first open");
+    let mounted = mounted.remount()?;
+    assert_eq!(content(&mounted.mount_path)?, expected);
+    assert_eq!(content(mounted.extract()?.path())?, expected);
+    Ok(())
 }
 
 #[test]

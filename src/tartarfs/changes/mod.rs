@@ -2,6 +2,7 @@ mod attributes;
 mod directories;
 mod entry;
 mod files;
+mod moves;
 mod original;
 mod tail;
 #[cfg(test)]
@@ -41,7 +42,6 @@ const NOT_POISONED: &str = "nothing panics while holding it";
 /// to the archive by a thread of its own.
 pub struct Changes {
     archive_file: Arc<File>,
-    index: Arc<Index>,
     staging_directory: PathBuf,
     state: RwLock<State>,
     requests: Sender<Request>,
@@ -56,6 +56,7 @@ struct State {
     open_files: HashMap<Inode, Handles>,
     last_inode: Inode,
     unsaved: BTreeSet<Inode>,
+    moved: HashSet<Inode>, // the archive has them at a path that others can take
     deleted: Vec<Range<u64>>, // entries that the archive still has
     requested: Option<Urgency>,
     written: u64, // since saving was last started, in bytes
@@ -115,13 +116,13 @@ impl Changes {
                 open_files: HashMap::new(),
                 last_inode: Inode(index.len() as u64),
                 unsaved: BTreeSet::new(),
+                moved: HashSet::new(),
                 deleted: index.half_erased().to_vec(),
                 requested: None,
                 written: 0,
                 save_error: None,
                 is_finished: false,
             }),
-            index,
             requests,
             writer: Mutex::new(None),
             result: OnceLock::new(),
@@ -257,8 +258,8 @@ impl Changes {
             return Err(Errno::EEXIST);
         }
         let inode = state.child(parent, name).ok_or(Errno::ENOENT)?;
-        let is_original = |inode| self.index.get(inode).is_some();
-        if is_original(inode) || replaced.is_some_and(is_original) {
+        let is_linked = |inode| state.attributes(inode).is_some_and(|item| item.links > 1);
+        if is_linked(inode) || replaced.is_some_and(is_linked) {
             return Err(Errno::EPERM);
         }
         if replaced.is_some_and(|replaced| state.has_children(replaced)) {
@@ -414,6 +415,13 @@ impl State {
     fn mark_moved(&mut self, inode: Inode) {
         let mut moved = vec![inode];
         while let Some(inode) = moved.pop() {
+            if let Some(item) = self.item_mut(inode) {
+                let hidden = mem::take(&mut item.hidden);
+                if item.entry.is_some() {
+                    self.moved.insert(inode);
+                }
+                self.deleted.extend(hidden);
+            }
             self.mark_changed(inode);
             moved.extend(self.children(inode));
         }
@@ -458,19 +466,23 @@ impl State {
         if let Some(item) = self.items.get_mut(&inode) {
             item.attributes.links = 0;
             item.version += 1;
+            if item.entry.is_some() {
+                self.moved.insert(inode);
+            }
             self.forget_if_deleted(inode);
         }
     }
 
     /// Delete an item, but let the archive have it for as long as it doesn't have the new one.
     fn replace(&mut self, inode: Inode, new_inode: Inode) {
-        if let [Some(new), Some(old)] = self.items.get_disjoint_mut([&new_inode, &inode])
-            && !new.is_content_saved()
-            && !self.open_files.contains_key(&inode)
-        {
-            new.replaced
-                .extend(old.entry.take().map(|entry| entry.range()));
-            new.replaced.append(&mut old.replaced);
+        let is_open = self.open_files.contains_key(&inode);
+        if let Some(old) = self.item_mut(inode).filter(|_| !is_open) {
+            let mut entries = mem::take(&mut old.replaced);
+            entries.append(&mut old.hidden);
+            entries.extend(old.entry.take().map(|entry| entry.range()));
+            if let Some(new) = self.item_mut(new_inode) {
+                new.replaced.append(&mut entries);
+            }
         }
         self.delete(inode);
     }
@@ -485,6 +497,7 @@ impl State {
     fn forget(&mut self, inode: Inode) {
         if let Some(item) = self.items.remove(&inode) {
             self.original.delete(inode);
+            self.moved.remove(&inode);
             self.deleted.extend(item.hidden);
             self.deleted.extend(item.entry.map(|entry| entry.range()));
             self.deleted.extend(item.replaced);
@@ -503,9 +516,5 @@ impl Item {
             replaced: Vec::new(),
             version: 0,
         }
-    }
-
-    fn is_content_saved(&self) -> bool {
-        self.entry.is_some() && self.staged.is_none()
     }
 }

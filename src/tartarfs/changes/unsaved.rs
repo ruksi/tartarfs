@@ -7,6 +7,7 @@ use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::source::Staged;
 use std::fs::File;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use tar::Header;
@@ -15,8 +16,9 @@ use tar::Header;
 pub struct Unsaved {
     pub inode: Inode,
     pub version: u64,
-    pub entry: Option<Location>, // the version that the archive has
-    path: PathBuf,
+    pub path: PathBuf,
+    pub entry: Option<Location>,   // the version that the archive has
+    pub replaced: Vec<Range<u64>>, // what it was renamed over
     attributes: ArchiveItem,
     staged: Option<Staged>,
 }
@@ -27,8 +29,9 @@ impl State {
         Some(Unsaved {
             inode,
             version: item.version,
-            entry: item.entry.clone(),
             path: self.path(inode)?,
+            entry: item.entry.clone(),
+            replaced: item.replaced.clone(),
             attributes: item.attributes.without_children(),
             staged: item.staged.clone(),
         })
@@ -36,10 +39,12 @@ impl State {
 }
 
 impl Unsaved {
-    /// Where the archive has the entry, if nothing after its header has to change.
-    pub fn entry_with_same_content(&self) -> Option<&Location> {
+    /// Where the archive has the entry, if a new header is enough to save the item.
+    pub fn entry_to_keep(&self) -> Option<&Location> {
         self.entry.as_ref().filter(|entry| {
-            self.staged.is_none() && (self.has_content() || entry.content == entry.end)
+            let has_right_size = self.has_content() || entry.content == entry.end;
+            let is_after_replaced = self.replaced.iter().all(|range| range.start < entry.start);
+            self.staged.is_none() && has_right_size && is_after_replaced
         })
     }
 

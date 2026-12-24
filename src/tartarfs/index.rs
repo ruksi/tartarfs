@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
 use std::ops::Range;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use tar::{Archive, Entry, EntryType};
 use tracing::debug;
 
@@ -279,6 +279,11 @@ fn refuse_pax_sparse_file(entry: &mut Entry<impl Read>) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The path that the names of an item make up.
+pub fn path_inside_archive(path: &Path) -> PathBuf {
+    names_inside_archive(path).into_iter().collect()
 }
 
 /// The names to look a path up by, without what GNU tar leaves out of names unless told not to:

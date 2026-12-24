@@ -5,6 +5,7 @@ use crate::inode::Inode;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::item::{Content, Piece};
 use fuser::Errno;
+use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::ops::Range;
@@ -88,12 +89,11 @@ impl Changes {
         }
 
         let mut state = self.state_mut();
-        for saved in saved {
-            if state.items.get(&saved.inode).map(|item| item.version) == Some(saved.version) {
-                state.unsaved.remove(&saved.inode);
-            }
-        }
-        Ok(())
+        let outdated = saved.iter();
+        let outdated = outdated.flat_map(|saved| state.mark_header_saved(saved));
+        let outdated = outdated.collect();
+        drop(state);
+        tail.discard(outdated)
     }
 
     fn move_misplaced(&self, tail: &mut Tail) -> io::Result<()> {
@@ -134,20 +134,41 @@ impl Changes {
         tail: &Tail,
         batch: Vec<Unsaved>,
     ) -> io::Result<(Vec<Unsaved>, Vec<Unsaved>)> {
+        let mut taken = self.taken_paths()?;
+        let mut waiting = HashMap::new();
+        let mut ready = Vec::new();
+        for item in batch {
+            match taken.is_free_for(&item.path, item.inode) {
+                true => ready.push(item),
+                false => {
+                    waiting.insert(item.path.clone(), item);
+                }
+            }
+        }
+
         let mut saved = Vec::new();
         let mut unsaved = Vec::new();
-        for item in batch {
-            let is_replaced = match item.entry_with_same_content() {
+        while let Some(item) = ready.pop() {
+            let is_replaced = match item.entry_to_keep() {
                 Some(entry) => {
                     tail.replace_header(entry, &item.encode_header(&self.archive_file)?)?
                 }
                 None => false,
             };
-            match is_replaced {
-                true => saved.push(item),
-                false => unsaved.push(item),
+            if !is_replaced {
+                unsaved.push(item);
+                continue;
             }
+            if let Some(path) = taken.release(item.inode)
+                && let Some(next) = waiting.get(&path)
+                && taken.is_free_for(&path, next.inode)
+            {
+                ready.extend(waiting.remove(&path));
+            }
+            saved.push(item);
         }
+        unsaved.extend(waiting.into_values());
+        unsaved.sort_unstable_by_key(|item| item.inode);
         Ok((saved, unsaved))
     }
 
@@ -181,6 +202,21 @@ impl State {
         self.written >= MOST_UNSAVED
     }
 
+    /// Note that the archive has the new header of an item. Return the entries that nothing needs
+    /// anymore.
+    fn mark_header_saved(&mut self, saved: &Unsaved) -> Vec<Range<u64>> {
+        let Some(item) = self.items.get_mut(&saved.inode) else {
+            return Vec::new();
+        };
+        let is_outdated = |range: &mut Range<u64>| saved.replaced.contains(range);
+        let outdated = item.replaced.extract_if(.., is_outdated).collect();
+        if item.version == saved.version {
+            self.unsaved.remove(&saved.inode);
+            self.moved.remove(&saved.inode);
+        }
+        outdated
+    }
+
     /// Note where the archive has an item now, unless it has changed since. Return the entries
     /// that nothing needs anymore.
     fn mark_saved(&mut self, saved: &Unsaved, entry: Location) -> Vec<Range<u64>> {
@@ -201,7 +237,9 @@ impl State {
         }
         item.staged = None;
         self.unsaved.remove(&saved.inode);
+        self.moved.remove(&saved.inode);
         let mut outdated = mem::take(&mut item.replaced);
+        outdated.append(&mut item.hidden);
         outdated.extend(item.entry.replace(entry).map(|entry| entry.range()));
         outdated
     }
