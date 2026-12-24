@@ -78,10 +78,9 @@ impl Changes {
     }
 
     fn save_round(&self, tail: &mut Tail, round: &Round) -> io::Result<()> {
-        let batch = self.take_batch(round);
+        let (batch, deleted) = self.take_batch(round);
         debug!("Saving {} items", batch.len());
         // deleted entries come later than some that take over their path now, and would hide them
-        let deleted = mem::take(&mut self.state_mut().deleted);
         tail.discard(deleted)?;
         let (saved, unsaved) = self.replace_headers(tail, batch)?;
         self.append(tail, &unsaved)?;
@@ -173,21 +172,23 @@ impl Changes {
         Ok((saved, unsaved))
     }
 
-    fn take_batch(&self, round: &Round) -> Vec<Unsaved> {
+    /// Get the items to save, and the entries to erase, none of which belongs to those items.
+    fn take_batch(&self, round: &Round) -> (Vec<Unsaved>, Vec<Range<u64>>) {
         let mut state = self.state_mut();
         if round.is_last {
             state.forget_deleted();
         }
         state.requested = None;
         state.written = 0;
-        state
-            .unsaved
-            .iter()
+        let deleted = mem::take(&mut state.deleted);
+        let unsaved = state.unsaved.iter();
+        let batch = unsaved
             .filter(|inode| {
                 !state.is_open_for_writing(**inode) || round.includes_open_file(**inode)
             })
             .filter_map(|inode| state.unsaved(*inode))
-            .collect()
+            .collect();
+        (batch, deleted)
     }
 }
 
