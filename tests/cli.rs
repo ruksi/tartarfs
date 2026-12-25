@@ -4,7 +4,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -189,11 +189,35 @@ fn test_compressed_archives_get_a_command_to_unpack_them() -> io::Result<()> {
 
     let refused = run(env!("CARGO_BIN_EXE_tartarfs"), &["it's.tar.gz", MOUNT])?;
 
+    run_suggested(&refused, workspace.path())?;
+    assert!(fs::read(&path)? == archive);
+    Ok(())
+}
+
+/// Run the command that an error suggests.
+fn run_suggested(refused: &Output, directory: &Path) -> io::Result<()> {
     assert!(!refused.status.success());
     let message = String::from_utf8_lossy(&refused.stderr);
     let command = message.split_once("with: ").map(|(_, command)| command);
-    run("sh", &["-c", command.expect("no command is given")])?;
-    assert!(fs::read(&path)? == archive);
+    let mut shell = Command::new("sh");
+    shell.args(["-c", command.expect("no command is given")]);
+    assert!(shell.current_dir(directory).status()?.success());
+    Ok(())
+}
+
+#[test]
+fn test_broken_mounts_get_a_command_to_remove_them() -> io::Result<()> {
+    let mut cli = Cli::start_at("it's", Some(&archive_with_file(b"hello")?))?;
+    assert!(cli.wait_for_mount()?);
+    cli.child.kill()?;
+    cli.child.wait()?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tartarfs"));
+    command.args([ARCHIVE, "it's/inside"]);
+    let refused = command.current_dir(&cli.workspace).output()?;
+
+    run_suggested(&refused, cli.workspace.path())?;
+    assert!(cli.mounted()?.is_empty(), "the broken mount is still there");
     Ok(())
 }
 

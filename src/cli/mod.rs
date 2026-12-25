@@ -1,6 +1,7 @@
 mod args;
 mod command;
 mod compression;
+mod shell;
 mod signals;
 
 use crate::{Backlog, TartarFS};
@@ -53,7 +54,7 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
     let places: Vec<_> = opened.iter().map(|(place, _)| *place).collect();
     check_targets(mounts, &places)?;
     for Place { target, .. } in &places {
-        fs::create_dir_all(target).map_err(|e| cannot_mount(e, target))?;
+        fs::create_dir_all(target).map_err(|e| cannot_mount(explain_broken(e, target), target))?;
     }
 
     // listen before mounting, as a signal that nobody handles would leave the mounts behind
@@ -307,6 +308,21 @@ fn readable(error: io::Error, archive: &Path) -> io::Error {
         None => "the file is damaged or not a tar archive".to_owned(),
     };
     io::Error::new(error.kind(), message)
+}
+
+/// Look for a mount that was left behind in a path, as errors on those say little.
+fn explain_broken(error: io::Error, path: &Path) -> io::Error {
+    let is_broken = |path: &&Path| {
+        let error = path.metadata().err();
+        error.and_then(|e| e.raw_os_error()) == Some(libc::ENOTCONN)
+    };
+    match path.ancestors().filter(is_broken).last() {
+        Some(mount) => io::Error::other(format!(
+            "a broken mount is in the way, remove it with: fusermount -uz {}",
+            shell::quote(mount)
+        )),
+        None => error,
+    }
 }
 
 fn cannot_mount(error: io::Error, target: &Path) -> io::Error {

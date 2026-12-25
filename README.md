@@ -47,6 +47,8 @@ fusermount3 -u out
 umount out
 ```
 
+If the process is killed with `kill -9` or crashes, it leaves a broken mount behind. `fusermount -uz out` removes it.
+
 To see what it does, run it with `RUST_LOG=info`.
 
 Running a program while the tar file is mounted:
