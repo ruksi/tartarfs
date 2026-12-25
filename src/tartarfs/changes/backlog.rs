@@ -1,6 +1,11 @@
+use super::disk_space::{measure_free_space, DiskSpace, MeasureFreeSpace};
 use super::NOT_POISONED;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
 use std::mem;
-use std::sync::Mutex;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex};
 
 /// How much can be written before programs have to wait for the disk. As much can be waiting while
 /// earlier changes are saved.
@@ -9,10 +14,13 @@ const MOST_WAITING: u64 = 256 * 1024 * 1024;
 /// What part of the memory that can take at most, which matters if there's less than 8 GB of it.
 const MOST_WAITING_PART: u64 = 32;
 
-/// How much there is to save to all the archives, as it takes up the same memory.
+/// How much there is to save to all the archives, as it takes up the same memory, and the same disk
+/// if they are on one.
 pub struct Backlog {
     most_waiting: u64,
     unsaved: Mutex<Unsaved>,
+    pub(super) measure_free_space: MeasureFreeSpace,
+    disks: Mutex<HashMap<u64, Arc<DiskSpace>>>, // by the number of the device
 }
 
 #[derive(Default)]
@@ -27,7 +35,24 @@ impl Backlog {
         Backlog {
             most_waiting,
             unsaved: Mutex::default(),
+            measure_free_space,
+            disks: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_free_space(measure_free_space: MeasureFreeSpace) -> Self {
+        Backlog {
+            measure_free_space,
+            ..Self::default()
+        }
+    }
+
+    /// Get what the disk of an archive has room for.
+    pub fn disk_space_of(&self, archive_file: &File) -> io::Result<Arc<DiskSpace>> {
+        let device = archive_file.metadata()?.dev();
+        let mut disks = self.disks.lock().expect(NOT_POISONED);
+        Ok(Arc::clone(disks.entry(device).or_default()))
     }
 
     pub fn add(&self, size: u64) {

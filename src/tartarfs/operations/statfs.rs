@@ -1,9 +1,7 @@
 use crate::tartarfs::changes::LONGEST_NAME;
+use crate::tartarfs::disk;
 use crate::TartarFS;
 use fuser::{ReplyStatfs, Request};
-use std::fs::File;
-use std::os::fd::AsRawFd;
-use std::{io, mem};
 
 impl TartarFS {
     /// Show the space that is left for the archive to grow, which is none if it can't.
@@ -11,7 +9,7 @@ impl TartarFS {
         if self.changes.is_none() {
             return reply.statfs(0, 0, 0, 0, 0, 512, LONGEST_NAME as u32, 0);
         }
-        match filesystem_statistics(&self.archive_file) {
+        match disk::statistics(&self.archive_file) {
             Ok(stats) => reply.statfs(
                 stats.f_blocks,
                 stats.f_bfree,
@@ -24,13 +22,5 @@ impl TartarFS {
             ),
             Err(e) => reply.error(e.into()),
         }
-    }
-}
-
-fn filesystem_statistics(file: &File) -> io::Result<libc::statvfs> {
-    let mut stats = unsafe { mem::zeroed() };
-    match unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stats) } {
-        0 => Ok(stats),
-        _ => Err(io::Error::last_os_error()),
     }
 }

@@ -1,7 +1,7 @@
 use super::entry::{encode_comment, MAX_COMMENT_SIZE};
 use crate::tartarfs::index::ERASED_LABEL;
 use crate::test_utils::{write_sparse_file, TestSetup};
-use crate::TartarFS;
+use crate::{Backlog, TartarFS};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -1948,6 +1948,51 @@ fn test_write_in_parallel() -> io::Result<()> {
     }
     let shared = fs::read(mounted.mount_path.join("shared.bin"))?;
     assert_eq!(shared, [0, 1, 2, 3, 4, 5, 6, 7].repeat(100));
+    Ok(())
+}
+
+#[test]
+fn test_refuse_what_does_not_fit_on_the_disk() -> io::Result<()> {
+    const DISK_SIZE: u64 = 20_000_000;
+    fn free_space(archive_file: &fs::File) -> io::Result<u64> {
+        Ok(DISK_SIZE.saturating_sub(archive_file.metadata()?.blocks() * 512))
+    }
+
+    for file_size in [4_000, 1_500_000] {
+        let backlog = Backlog::with_free_space(free_space);
+        let mounted = TestSetup::writable_with(&padded_archive()?, backlog)?;
+        let path = |number: usize| mounted.mount_path.join(number.to_string());
+        let content = |number: usize| format!("{number:04}").repeat(file_size / 4);
+        let most = DISK_SIZE as usize / file_size;
+
+        let written = (0..most).find_map(|number| {
+            let error = fs::write(path(number), content(number)).err()?;
+            Some((number, error.kind()))
+        });
+        let (count, error) = written.expect("everything was accepted");
+        assert_eq!(error, ErrorKind::StorageFull);
+        assert!(count > most / 2, "only {count} of {most} were accepted");
+        fs::remove_file(path(count)).or_else(|e| match e.kind() {
+            ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        })?;
+        let first = fs::OpenOptions::new().write(true).open(path(1))?;
+        first.write_all_at(b"0001", 4)?;
+        drop(first);
+        fs::rename(path(2), path(most))?;
+        fs::rename(path(most), path(2))?;
+        fs::remove_file(path(0))?;
+        write_synced(path(0), "after making space")?;
+
+        let archive = fs::metadata(&mounted.archive_path)?;
+        assert!(archive.blocks() * 512 <= DISK_SIZE);
+        let mounted = mounted.remount()?;
+        mounted.assert_is_file("0", None, Some("after making space"));
+        for number in 1..count {
+            let name = number.to_string();
+            mounted.assert_is_file(&name, None, Some(&content(number)));
+        }
+    }
     Ok(())
 }
 

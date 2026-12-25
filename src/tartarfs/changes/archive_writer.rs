@@ -8,6 +8,7 @@ use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use super::separators::{Search, Separator};
 use crate::tartarfs::index::Location;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Write};
@@ -20,6 +21,9 @@ use std::sync::Arc;
 use tar::Header;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
+
+/// The smallest hole that most filesystems can have.
+const PAGE_SIZE: u64 = 4096;
 
 /// Two empty blocks, which mark the end of an archive.
 const END_MARKER: [u8; 2 * BLOCK_SIZE] = [0; 2 * BLOCK_SIZE];
@@ -38,6 +42,7 @@ pub struct ArchiveWriter {
     blanks: Blanks,
     grown: HashMap<u64, u64>, // where entries end now by where they start
     has_unsynced_headers: bool,
+    can_have_holes: Cell<bool>, // so that large gaps take hardly any space on the disk
     has_unfinished_entries: bool, // after the end, when it was opened
     is_changed: bool,
 }
@@ -81,6 +86,7 @@ impl ArchiveWriter {
             blanks,
             grown: HashMap::new(),
             has_unsynced_headers: false,
+            can_have_holes: Cell::new(true),
             has_unfinished_entries,
             is_changed: false,
         };
@@ -143,6 +149,13 @@ impl ArchiveWriter {
     pub fn gaps_in_order(&self) -> Vec<Range<u64>> {
         let gaps = self.blanks.gaps().into_iter();
         gaps.map(|(start, end)| start..end).collect()
+    }
+
+    /// The size of the largest gap that an entry can fill on a full disk.
+    pub fn largest_gap_on_disk(&self) -> u64 {
+        let gaps = self.gaps_in_order().into_iter();
+        let on_disk = gaps.filter(|gap| !self.can_have_holes.get() || !has_whole_page(gap));
+        on_disk.map(|gap| gap.end - gap.start).max().unwrap_or(0)
     }
 
     /// Write entries to places in the gaps, which have to be in order. Those that are next to each
@@ -709,6 +722,7 @@ impl ArchiveWriter {
         // SAFETY: the file stays open for the call, which uses no memory of the program
         let result =
             unsafe { libc::fallocate64(descriptor, mode, range.start as i64, size as i64) };
+        self.can_have_holes.set(result == 0);
         if result == 0 {
             return Ok(());
         }
@@ -744,6 +758,10 @@ fn add_block(blanks: &mut Blanks, start: u64, separator: Option<&Separator>) {
         }
         None => blanks.add_comment(start..start + BLOCK_SIZE as u64),
     }
+}
+
+fn has_whole_page(range: &Range<u64>) -> bool {
+    range.start.next_multiple_of(PAGE_SIZE) + PAGE_SIZE <= range.end
 }
 
 fn header_from(block: &[u8]) -> Header {

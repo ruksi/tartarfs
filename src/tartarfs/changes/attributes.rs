@@ -1,3 +1,4 @@
+use super::disk_space::Need;
 use super::Changes;
 use crate::inode::Inode;
 use fuser::Errno;
@@ -14,6 +15,7 @@ pub struct NewAttributes {
 
 impl Changes {
     pub fn change(&self, inode: Inode, new: &NewAttributes) -> Result<(), Errno> {
+        let reserved = self.reserve(|_| Ok(Need::NOTHING))?;
         let mut state = self.changeable_state()?;
         let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
         if !attributes.is_changed_by(new) {
@@ -23,6 +25,7 @@ impl Changes {
         item.attributes.apply(new);
         state.mark_changed(inode);
         self.save_soon(&mut state);
-        Ok(())
+        drop(state);
+        self.use_reserved(reserved)
     }
 }

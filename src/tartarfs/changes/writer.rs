@@ -21,7 +21,8 @@ const WORTH_SAVING: u64 = 8 * 1024 * 1024;
 
 pub enum Request {
     Save(Urgency),
-    ReplyWhenSaved(Inode, Reply), // saves the inode even if it's open for writing
+    /// Saves the inode even if it's open for writing, and everything that is if there's none.
+    ReplyWhenSaved(Option<Inode>, Reply),
     Finish,
 }
 
@@ -36,9 +37,10 @@ pub enum Urgency {
 /// What is saved at a time.
 #[derive(Default)]
 struct Round {
-    waiting: Vec<(Inode, Reply)>,
+    waiting: Vec<(Option<Inode>, Reply)>,
     is_last: bool,
-    size: u64, // of what was written, in bytes
+    size: u64,       // of what was written, in bytes
+    disk_space: u64, // that saving takes
 }
 
 /// What the state had to save at one moment.
@@ -57,7 +59,7 @@ impl Changes {
     ) -> io::Result<()> {
         let mut retry_at = None;
         loop {
-            let mut round = wait_for_round(&requests, retry_at);
+            let mut round = wait_for_round(&requests, retry_at, || self.measure_disk_space());
             let mut result = self.save_round(&mut archive, &mut round);
             if round.is_last && result.is_ok() {
                 result = self.finish_archive(&mut archive);
@@ -65,11 +67,21 @@ impl Changes {
             let error = result.as_ref().err().map(error_number);
             let mut state = self.state_mut();
             state.save_error = error;
+            state.archive_end = Some(archive.end());
+            if error.is_some() && !round.is_last {
+                state.count_all_space();
+            }
             // nothing more can be written after an error, so nobody should wait for the rest
             let rest = error.map_or(0, |_| mem::take(&mut state.written));
             drop(state);
             self.backlog.start_saving(rest);
             self.backlog.finish_saving(round.size + rest);
+            self.measure_disk_space();
+            self.disk_space.count(round.disk_space, 0);
+            if round.includes_everything() {
+                self.disk_space
+                    .note_largest_gap(archive.largest_gap_on_disk());
+            }
             for (_, reply) in round.waiting {
                 reply(error.map_or(Ok(()), Err));
             }
@@ -82,6 +94,11 @@ impl Changes {
             }
             retry_at = result.is_err().then(|| Instant::now() + SAVE_DELAY);
         }
+    }
+
+    fn measure_disk_space(&self) {
+        let measure = self.backlog.measure_free_space;
+        self.disk_space.measure(measure, &self.archive_file);
     }
 
     /// Have the archive as it should stay.
@@ -99,7 +116,7 @@ impl Changes {
     }
 
     fn save_round(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
-        self.save_detached(archive)?;
+        self.save_detached(archive, round)?;
         let mut batch = self.take_batch(round);
         self.backlog.start_saving(round.size);
         debug!("Saving {} items", batch.items.len());
@@ -112,7 +129,7 @@ impl Changes {
     }
 
     /// Save the original files that have something else over them, before it can be deleted.
-    fn save_detached(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
+    fn save_detached(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
         let mut state = self.state_mut();
         let detached: Vec<_> = state.detached.iter().copied().collect();
         let batch: Vec<_> = detached
@@ -122,6 +139,7 @@ impl Changes {
         if batch.is_empty() {
             return Ok(());
         }
+        round.disk_space += state.take_counted_space(&batch);
         // some can be hard links to them
         let uncovered = mem::take(&mut state.uncovered);
         drop(state);
@@ -192,6 +210,7 @@ impl Changes {
         for (unsaved, written) in saved {
             let erased_first = unsaved.erased_first(&written);
             let outdated = state.mark_saved(unsaved, written).into_iter();
+            state.count_space(unsaved.inode);
             for entry in outdated {
                 match erased_first.contains(&entry.start) {
                     true => first.push(entry),
@@ -296,14 +315,18 @@ impl Changes {
         let deleted = mem::take(&mut state.deleted);
         let unsaved: Vec<_> = state.unsaved.iter().copied().collect();
         let items = unsaved.into_iter().filter_map(|inode| {
-            let is_ready = !state.is_open_for_writing(inode) || round.includes_open_file(inode);
+            let is_ready = !state.is_open_for_writing(inode)
+                || round.includes_open_file(inode)
+                || state.is_growing_at_end(inode);
             match is_ready {
                 true => state.unsaved(inode),
                 false if state.can_be_hidden(inode) => state.unsaved_without_edits(inode),
                 false => None,
             }
         });
-        let items = items.collect();
+        let items: Vec<_> = items.collect();
+        round.disk_space += state.take_counted_space(&items);
+        state.archive_end = None;
         Batch {
             items,
             moved: state.moved_items(),
@@ -415,12 +438,12 @@ fn error_number(error: &io::Error) -> Errno {
 }
 
 impl Round {
+    fn includes_everything(&self) -> bool {
+        self.is_last || self.waiting.iter().any(|(inode, _)| inode.is_none())
+    }
+
     fn includes_open_file(&self, inode: Inode) -> bool {
-        self.is_last
-            || self
-                .waiting
-                .iter()
-                .any(|(waiting_for, _)| *waiting_for == inode)
+        self.includes_everything() || self.waiting.iter().any(|(other, _)| *other == Some(inode))
     }
 
     fn add(&mut self, request: Request) {
@@ -432,7 +455,11 @@ impl Round {
     }
 }
 
-fn wait_for_round(requests: &Receiver<Request>, mut save_at: Option<Instant>) -> Round {
+fn wait_for_round(
+    requests: &Receiver<Request>,
+    mut save_at: Option<Instant>,
+    prepare: impl Fn(),
+) -> Round {
     let mut round = Round::default();
     loop {
         let request = match save_at {
@@ -441,7 +468,10 @@ fn wait_for_round(requests: &Receiver<Request>, mut save_at: Option<Instant>) ->
         };
         match request {
             Ok(Request::Save(Urgency::Soon)) => {
-                save_at.get_or_insert_with(|| Instant::now() + SAVE_DELAY);
+                save_at.get_or_insert_with(|| {
+                    prepare();
+                    Instant::now() + SAVE_DELAY
+                });
             }
             Ok(request) => {
                 round.add(request);

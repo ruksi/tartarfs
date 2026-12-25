@@ -1,3 +1,4 @@
+use super::disk_space::DiskSpace;
 use super::original::Original;
 use super::writer::Urgency;
 use crate::inode::Inode;
@@ -10,6 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct State {
     pub original: Original,
@@ -22,9 +24,11 @@ pub struct State {
     pub listings: HashMap<u64, u64>, // the last position that each of them goes to
     pub last_listing: u64,
     pub unsaved: BTreeSet<Inode>,
-    pub moved: HashSet<Inode>, // the archive has them at a path that others can take
+    pub disk_space: Arc<DiskSpace>,
+    pub archive_end: Option<u64>, // unless something is being saved
+    pub moved: HashSet<Inode>,    // the archive has them at a path that others can take
     pub detached: HashSet<Inode>, // the archive has something else over their older entries
-    pub deleted: Vec<Location>, // entries that the archive still has
+    pub deleted: Vec<Location>,   // entries that the archive still has
     pub uncovered: Vec<Location>, // older ones that would show without the deleted ones
     pub requested: Option<Urgency>,
     pub written: u64, // since saving was last started, in bytes
@@ -44,8 +48,9 @@ pub struct Item {
     pub version: u64,
     pub names_version: u64,
     pub content_version: u64,
-    pub move_count: u64, // of the content inside the archive, and out of it
-    pub is_apart: bool,  // staged as a whole, as it's only for the programs that have it open
+    pub move_count: u64,    // of the content inside the archive, and out of it
+    pub is_apart: bool,     // staged as a whole, as it's only for the programs that have it open
+    pub counted_space: u64, // that saving it takes on the disk
 }
 
 #[derive(Clone)]
@@ -160,6 +165,7 @@ impl State {
                 self.unsaved.insert(inode);
             }
         }
+        self.count_space(inode);
     }
 
     /// Note that something has come to a directory, or gone from it.
@@ -335,6 +341,7 @@ impl State {
             self.mark_changed(inode);
             if is_deleted {
                 self.unsaved.remove(&inode);
+                self.count_space(inode);
                 self.children.remove(&inode);
             }
         }
@@ -421,6 +428,7 @@ impl Item {
             content_version: 0,
             move_count: 0,
             is_apart: false,
+            counted_space: 0,
         }
     }
 

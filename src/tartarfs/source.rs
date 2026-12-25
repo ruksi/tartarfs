@@ -104,6 +104,31 @@ impl Source {
         }
     }
 
+    /// How much of the content the archive wouldn't have once it's staged.
+    pub fn edited_size(&self) -> u64 {
+        match (&self.staged, &self.archived) {
+            (Some(staged), _) => staged.edited.size(),
+            (None, Archived::Whole { .. }) => 0,
+            (None, Archived::Pieces(_)) => self.size,
+        }
+    }
+
+    /// How much an edit writes to the disk without saving anything yet.
+    pub fn size_to_stage(&self, edit: &Edit) -> u64 {
+        let new_size = edit.new_size(self.size);
+        if new_size <= MEMORY_LIMIT {
+            return 0;
+        }
+        let copied = match self.can_share(edit) {
+            true => 0,
+            false => self.edited_size().min(new_size),
+        };
+        match edit {
+            Edit::Write { data, .. } => copied + data.len() as u64,
+            Edit::Resize { .. } => copied,
+        }
+    }
+
     /// Copy what is needed of the content to where it can be edited, as far as the new size goes.
     pub fn stage(
         &self,
@@ -278,6 +303,11 @@ impl Edit<'_> {
             Edit::Write { offset, data } => old_size.max(offset + data.len() as u64),
             Edit::Resize { size } => *size,
         }
+    }
+
+    pub fn size(&self, old_size: u64) -> u64 {
+        let range = self.range(old_size);
+        range.end - range.start
     }
 
     /// What it changes, with everything between the old end and the new one.

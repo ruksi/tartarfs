@@ -1,0 +1,317 @@
+use super::entry::BLOCK_SIZE;
+use super::state::{Item, State};
+use super::unsaved::{is_mostly_kept, Unsaved};
+use super::writer::Request;
+use super::{Changes, NOT_POISONED};
+use crate::inode::Inode;
+use crate::tartarfs::disk;
+use crate::tartarfs::index::Location;
+use crate::tartarfs::item::Content;
+use crate::tartarfs::source::{Edit, MEMORY_LIMIT};
+use fuser::Errno;
+use std::cmp::Ordering;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
+use std::mem;
+use std::sync::{mpsc, Mutex};
+
+/// How much of the disk is left alone, for what isn't counted, like what the filesystem itself needs
+/// and what makes an archive smaller when unmounting.
+const LEFT_FREE: u64 = 4 * 1024 * 1024;
+
+/// The most that an entry usually takes in addition to its content, with a long name and records.
+const LARGEST_ENTRY_SIZE: u64 = 3 * 1024;
+
+/// How long a path can be so that a header has room for it, also after the `./` that some start with.
+const LONGEST_SHORT_PATH: usize = 97;
+
+/// How often to save everything for a change that there's no space for, as others can take what this
+/// frees.
+const MOST_ATTEMPTS: usize = 8;
+
+/// How to find out how much the disk of an archive has room for.
+pub type MeasureFreeSpace = fn(&File) -> io::Result<u64>;
+
+/// What a disk has room for, for all the archives that are on it.
+#[derive(Default)]
+pub struct DiskSpace {
+    known: Mutex<Known>,
+}
+
+#[derive(Default)]
+struct Known {
+    free: u64,        // when it was last measured, in bytes
+    needed: u64,      // to save what the archives don't have yet
+    largest_gap: u64, // that is on the disk, in the archive that was last saved for lack of space
+}
+
+/// The space that a change takes.
+pub struct Need {
+    most: u64,
+    in_gap: u64, // or this much in one of the gaps of the archive
+}
+
+/// Space that nothing else can take until this is dropped.
+pub struct Reserved<'a> {
+    disk_space: &'a DiskSpace,
+    size: u64,
+    is_certain: bool,
+}
+
+impl DiskSpace {
+    pub fn measure(&self, measure: MeasureFreeSpace, archive_file: &File) {
+        // if there's no telling, only saving finds out that the disk is full
+        let free = measure(archive_file).unwrap_or(u64::MAX);
+        self.known.lock().expect(NOT_POISONED).free = free.saturating_sub(LEFT_FREE);
+    }
+
+    pub fn note_largest_gap(&self, size: u64) {
+        self.known.lock().expect(NOT_POISONED).largest_gap = size;
+    }
+
+    /// Take space for a change that isn't counted yet, if there is enough.
+    fn reserve(&self, size: u64) -> Option<Reserved<'_>> {
+        let mut known = self.known.lock().expect(NOT_POISONED);
+        let needed = known.needed.saturating_add(size);
+        if needed > known.free {
+            return None;
+        }
+        known.needed = needed;
+        Some(Reserved {
+            disk_space: self,
+            size,
+            is_certain: true,
+        })
+    }
+
+    /// Take a gap for a change instead, if it could fit in one.
+    fn try_gap(&self, size: u64) -> Option<Reserved<'_>> {
+        let largest_gap = self.known.lock().expect(NOT_POISONED).largest_gap;
+        (size <= largest_gap).then_some(Reserved {
+            disk_space: self,
+            size: 0,
+            is_certain: false,
+        })
+    }
+
+    /// Note that saving an item takes another amount of space now.
+    pub fn count(&self, old_size: u64, size: u64) {
+        let mut known = self.known.lock().expect(NOT_POISONED);
+        known.needed = (known.needed - old_size).saturating_add(size);
+    }
+
+    /// Note that something is on the disk already, but not in the archive.
+    pub fn use_up(&self, size: u64) {
+        let mut known = self.known.lock().expect(NOT_POISONED);
+        known.free = known.free.saturating_sub(size);
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.disk_space.count(self.size, 0);
+    }
+}
+
+impl Need {
+    /// Space for a new entry, and one for the directory that it's in.
+    pub const FOR_ENTRY: Self = Need {
+        most: 2 * LARGEST_ENTRY_SIZE,
+        in_gap: BLOCK_SIZE as u64,
+    };
+
+    /// For a change that also works on a full disk, as it's usually made in place.
+    pub const NOTHING: Self = Need { most: 0, in_gap: 0 };
+}
+
+impl Changes {
+    /// Take space for a change. If there isn't enough, the archive gets everything else first, as
+    /// that can take less than expected, and erasing something frees some.
+    pub fn reserve(
+        &self,
+        need: impl Fn(&State) -> Result<Need, Errno>,
+    ) -> Result<Reserved<'_>, Errno> {
+        for attempt in 0..MOST_ATTEMPTS {
+            let Need { most, in_gap } = need(&self.state())?;
+            let reserved = self.disk_space.reserve(most);
+            let is_everything_saved = attempt > 0;
+            if let Some(reserved) = reserved.or_else(|| {
+                self.disk_space
+                    .try_gap(in_gap)
+                    .filter(|_| is_everything_saved)
+            }) {
+                return Ok(reserved);
+            }
+            self.save_everything()?;
+        }
+        Err(Errno::ENOSPC)
+    }
+
+    /// Finish a change. If it wasn't certain that it fits, find out.
+    pub fn use_reserved(&self, reserved: Reserved) -> Result<(), Errno> {
+        match reserved.is_certain {
+            true => Ok(()),
+            false => self.save_everything(),
+        }
+    }
+
+    /// Wait until the archive has everything, also what is open for writing.
+    fn save_everything(&self) -> Result<(), Errno> {
+        let (sender, result) = mpsc::channel();
+        let reply = move |saved| {
+            let _ = sender.send(saved);
+        };
+        let request = Request::ReplyWhenSaved(None, Box::new(reply));
+        let _ = self.requests.send(request);
+        result.recv().unwrap_or(Err(Errno::EROFS)) // as nothing is saved anymore
+    }
+}
+
+impl State {
+    /// Count the space that saving an item takes now.
+    pub fn count_space(&mut self, inode: Inode) {
+        let size = self.space_to_save(inode);
+        if let Some(item) = self.items.get_mut(&inode) {
+            let old_size = mem::replace(&mut item.counted_space, size);
+            self.disk_space.count(old_size, size);
+        }
+    }
+
+    pub fn count_all_space(&mut self) {
+        let unsaved: Vec<_> = self.unsaved.iter().copied().collect();
+        unsaved
+            .into_iter()
+            .for_each(|inode| self.count_space(inode));
+    }
+
+    /// Leave the space for what is saved now to the caller. Changes to it need their own space from now
+    /// on, as they are saved after it.
+    pub fn take_counted_space(&mut self, batch: &[Unsaved]) -> u64 {
+        let items = batch.iter().map(|unsaved| {
+            let item = self.items.get_mut(&unsaved.inode);
+            item.map_or(0, |item| mem::take(&mut item.counted_space))
+        });
+        items.sum()
+    }
+
+    fn space_to_save(&self, inode: Inode) -> u64 {
+        let item = self.items.get(&inode);
+        let Some(item) = item.filter(|_| self.unsaved.contains(&inode)) else {
+            return 0;
+        };
+        let size = content_size(&item.attributes.content);
+        let can_stay = !self.moved.contains(&inode) && !self.detached.contains(&inode);
+        let content = match can_stay {
+            true => self.space_for_content(inode, size, item.edited_size()),
+            false => size,
+        };
+        LARGEST_ENTRY_SIZE * item.names.len() as u64 + content
+    }
+
+    /// The most that the archive grows by for the content of a file, before the old entry is erased.
+    fn space_for_content(&self, inode: Inode, size: u64, edited: u64) -> u64 {
+        let entry = self.entry_to_change(inode);
+        let Some(entry) = entry.filter(|_| is_mostly_kept(edited, size)) else {
+            return size;
+        };
+        match end_with_content(entry, size).cmp(&entry.end) {
+            Ordering::Equal => 0,
+            Ordering::Greater if self.can_grow(entry, size) => edited,
+            _ => size,
+        }
+    }
+
+    /// Whether a file only has space to grow until something is added after it. It would have to be
+    /// written again as a whole then.
+    pub fn is_growing_at_end(&self, inode: Inode) -> bool {
+        let attributes = self.attributes(inode);
+        let size = attributes.map_or(0, |attributes| content_size(&attributes.content));
+        let entry = self.entry_to_change(inode);
+        entry.is_some_and(|entry| {
+            end_with_content(entry, size) > entry.end && self.can_grow(entry, size)
+        })
+    }
+
+    fn can_grow(&self, entry: &Location, size: u64) -> bool {
+        size > MEMORY_LIMIT && self.archive_end == Some(entry.end)
+    }
+
+    fn entry_to_change(&self, inode: Inode) -> Option<&Location> {
+        match self.items.get(&inode) {
+            Some(item) => item.entry.as_ref().filter(|_| !item.needs_new_entry),
+            None => self.original.entry(inode),
+        }
+    }
+
+    /// The space that an edit takes in addition to what is counted already.
+    pub fn space_for_edit(&self, inode: Inode, edit: &Edit) -> Result<Need, Errno> {
+        let source = self.source(inode)?;
+        let size = edit.new_size(source.size);
+        let edited = source.edited_size() + edit.size(source.size);
+        let content = self.space_for_content(inode, size, edited);
+        let item = self.items.get(&inode);
+        let counted = item.map_or(0, |item| item.counted_space);
+        let is_shrinking = size < source.size && size <= MEMORY_LIMIT;
+        Ok(Need {
+            most: (LARGEST_ENTRY_SIZE + content).saturating_sub(counted)
+                + source.size_to_stage(edit),
+            in_gap: match content == 0 || is_shrinking {
+                true => 0,
+                false => entry_size(size),
+            },
+        })
+    }
+
+    /// The space that moving an item takes, which is none unless its header has another size then, or
+    /// it's just being saved with the old path.
+    pub fn space_for_move(
+        &self,
+        (parent, name): (Inode, &OsStr),
+        (new_parent, new_name): (Inode, &OsStr),
+    ) -> Result<Need, Errno> {
+        let inode = self.child(parent, name).ok_or(Errno::ENOENT)?;
+        let is_long = |parent, name| {
+            let path = self.path_in(parent, name);
+            path.is_some_and(|path| path.as_os_str().len() > LONGEST_SHORT_PATH)
+        };
+        let is_being_saved = self.archive_end.is_none() && self.unsaved.contains(&inode);
+        if !is_being_saved && !is_long(parent, name) && !is_long(new_parent, new_name) {
+            return Ok(Need::NOTHING);
+        }
+        let attributes = self.attributes(inode).ok_or(Errno::ENOENT)?;
+        let size = content_size(&attributes.content);
+        Ok(Need {
+            most: LARGEST_ENTRY_SIZE + size,
+            in_gap: entry_size(size),
+        })
+    }
+}
+
+impl Item {
+    fn edited_size(&self) -> u64 {
+        let staged = self.staged.as_ref();
+        staged.map_or(0, |staged| staged.edited().size())
+    }
+}
+
+fn end_with_content(entry: &Location, size: u64) -> u64 {
+    entry.content + size.next_multiple_of(BLOCK_SIZE as u64)
+}
+
+/// How large the smallest entry for a file is.
+fn entry_size(size: u64) -> u64 {
+    size.next_multiple_of(BLOCK_SIZE as u64) + BLOCK_SIZE as u64
+}
+
+fn content_size(content: &Content) -> u64 {
+    match content {
+        Content::File { size, .. } | Content::SparseFile { size, .. } => *size,
+        _ => 0,
+    }
+}
+
+pub fn measure_free_space(archive_file: &File) -> io::Result<u64> {
+    let stats = disk::statistics(archive_file)?;
+    Ok(stats.f_bavail * stats.f_frsize)
+}

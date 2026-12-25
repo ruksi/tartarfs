@@ -3,6 +3,7 @@ mod attributes;
 mod backlog;
 mod blanks;
 mod directories;
+mod disk_space;
 mod entry;
 mod entry_writer;
 mod files;
@@ -25,6 +26,7 @@ use crate::inode::Inode;
 use archive_writer::ArchiveWriter;
 pub use attributes::NewAttributes;
 pub use backlog::Backlog;
+use disk_space::{DiskSpace, Need};
 use entry::BLOCK_SIZE;
 pub use entry::{encode_other_version, is_placeholder, repeat_directory};
 use fuser::{Errno, FileAttr};
@@ -54,6 +56,7 @@ pub struct Changes {
     staging_directory: File,
     state: RwLock<State>,
     backlog: Arc<Backlog>,
+    disk_space: Arc<DiskSpace>,
     requests: Sender<Request>,
     writer: Mutex<Option<JoinHandle<io::Result<()>>>>,
     result: OnceLock<io::Result<()>>,
@@ -74,6 +77,9 @@ impl Changes {
         });
         let archive =
             ArchiveWriter::new(Arc::clone(&archive_file), index.end(), comments, separators)?;
+        let archive_end = Some(index.end());
+        let disk_space = backlog.disk_space_of(&archive_file)?;
+        disk_space.measure(backlog.measure_free_space, &archive_file);
         let (requests, received) = mpsc::channel();
         let changes = Arc::new(Changes {
             archive_file,
@@ -89,6 +95,8 @@ impl Changes {
                 listings: HashMap::new(),
                 last_listing: 0,
                 unsaved: BTreeSet::new(),
+                disk_space: Arc::clone(&disk_space),
+                archive_end,
                 moved: HashSet::new(),
                 detached: HashSet::new(),
                 deleted: index.half_erased().to_vec(),
@@ -99,6 +107,7 @@ impl Changes {
                 is_finished: false,
             }),
             backlog,
+            disk_space,
             requests,
             writer: Mutex::new(None),
             result: OnceLock::new(),
@@ -133,7 +142,7 @@ impl Changes {
         inode: Inode,
         reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
     ) {
-        let request = Request::ReplyWhenSaved(inode, Box::new(reply));
+        let request = Request::ReplyWhenSaved(Some(inode), Box::new(reply));
         let _ = self.requests.send(request);
     }
 
@@ -159,14 +168,19 @@ impl Changes {
         name: &OsStr,
         attributes: ArchiveItem,
     ) -> Result<FileAttr, Errno> {
+        let reserved = self.reserve(|_| Ok(Need::FOR_ENTRY))?;
         let mut state = self.changeable_state()?;
         let inode = self.insert(&mut state, parent, name, attributes)?;
         self.save_soon(&mut state);
-        Ok(state.items[&inode].attributes.get_file_attributes(inode))
+        let attributes = state.items[&inode].attributes.get_file_attributes(inode);
+        drop(state);
+        self.use_reserved(reserved)?;
+        Ok(attributes)
     }
 
     /// Give a file another name.
     pub fn link(&self, inode: Inode, parent: Inode, name: &OsStr) -> Result<FileAttr, Errno> {
+        let reserved = self.reserve(|_| Ok(Need::FOR_ENTRY))?;
         let mut state = self.changeable_state()?;
         check_new_name(&state, parent, name)?;
         // one that is open can already be deleted
@@ -179,7 +193,10 @@ impl Changes {
         state.mark_children_changed(parent);
         self.save_soon(&mut state);
         let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
-        Ok(attributes.get_file_attributes(inode))
+        let attributes = attributes.get_file_attributes(inode);
+        drop(state);
+        self.use_reserved(reserved)?;
+        Ok(attributes)
     }
 
     pub fn remove(&self, parent: Inode, name: &OsStr) -> Result<(), Errno> {
@@ -204,6 +221,8 @@ impl Changes {
         if new_name.len() > LONGEST_NAME {
             return Err(Errno::ENAMETOOLONG);
         }
+        let reserved =
+            self.reserve(|state| state.space_for_move((parent, name), (new_parent, new_name)))?;
         let (mut state, copy) = self.copy_if_open(new_parent, new_name, Self::changeable_state)?;
         let replaced = state.child(new_parent, new_name);
         if !is_replacing && replaced.is_some() {
@@ -225,7 +244,8 @@ impl Changes {
         state.mark_children_changed(parent);
         state.mark_children_changed(new_parent);
         self.save_soon(&mut state);
-        Ok(())
+        drop(state);
+        self.use_reserved(reserved)
     }
 
     fn insert(

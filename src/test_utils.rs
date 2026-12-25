@@ -80,11 +80,16 @@ impl TestSetup {
 
     /// Create a new test setup that can be written to, from the content of an archive.
     pub fn writable(content: &[u8]) -> std::io::Result<Self> {
+        Self::writable_with(content, Backlog::default())
+    }
+
+    /// Create a new test setup that can be written to, with a limit on what there is to save.
+    pub fn writable_with(content: &[u8], backlog: Backlog) -> std::io::Result<Self> {
         let test_dir = TempDir::new()?;
         let archive_path = test_dir.path().join("test.tar");
         fs::write(&archive_path, content)?;
 
-        let filesystem = TartarFS::writable(&archive_path, Arc::default())?;
+        let filesystem = TartarFS::writable(&archive_path, Arc::new(backlog))?;
         Self::mount_filesystem(test_dir, archive_path, filesystem)
     }
 

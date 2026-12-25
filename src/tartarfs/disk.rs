@@ -4,6 +4,7 @@ use fuser::Errno;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
+use std::mem;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::panic::{self, AssertUnwindSafe};
@@ -52,6 +53,15 @@ pub fn read_cached(file: &File, buffer: &mut [u8], position: u64) -> io::Result<
         true => Ok(()),
         // also if it can't tell, like on network drives, or if something is wrong with the file
         false => Err(io::ErrorKind::WouldBlock.into()),
+    }
+}
+
+/// Get how large the filesystem of a file is, and how much of it is free.
+pub fn statistics(file: &File) -> io::Result<libc::statvfs> {
+    let mut stats = unsafe { mem::zeroed() };
+    match unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stats) } {
+        0 => Ok(stats),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 

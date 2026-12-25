@@ -1,3 +1,4 @@
+use super::disk_space::Need;
 use super::state::{Item, State};
 use super::writer::{Request, Urgency};
 use super::Changes;
@@ -40,7 +41,12 @@ impl Changes {
                 .only_in_archive(parent, name)
                 .is_some_and(|(other, current)| other == inode && current.is_same_as(&source));
             match copy {
-                Ok(copy) if is_same => return Ok((state, Some(copy))),
+                Ok(copy) if is_same => {
+                    if !copy.is_in_memory() {
+                        self.disk_space.use_up(source.size);
+                    }
+                    return Ok((state, Some(copy)));
+                }
                 Err(e) if is_same => {
                     warn!("Failed to copy a deleted file that is still open: {}", e);
                     break;
@@ -58,11 +64,18 @@ impl Changes {
         name: &OsStr,
         attributes: ArchiveItem,
     ) -> Result<FileAttr, Errno> {
+        let reserved = self.reserve(|_| Ok(Need::FOR_ENTRY))?;
         let mut state = self.changeable_state()?;
         let inode = self.insert(&mut state, parent, name, attributes)?;
         state.open(inode, true);
         let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
-        Ok(attributes.get_file_attributes(inode))
+        let attributes = attributes.get_file_attributes(inode);
+        drop(state);
+        if let Err(e) = self.use_reserved(reserved) {
+            self.close(inode, true);
+            return Err(e);
+        }
+        Ok(attributes)
     }
 
     pub fn open(
@@ -134,6 +147,12 @@ impl Changes {
     }
 
     fn edit(&self, inode: Inode, edit: Edit) -> Result<(), Errno> {
+        let reserved = self.reserve(|state| state.space_for_edit(inode, &edit))?;
+        self.edit_with_space(inode, edit)?;
+        self.use_reserved(reserved)
+    }
+
+    fn edit_with_space(&self, inode: Inode, edit: Edit) -> Result<(), Errno> {
         loop {
             let mut state = self.changeable_state()?;
             let mut source = state.source(inode)?;
@@ -150,6 +169,7 @@ impl Changes {
             drop(state);
 
             // others can go on during the slow part, so check afterwards what they did
+            self.disk_space.use_up(source.size_to_stage(&edit));
             let new_size = edit.new_size(source.size);
             let shared = source.staged.take_if(|_| is_shared);
             let newly_staged = match &shared {
@@ -241,7 +261,7 @@ impl State {
         Ok(source)
     }
 
-    fn source(&self, inode: Inode) -> Result<Source, Errno> {
+    pub fn source(&self, inode: Inode) -> Result<Source, Errno> {
         let mut source = Source::new(self.attributes(inode).ok_or(Errno::ENOENT)?)?;
         if let Some(item) = self.items.get(&inode) {
             source.staged = item.staged.clone();
