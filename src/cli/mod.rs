@@ -1,4 +1,5 @@
 mod args;
+mod compression;
 
 use crate::{Backlog, TartarFS};
 pub use args::Args;
@@ -240,7 +241,7 @@ fn open(mount: &Mount, backlog: Option<Arc<Backlog>>) -> io::Result<(&Place, Tar
     };
     let mut filesystem = opened.map_err(|e| {
         let action = format!("cannot {action} {}", archive.display());
-        describe(readable(e), action)
+        describe(readable(e, archive), action)
     })?;
     let mut places = places.iter();
     let place = places.find(|place| filesystem.show_directory(&place.folder));
@@ -253,15 +254,16 @@ fn open(mount: &Mount, backlog: Option<Arc<Backlog>>) -> io::Result<(&Place, Tar
 }
 
 /// Errors on the content of an archive quote its bytes, which can be anything.
-fn readable(error: io::Error) -> io::Error {
+fn readable(error: io::Error, archive: &Path) -> io::Error {
     if error.raw_os_error().is_some() || error.kind() == io::ErrorKind::Unsupported {
         return error;
     }
     debug!("Invalid archive: {:?}", error);
-    io::Error::new(
-        error.kind(),
-        "the file is damaged or not an uncompressed tar archive",
-    )
+    let message = match compression::unpack_command(archive) {
+        Some(command) => format!("it's compressed, unpack it first with: {command}"),
+        None => "the file is damaged or not a tar archive".to_owned(),
+    };
+    io::Error::new(error.kind(), message)
 }
 
 fn cannot_mount(error: io::Error, target: &Path) -> io::Error {

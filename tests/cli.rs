@@ -175,6 +175,29 @@ fn test_unreadable_archives_are_refused() -> io::Result<()> {
 }
 
 #[test]
+fn test_compressed_archives_get_a_command_to_unpack_them() -> io::Result<()> {
+    let workspace = TempDir::new()?;
+    let path = workspace.path().join("it's.tar");
+    let archive = archive_with_file(b"hello")?;
+    fs::write(&path, &archive)?;
+    let run = |program: &str, args: &[&str]| {
+        let mut command = Command::new(program);
+        command.args(args).current_dir(&workspace).output()
+    };
+    run("gzip", &["it's.tar"])?;
+    assert!(!path.exists());
+
+    let refused = run(env!("CARGO_BIN_EXE_tartarfs"), &["it's.tar.gz", MOUNT])?;
+
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    let command = message.split_once("with: ").map(|(_, command)| command);
+    run("sh", &["-c", command.expect("no command is given")])?;
+    assert!(fs::read(&path)? == archive);
+    Ok(())
+}
+
+#[test]
 fn test_mounting_over_a_file_is_refused() -> io::Result<()> {
     let mut cli = Cli::start_at(ARCHIVE, Some(&archive_with_file(b"hello")?))?;
 
