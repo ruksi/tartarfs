@@ -1,10 +1,11 @@
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
+use std::ffi::OsString;
 use std::iter;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "tartarfs [OPTIONS] <TAR[/FOLDER]> <DIRECTORY>
-       tartarfs [OPTIONS] --into <DIRECTORY> <TAR[/FOLDER][=NAME]>...";
+const USAGE: &str = "tartarfs [OPTIONS] <TAR[/FOLDER]> <DIRECTORY> [-- <COMMAND>...]
+       tartarfs [OPTIONS] --into <DIRECTORY> <TAR[/FOLDER][=NAME]>... [-- <COMMAND>...]";
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None, override_usage = USAGE)]
@@ -29,6 +30,12 @@ pub struct Args {
     /// Allow changing files, which saves them to the tar file
     #[arg(long)]
     pub write: bool,
+
+    /// Run a command while the tar files are mounted, and unmount them when it ends
+    ///
+    /// Changes are saved by then. The exit code is that of the command, or 1 if only saving failed.
+    #[arg(last = true)]
+    pub command: Vec<OsString>,
 }
 
 /// An archive to mount, as a whole or a folder in it.

@@ -1,24 +1,28 @@
 mod args;
+mod command;
 mod compression;
 mod signals;
 
 use crate::{Backlog, TartarFS};
 pub use args::Args;
 use args::{Mount, Place};
+use command::Running;
 use fuser::{Session, SessionUnmounter};
-use libc::c_int;
+use signals::Signal;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZero;
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::{fs, io, thread};
 use tracing::{debug, info};
 
 enum Stop {
-    Interrupted(c_int),
+    Signalled(Signal),
+    CommandEnded,
     Unmounted(PathBuf, io::Result<()>),
 }
 
@@ -30,18 +34,13 @@ struct Mounted<Save> {
 
 pub fn run(args: Args) -> ExitCode {
     let mounts = args.mounts().unwrap_or_else(|e| e.exit());
-    let result = mount_until_stopped(&mounts, &args);
-    if let Err(e) = &result {
+    mount_until_stopped(&mounts, &args).unwrap_or_else(|e| {
         eprintln!("error: {e}");
-    }
-    match result {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) | Err(_) => ExitCode::FAILURE,
-    }
+        ExitCode::FAILURE
+    })
 }
 
-/// Return whether all went well after mounting, as what didn't has been reported already.
-fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<bool> {
+fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
     if args.write {
         check_archives(mounts)?;
     }
@@ -61,7 +60,7 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<bool> {
     let (stop, stopped) = mpsc::channel();
     let interrupt = stop.clone();
     signals::listen(move |signal| {
-        let _ = interrupt.send(Stop::Interrupted(signal));
+        let _ = interrupt.send(Stop::Signalled(signal));
     })?;
 
     let mut sessions = Vec::with_capacity(mounts.len());
@@ -95,8 +94,37 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<bool> {
         });
         mounted.insert(target.clone(), Mounted { unmounter, save });
     }
-    show_mounted(mounts, &places);
-    Ok(wait_until_stopped(mounted, &stopped))
+    let running = match &args.command[..] {
+        [] => {
+            show_mounted(mounts, &places);
+            Ok(None)
+        }
+        command => run_command(command, stop).map(Some),
+    };
+    let is_fine = match &running {
+        Ok(running) => wait_until_stopped(&mut mounted, &stopped, running.as_ref()),
+        Err(e) => {
+            eprintln!("error: {e}");
+            true
+        }
+    };
+    let is_saved = unmount_and_save(mounted);
+    let code = match running {
+        Ok(running) => running.map_or(0, Running::exit_code),
+        Err(e) => command::exit_code_without_start(&e),
+    };
+    Ok(match (code, is_fine && is_saved) {
+        (0, false) => ExitCode::FAILURE,
+        (code, _) => code.into(),
+    })
+}
+
+fn run_command(command: &[OsString], stop: Sender<Stop>) -> io::Result<Running> {
+    let on_exit = move || {
+        let _ = stop.send(Stop::CommandEnded);
+    };
+    Running::start(command, on_exit)
+        .map_err(|e| describe(e, format!("cannot run {}", command[0].display())))
 }
 
 fn show_mounted(mounts: &[Mount], places: &[&Place]) {
@@ -109,31 +137,45 @@ fn show_mounted(mounts: &[Mount], places: &[&Place]) {
     let _ = io::stdout().write_all(message.as_bytes());
 }
 
+/// Return whether all went well with the archives that something else unmounted.
 fn wait_until_stopped<Save>(
-    mut mounted: HashMap<PathBuf, Mounted<Save>>,
+    mounted: &mut HashMap<PathBuf, Mounted<Save>>,
     stopped: &Receiver<Stop>,
-) -> bool
-where
-    Save: Fn() -> io::Result<()> + Send + Sync,
-{
+    running: Option<&Running>,
+) -> bool {
     let mut is_fine = true;
-    while !mounted.is_empty() {
-        match stopped.recv().expect("the sessions always send") {
+    while running.is_some() || !mounted.is_empty() {
+        match stopped
+            .recv()
+            .expect("the sessions and the command always send")
+        {
             Stop::Unmounted(target, result) => {
                 mounted.remove(&target);
                 is_fine &= report(&target, result);
             }
-            Stop::Interrupted(signal) => {
-                info!("Received signal {signal}, unmounting...");
-                for mount in mounted.values_mut() {
-                    let _ = mount.unmounter.unmount();
+            Stop::Signalled(signal) => match running {
+                Some(running) => running.pass_on(&signal),
+                None => {
+                    info!("Received signal {}, unmounting...", signal.number);
+                    break;
                 }
-                // the sessions go on for as long as a program has a file open, so don't wait
-                return is_fine & save_all(&mounted);
-            }
+            },
+            Stop::CommandEnded => break,
         }
     }
     is_fine
+}
+
+/// Return whether everything is saved.
+fn unmount_and_save<Save>(mut mounted: HashMap<PathBuf, Mounted<Save>>) -> bool
+where
+    Save: Fn() -> io::Result<()> + Sync,
+{
+    for mount in mounted.values_mut() {
+        let _ = mount.unmounter.unmount();
+    }
+    // the sessions go on for as long as a program has a file open, so don't wait
+    save_all(&mounted)
 }
 
 fn save_all<Save>(mounted: &HashMap<PathBuf, Mounted<Save>>) -> bool

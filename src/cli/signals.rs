@@ -7,16 +7,25 @@ const STOPPING: [c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
 static RECEIVED: OnceLock<PipeWriter> = OnceLock::new();
 
+pub struct Signal {
+    pub number: c_int,
+    /// Whether it's from a terminal, which sends this one to everything that runs in it.
+    pub is_ctrl_c: bool,
+}
+
 /// Call a function on every signal that asks the program to stop, instead of just stopping.
-pub fn listen(mut on_signal: impl FnMut(c_int) + Send + 'static) -> io::Result<()> {
+pub fn listen(mut on_signal: impl FnMut(Signal) + Send + 'static) -> io::Result<()> {
     let (mut received, writer) = io::pipe()?;
     RECEIVED
         .set(writer)
         .map_err(|_| io::Error::other("already listening to signals"))?;
     thread::spawn(move || {
-        let mut signal = [0];
+        let mut signal = [0; 2];
         while received.read_exact(&mut signal).is_ok() {
-            on_signal(signal[0].into());
+            on_signal(Signal {
+                number: signal[0].into(),
+                is_ctrl_c: signal[1] != 0,
+            });
         }
     });
     STOPPING.into_iter().try_for_each(handle)
@@ -37,12 +46,15 @@ fn handle(signal: c_int) -> io::Result<()> {
 }
 
 /// Pass a signal on to where more than what's safe in a signal handler can be done.
-extern "C" fn note(signal: c_int, _info: *mut siginfo_t, _context: *mut c_void) {
+extern "C" fn note(signal: c_int, info: *mut siginfo_t, _context: *mut c_void) {
     // SAFETY: this is the thread's own error number, which the code that was interrupted can need
     let error_number = unsafe { &mut *libc::__errno_location() };
     let before = *error_number;
+    // SAFETY: the kernel always gives this to handlers with SA_SIGINFO
+    let is_from_kernel = unsafe { (*info).si_code } == libc::SI_KERNEL;
+    let is_ctrl_c = signal == libc::SIGINT && is_from_kernel;
     if let Some(mut writer) = RECEIVED.get() {
-        let _ = writer.write(&[signal as u8]);
+        let _ = writer.write(&[signal as u8, is_ctrl_c.into()]);
     }
     *error_number = before;
 }

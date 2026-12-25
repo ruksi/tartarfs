@@ -1,6 +1,6 @@
 use std::fs::{self, File};
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -409,26 +409,29 @@ fn test_mounted_over_the_directory_of_the_archive() -> io::Result<()> {
     Ok(())
 }
 
+/// Don't let files grow over 50 KB, like when the disk is full.
+fn limit_file_size(command: &mut Command) -> &mut Command {
+    let limit = libc::rlimit {
+        rlim_cur: 50_000,
+        rlim_max: 50_000,
+    };
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        })
+    }
+}
+
 #[test]
 fn test_fails_when_additions_do_not_fit() -> io::Result<()> {
     let archive = archive_with_file(b"hello")?;
     let args = [ARCHIVE, MOUNT, "--write"];
-    let mut cli = Cli::start_command(&args, &[MOUNT], &[(ARCHIVE, &archive)], |command| {
-        // the archive can't grow over this, like when the disk is full
-        let limit = libc::rlimit {
-            rlim_cur: 50_000,
-            rlim_max: 50_000,
-        };
-        unsafe {
-            command.pre_exec(move || {
-                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-                match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
-                    0 => Ok(()),
-                    _ => Err(io::Error::last_os_error()),
-                }
-            })
-        }
-    })?;
+    let archives = [(ARCHIVE, &archive[..])];
+    let mut cli = Cli::start_command(&args, &[MOUNT], &archives, limit_file_size)?;
     assert!(cli.wait_for_mount()?);
 
     let file = File::create(cli.mount_paths[0].join("large.bin"))?;
@@ -465,4 +468,109 @@ fn test_creates_a_missing_archive() -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn test_running_a_command() -> io::Result<()> {
+    let archive = archive_with_file(b"hello")?;
+    let archives = [(ARCHIVE, &archive[..])];
+    let too_large = "for i in 1 2 3; do head -c 40000 /dev/zero > out/$i; done";
+    let cases: [(&[&str], _, _); 4] = [
+        (&["cat", "out/greeting.txt"], "hello", 0),
+        (&["sh", "-c", "printf new > out/new.txt; exit 3"], "", 3),
+        (&["sh", "-c", too_large], "", 1),
+        (&["missing-program"], "", 127),
+    ];
+    for (command, output, code) in cases {
+        let args = [&["--write", ARCHIVE, MOUNT, "--"], command].concat();
+        let mut cli = Cli::start_command(&args, &[MOUNT], &archives, |command| {
+            limit_file_size(command).env("RUST_LOG", "info")
+        })?;
+
+        let mut printed = String::new();
+        let stdout = cli.child.stdout.as_mut().expect("stdout is piped");
+        stdout.read_to_string(&mut printed)?;
+
+        assert_eq!(cli.child.wait()?.code(), Some(code), "{command:?}");
+        assert_eq!(printed, output, "{command:?}");
+        assert!(cli.mounted()?.is_empty(), "{command:?} left it mounted");
+        if code == 3 {
+            assert_eq!(cli.read_from(ARCHIVE, "new.txt")?, b"new");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_signals_that_stop_a_command() -> io::Result<()> {
+    let archive = archive_with_file(b"hello")?;
+    let args = [ARCHIVE, MOUNT, "--", "sleep", "60"];
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let (keyboard, terminal) = open_terminal()?;
+        let mut cli = Cli::start_command(&args, &[MOUNT], &[(ARCHIVE, &archive)], |command| {
+            use_terminal(command, terminal)
+        })?;
+        assert!(cli.wait_for_mount()?);
+
+        match signal {
+            libc::SIGHUP => drop(keyboard), // closes the terminal
+            _ => cli.signal(signal)?,
+        }
+
+        assert_eq!(cli.child.wait()?.code(), Some(128 + signal));
+        assert!(cli.mounted()?.is_empty(), "signal {signal} left it mounted");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_a_command_decides_what_ctrl_c_does() -> io::Result<()> {
+    let archive = archive_with_file(b"hello")?;
+    let script = "trap 'echo interrupted' INT
+        trap 'kill $!; cat out/greeting.txt; exit 4' TERM
+        { echo started; exec sleep 60; } & wait; wait";
+    let args = [ARCHIVE, MOUNT, "--", "sh", "-c", script];
+    let (mut keyboard, terminal) = open_terminal()?;
+    let mut cli = Cli::start_command(&args, &[MOUNT], &[(ARCHIVE, &archive)], |command| {
+        use_terminal(command, terminal)
+    })?;
+    let stdout = cli.child.stdout.take().expect("stdout is piped");
+    let mut lines = BufReader::new(stdout).lines();
+    let mut next_line = || lines.next().transpose();
+
+    assert_eq!(next_line()?.as_deref(), Some("started"));
+    keyboard.write_all(b"\x03")?;
+    assert_eq!(next_line()?.as_deref(), Some("interrupted"));
+    // this only gets to the command after the program has handled Ctrl+C
+    cli.signal(libc::SIGTERM)?;
+
+    assert_eq!(next_line()?.as_deref(), Some("hello"));
+    assert_eq!(cli.child.wait()?.code(), Some(4));
+    Ok(())
+}
+
+/// Get both ends of a new terminal: what a person types into, and what programs read from.
+fn open_terminal() -> io::Result<(File, File)> {
+    let keyboard = File::options().read(true).write(true).open("/dev/ptmx")?;
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let terminal = unsafe {
+        libc::ioctl(keyboard.as_raw_fd(), libc::TIOCSPTLCK, &0);
+        libc::ioctl(keyboard.as_raw_fd(), libc::TIOCGPTPEER, flags)
+    };
+    match terminal {
+        -1 => Err(io::Error::last_os_error()),
+        terminal => Ok((keyboard, unsafe { File::from_raw_fd(terminal) })),
+    }
+}
+
+/// Run a program as the first one in a terminal, which sends it signals then.
+fn use_terminal(command: &mut Command, terminal: File) -> &mut Command {
+    unsafe {
+        command.stdin(terminal).pre_exec(|| {
+            match libc::setsid() != -1 && libc::ioctl(0, libc::TIOCSCTTY, 0) != -1 {
+                true => Ok(()),
+                false => Err(io::Error::last_os_error()),
+            }
+        })
+    }
 }

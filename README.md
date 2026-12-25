@@ -49,6 +49,20 @@ umount out
 
 To see what it does, run it with `RUST_LOG=info`.
 
+Running a program while the tar file is mounted:
+
+```bash
+# unmounts it when the program ends
+tartarfs files.tar out -- python train.py
+
+# also saves what the program changed
+tartarfs --write files.tar out -- python train.py
+```
+
+Everything is saved once that returns. The exit code is that of the program, or 1 if only saving failed. Ctrl+C goes to
+the program, which decides what to do with it. If it leaves something running in the background, what that writes later
+isn't saved to the tar file.
+
 Mounting several tar files:
 
 ```bash
