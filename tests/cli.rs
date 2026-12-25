@@ -232,20 +232,6 @@ fn test_exits_when_unmounted() -> io::Result<()> {
 }
 
 #[test]
-fn test_unmounts_when_terminated() -> io::Result<()> {
-    for signal in [libc::SIGTERM, libc::SIGHUP] {
-        let mut cli = Cli::start(Some(&archive_with_file(b"hello")?))?;
-        assert!(cli.wait_for_mount()?);
-
-        cli.signal(signal)?;
-
-        assert!(cli.child.wait()?.success(), "failed on signal {signal}");
-        assert!(cli.mounted()?.is_empty(), "signal {signal} left it mounted");
-    }
-    Ok(())
-}
-
-#[test]
 fn test_saves_additions_before_exiting() -> io::Result<()> {
     let stops: [(&str, fn(&Cli) -> io::Result<()>); 2] = [
         ("interrupted", |cli| cli.signal(libc::SIGINT)),
@@ -502,23 +488,28 @@ fn test_running_a_command() -> io::Result<()> {
 }
 
 #[test]
-fn test_signals_that_stop_a_command() -> io::Result<()> {
+fn test_signals_that_stop_it() -> io::Result<()> {
     let archive = archive_with_file(b"hello")?;
-    let args = [ARCHIVE, MOUNT, "--", "sleep", "60"];
+    let alone = ["--write", ARCHIVE, MOUNT];
+    let with_command = [&alone[..], &["--", "sleep", "60"]].concat();
     for signal in [libc::SIGTERM, libc::SIGHUP] {
-        let (keyboard, terminal) = open_terminal()?;
-        let mut cli = Cli::start_command(&args, &[MOUNT], &[(ARCHIVE, &archive)], |command| {
-            use_terminal(command, terminal)
-        })?;
-        assert!(cli.wait_for_mount()?);
+        for (args, code) in [(&alone[..], 0), (&with_command, 128 + signal)] {
+            let (keyboard, terminal) = open_terminal()?;
+            let mut cli = Cli::start_command(args, &[MOUNT], &[(ARCHIVE, &archive)], |command| {
+                use_terminal(command, terminal).env("RUST_LOG", "info")
+            })?;
+            assert!(cli.wait_for_mount()?);
+            fs::write(cli.mount_paths[0].join("new.txt"), "new")?;
 
-        match signal {
-            libc::SIGHUP => drop(keyboard), // closes the terminal
-            _ => cli.signal(signal)?,
+            match signal {
+                libc::SIGHUP => drop(keyboard), // closes the terminal
+                _ => cli.signal(signal)?,
+            }
+
+            assert_eq!(cli.child.wait()?.code(), Some(code), "signal {signal}");
+            assert!(cli.mounted()?.is_empty(), "signal {signal} left it mounted");
+            assert_eq!(cli.read_from(ARCHIVE, "new.txt")?, b"new");
         }
-
-        assert_eq!(cli.child.wait()?.code(), Some(128 + signal));
-        assert!(cli.mounted()?.is_empty(), "signal {signal} left it mounted");
     }
     Ok(())
 }
@@ -565,8 +556,9 @@ fn open_terminal() -> io::Result<(File, File)> {
 
 /// Run a program as the first one in a terminal, which sends it signals then.
 fn use_terminal(command: &mut Command, terminal: File) -> &mut Command {
+    let screen = terminal.try_clone().expect("files can be cloned");
     unsafe {
-        command.stdin(terminal).pre_exec(|| {
+        command.stdin(terminal).stderr(screen).pre_exec(|| {
             match libc::setsid() != -1 && libc::ioctl(0, libc::TIOCSCTTY, 0) != -1 {
                 true => Ok(()),
                 false => Err(io::Error::last_os_error()),

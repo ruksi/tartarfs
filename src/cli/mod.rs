@@ -35,7 +35,7 @@ struct Mounted<Save> {
 pub fn run(args: Args) -> ExitCode {
     let mounts = args.mounts().unwrap_or_else(|e| e.exit());
     mount_until_stopped(&mounts, &args).unwrap_or_else(|e| {
-        eprintln!("error: {e}");
+        print_error(&e);
         ExitCode::FAILURE
     })
 }
@@ -104,7 +104,7 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
     let is_fine = match &running {
         Ok(running) => wait_until_stopped(&mut mounted, &stopped, running.as_ref()),
         Err(e) => {
-            eprintln!("error: {e}");
+            print_error(e);
             true
         }
     };
@@ -195,9 +195,14 @@ where
 fn report(target: &Path, result: io::Result<()>) -> bool {
     match &result {
         Ok(()) => info!("Unmounted {}", target.display()),
-        Err(e) => eprintln!("error: {e}"),
+        Err(e) => print_error(e),
     }
     result.is_ok()
+}
+
+fn print_error(error: &io::Error) {
+    // the rest still has to be saved and unmounted if the terminal is closed
+    let _ = writeln!(io::stderr(), "error: {error}");
 }
 
 fn check_archives(mounts: &[Mount]) -> io::Result<()> {
