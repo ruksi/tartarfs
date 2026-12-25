@@ -108,6 +108,9 @@ already had. Changes are saved to the tar file as you go.
   If the disk can't keep up, that can be up to 512 MB of changes, which also take up memory until they are saved. Several
   tar files that are mounted together share those 512 MB. The tar files stay readable, and everything that a program has
   synced with `fsync` is there.
+- If the disk gets full, new changes fail, and the latest ones wait in memory. Free some space before unmounting to save
+  them. Otherwise they are lost, and the process says so and exits with 1. Programs can write a lot without an error
+  before the full disk is noticed, unless they use `fsync`.
 - Files of up to 1 MB are saved whole when you edit them. Of larger files, only the parts that change are saved, unless
   that's most of the file. If the process is killed during that, what wasn't synced can be a mix of the old and the new.
 - Erasing something leaves a gap in the tar file, which later changes fill. Gaps take no disk space on most filesystems,
