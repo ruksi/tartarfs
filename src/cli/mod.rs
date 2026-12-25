@@ -16,10 +16,15 @@ use std::io::Write;
 use std::num::NonZero;
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 use std::{fs, io, thread};
 use tracing::{debug, info};
+
+/// How long stopping can take before it looks stuck.
+const NOTICE_DELAY: Duration = Duration::from_secs(1);
 
 enum Stop {
     Signalled(Signal),
@@ -84,14 +89,26 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
         sessions.push((target, session.map_err(|e| cannot_mount(e, target))?, save));
     }
 
+    let still_stopping = match args.write {
+        true => "Still saving changes, please wait",
+        false => "Still unmounting, please wait",
+    };
+    let is_stopping = Arc::new(AtomicBool::new(false));
     let mut mounted = HashMap::new();
     for (target, mut session, save) in sessions {
         let unmounter = session.unmount_callable();
         let (stop, path, save_after) = (stop.clone(), target.clone(), save.clone());
+        let is_stopping = Arc::clone(&is_stopping);
         thread::spawn(move || {
             let result = session.run();
             let result = result.map_err(|e| describe(e, format!("failed at {}", path.display())));
-            let _ = stop.send(Stop::Unmounted(path, save_after().and(result)));
+            let notice = || {
+                if !is_stopping.load(Ordering::Relaxed) {
+                    print_status(still_stopping);
+                }
+            };
+            let saved = notice_if_slow(notice, save_after);
+            let _ = stop.send(Stop::Unmounted(path, saved.and(result)));
         });
         mounted.insert(target.clone(), Mounted { unmounter, save });
     }
@@ -109,7 +126,9 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
             true
         }
     };
-    let is_saved = unmount_and_save(mounted);
+    is_stopping.store(true, Ordering::Relaxed);
+    let notice = || print_status(still_stopping);
+    let is_saved = notice_if_slow(notice, || unmount_and_save(mounted));
     let code = match running {
         Ok(running) => running.map_or(0, Running::exit_code),
         Err(e) => command::exit_code_without_start(&e),
@@ -179,6 +198,20 @@ where
     save_all(&mounted)
 }
 
+fn notice_if_slow<T>(notice: impl FnOnce() + Send, action: impl FnOnce() -> T) -> T {
+    let (ended, wait) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            if wait.recv_timeout(NOTICE_DELAY) == Err(RecvTimeoutError::Timeout) {
+                notice();
+            }
+        });
+        let result = action();
+        drop(ended);
+        result
+    })
+}
+
 fn save_all<Save>(mounted: &HashMap<PathBuf, Mounted<Save>>) -> bool
 where
     Save: Fn() -> io::Result<()> + Sync,
@@ -202,8 +235,13 @@ fn report(target: &Path, result: io::Result<()>) -> bool {
 }
 
 fn print_error(error: &io::Error) {
+    print_status(&format!("error: {error}"));
+}
+
+/// Print to where it isn't mixed with the output of a command.
+fn print_status(message: &str) {
     // the rest still has to be saved and unmounted if the terminal is closed
-    let _ = writeln!(io::stderr(), "error: {error}");
+    let _ = writeln!(io::stderr(), "{message}");
 }
 
 fn check_archives(mounts: &[Mount]) -> io::Result<()> {

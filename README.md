@@ -102,7 +102,8 @@ You can then create, edit, move, link and delete files as in any other directory
 already had. Changes are saved to the tar file as you go.
 
 - There is no undo. What you delete or replace is erased from the tar file.
-- After unmounting, wait for the process to exit, as it saves the last changes before that.
+- After unmounting, wait for the process to exit, as it saves the last changes before that. It says so if that takes
+  longer than a second.
 - If the process is killed, you can lose changes from the last few seconds and changes to files that were still open.
   If the disk can't keep up, that can be up to 512 MB of changes, which also take up memory until they are saved. Several
   tar files that are mounted together share those 512 MB. The tar files stay readable, and everything that a program has
