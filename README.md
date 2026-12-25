@@ -120,8 +120,8 @@ already had. Changes are saved to the tar file as you go.
   of the tar file, which can take a while.
 - A deleted file of over 64 MB stays in the tar file until every program has closed it.
 - Extended attributes in the tar file, like ACLs, are kept, but you can't see or change them in the directory.
-- Times are exact until you unmount, but the tar file only has whole seconds. If you unmount between editing a file and
-  running `make`, it can miss an edit from the same second as the last build.
+- Times stay exact when you mount the tar file again, except those of pipes and devices. Other programs that read or
+  extract the tar file only see whole seconds of what you add or change.
 - Permissions apply as if you owned everything, like after extracting the tar file, so you can also change the
   permissions of files that belong to somebody else. Without `--write`, you can read everything.
 - If you remove the permission to enter a folder, programs can still open what was already used in it until you unmount.

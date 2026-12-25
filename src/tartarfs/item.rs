@@ -1,5 +1,5 @@
 use super::changes::NewAttributes;
-use super::exact_time::time_of_record;
+use super::exact_time::{mtime_of_header, time_of_record};
 use super::pax_records::restore_line_breaks;
 use crate::inode::Inode;
 use fuser::{FileAttr, FileType, INodeNo, Owner};
@@ -119,7 +119,7 @@ impl ArchiveItem {
 
         let mtime = precise_mtime
             // Python rounds the one in the header, so it can be the next second
-            .or(header.mtime().ok().map(Duration::from_secs))
+            .or(mtime_of_header(header))
             .and_then(|time| SystemTime::UNIX_EPOCH.checked_add(time))
             .unwrap_or_else(SystemTime::now);
 

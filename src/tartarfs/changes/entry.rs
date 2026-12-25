@@ -1,4 +1,5 @@
 use super::records::{Changed, Records};
+use crate::tartarfs::exact_time::{exact_mtime, mtime_of_header, set_exact_mtime};
 use crate::tartarfs::index::{Location, ERASED_LABEL, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::pax_sparse::{path_for_others, path_of, NAME_KEY};
@@ -124,6 +125,9 @@ fn copy_attributes(from: &Header, to: &mut Header) {
     new.uid = old.uid;
     new.gid = old.gid;
     new.mtime = old.mtime;
+    if let Some(mtime) = exact_mtime(from) {
+        set_exact_mtime(to, mtime);
+    }
     let (user, group) = owner_names(from);
     if let Some(ustar) = to.as_ustar_mut() {
         (ustar.uname, ustar.gname) = (user, group);
@@ -199,8 +203,7 @@ impl OldHeader {
     }
 
     fn mtime(&self) -> Option<Duration> {
-        let in_header = self.header.mtime().ok().map(Duration::from_secs);
-        self.records.mtime().or(in_header)
+        self.records.mtime().or(mtime_of_header(&self.header))
     }
 
     /// The records without an outdated time, if there is one that the header has too.
@@ -378,7 +381,7 @@ fn set_attributes(header: &mut Header, item: &ArchiveItem, old: Option<&OldHeade
     header.set_mode(item.mode.into());
     header.set_uid(item.uid.into());
     header.set_gid(item.gid.into());
-    header.set_mtime(item.mtime_since_epoch().as_secs());
+    set_exact_mtime(header, item.mtime_since_epoch());
     if let Some(old) = old {
         copy_owner_names(old, item, header);
     }

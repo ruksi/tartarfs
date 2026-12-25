@@ -221,6 +221,14 @@ fn test_add_pipes() -> io::Result<()> {
     drop(directory);
 
     let mounted = mounted.remount()?;
+    let saved = fs::File::open(&mounted.archive_path)?;
+    for entry in Archive::new(saved).entries()? {
+        let header = entry?.header().clone();
+        if header.entry_type() == EntryType::Fifo {
+            assert_eq!(header.device_major()?, Some(0)); // BusyBox would refuse others
+            assert_eq!(header.device_minor()?, Some(0));
+        }
+    }
     assert_eq!(mounted.list(""), ["original", "pipe"]);
     for path in [pipe, mounted.extract()?.path().join("pipe")] {
         let metadata = fs::symlink_metadata(path)?;
@@ -403,15 +411,20 @@ fn test_edit_files_with_exact_times_in_place() -> io::Result<()> {
 
     assert_eq!(content_positions(&mounted.archive_path)?, positions);
     let expected = describe(&mounted.mount_path)?;
+    let modified = |name| fs::metadata(mounted.mount_path.join(name))?.modified();
+    let times = [modified("edited.bin")?, modified("last.log")?];
     let mounted = mounted.remount()?;
     assert_eq!(content_positions(&mounted.archive_path)?, positions);
     let extracted = mounted.extract()?;
     assert!(describe(&mounted.mount_path)? == expected);
     assert!(describe(extracted.path())? == expected);
-    for name in ["edited.bin", "last.log"] {
-        let time = fs::metadata(mounted.mount_path.join(name))?.modified()?;
-        assert!(time > SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_001));
-        assert_eq!(fs::metadata(extracted.path().join(name))?.modified()?, time);
+    for (name, time) in ["edited.bin", "last.log"].into_iter().zip(times) {
+        let file = fs::metadata(mounted.mount_path.join(name))?;
+        assert!(file.mtime() > 1_000_000_001);
+        assert_eq!(file.modified()?, time);
+        let extracted = fs::metadata(extracted.path().join(name))?;
+        let extracted_time = (extracted.mtime(), extracted.mtime_nsec());
+        assert_eq!(extracted_time, (file.mtime(), 0));
     }
     Ok(())
 }
@@ -600,23 +613,74 @@ fn test_permissions_of_other_owners_apply_to_us() -> io::Result<()> {
 }
 
 #[test]
-fn test_exact_times_until_unmounted() -> io::Result<()> {
-    let time = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 250_000_000);
+fn test_exact_times() -> io::Result<()> {
+    let time = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 999_999_999);
+    let names = ["source", "built", "original/note.txt", "directory", "link"];
+    let modified = |mounted: &TestSetup| -> io::Result<Vec<_>> {
+        let paths = names.iter().map(|name| mounted.mount_path.join(name));
+        paths
+            .map(|path| fs::symlink_metadata(path)?.modified())
+            .collect()
+    };
     let mounted = TestSetup::writable(&padded_archive()?)?;
-    let modified = |name: &str| fs::metadata(mounted.mount_path.join(name))?.modified();
 
     write_synced(mounted.mount_path.join("source"), "new")?;
     write_synced(mounted.mount_path.join("built"), "new")?;
-    let note = fs::File::open(mounted.mount_path.join("original/note.txt"))?;
-    note.set_modified(time)?;
-    note.sync_all()?;
+    fs::create_dir(mounted.mount_path.join("directory"))?;
+    symlink("source", mounted.mount_path.join("link"))?;
+    fs::File::open(mounted.mount_path.join("original/note.txt"))?.set_modified(time)?;
+    sync_files(&mounted.mount_path)?;
 
-    assert!(modified("source")? < modified("built")?);
-    assert_eq!(modified("original/note.txt")?, time);
-    drop(note);
+    let expected = modified(&mounted)?;
+    assert!(expected[0] < expected[1]);
+    assert_eq!(expected[2], time);
+    let unfinished = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+    assert_eq!(modified(&unfinished)?, expected);
     let mounted = mounted.remount()?;
-    let note = fs::metadata(mounted.mount_path.join("original/note.txt"))?;
-    assert_eq!((note.mtime(), note.mtime_nsec()), (1_000_000_000, 0));
+    assert_eq!(modified(&mounted)?, expected);
+    let extracted = fs::metadata(mounted.extract()?.path().join("original/note.txt"))?;
+    let extracted_time = (extracted.mtime(), extracted.mtime_nsec());
+    assert_eq!(extracted_time, (1_000_000_000, 0));
+    Ok(())
+}
+
+#[test]
+fn test_headers_that_other_programs_have_changed() -> io::Result<()> {
+    let time = Duration::new(1_000_000_000, 250_000_000);
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let file = fs::File::create(mounted.mount_path.join("file"))?;
+    file.set_modified(SystemTime::UNIX_EPOCH + time)?;
+    drop(file);
+    let mounted = mounted.remount()?;
+    let archive = fs::read(&mounted.archive_path)?;
+    let start = archive.len() - 1536; // it's the last entry and has no content
+
+    for (seconds, device, expected) in [
+        (1_000_000_000, None, time),
+        (1_000_000_001, None, Duration::from_secs(1_000_000_001)),
+        (
+            1_000_000_000,
+            Some((8, 1)), // like those of the disk, which some programs have for files
+            Duration::from_secs(1_000_000_000),
+        ),
+    ] {
+        let mut changed = archive.clone();
+        let mut header = Header::new_old();
+        let old_header = &archive[start..start + 512];
+        header.as_mut_bytes().copy_from_slice(old_header);
+        header.set_username("other")?;
+        header.set_mtime(seconds);
+        if let Some((major, minor)) = device {
+            header.set_device_major(major)?;
+            header.set_device_minor(minor)?;
+        }
+        header.set_cksum();
+        changed[start..start + 512].copy_from_slice(header.as_bytes());
+
+        let mounted = TestSetup::writable(&changed)?;
+        let modified = fs::metadata(mounted.mount_path.join("file"))?.modified()?;
+        assert_eq!(modified, SystemTime::UNIX_EPOCH + expected);
+    }
     Ok(())
 }
 
@@ -921,7 +985,7 @@ fn test_add_to_original_directories() -> io::Result<()> {
         for name in ["one", "two", "three"] {
             let expected = fs::metadata(mounted.mount_path.join(name))?;
             let actual = fs::metadata(extracted.path().join(name))?;
-            assert_eq!(actual.modified()?, expected.modified()?, "{start}{name}");
+            assert_eq!(actual.mtime(), expected.mtime(), "{start}{name}");
             assert_eq!(actual.mode(), expected.mode(), "{start}{name}");
         }
         fs::set_permissions(
