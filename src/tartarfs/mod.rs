@@ -277,21 +277,28 @@ impl Filesystem for TartarFS {
 
 /// Refuse to use an archive that another mount is writing to, or to write to one that is in use.
 fn lock(result: Result<(), TryLockError>) -> io::Result<()> {
-    match result {
-        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+    let in_use = match result {
+        Ok(()) => false,
+        Err(TryLockError::WouldBlock) => true,
+        // Linux answers with EACCES on SMB, and not every filesystem has locks
+        Err(TryLockError::Error(error)) => error.kind() == io::ErrorKind::PermissionDenied,
+    };
+    match in_use {
+        true => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the archive is in use by another mount",
         )),
-        // not every filesystem has locks
-        Ok(()) | Err(TryLockError::Error(_)) => Ok(()),
+        false => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::lock;
     use crate::test_utils::{write_sparse_file, TestSetup};
     use std::ffi::{OsStr, OsString};
-    use std::fs;
+    use std::fs::{self, TryLockError};
+    use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -660,5 +667,15 @@ mod tests {
 
         mounted.assert_is_file("note.txt", None, Some("still here"));
         Ok(())
+    }
+
+    #[test]
+    fn test_locked_by_another_mount() {
+        let error_on_smb = io::Error::from_raw_os_error(libc::EACCES);
+        let no_locks = io::Error::from_raw_os_error(libc::ENOLCK);
+
+        assert!(lock(Err(TryLockError::WouldBlock)).is_err());
+        assert!(lock(Err(TryLockError::Error(error_on_smb))).is_err());
+        assert!(lock(Err(TryLockError::Error(no_locks))).is_ok());
     }
 }
