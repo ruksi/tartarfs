@@ -1,4 +1,5 @@
 use super::changes::NewAttributes;
+use super::exact_time::time_of_record;
 use super::pax_records::restore_line_breaks;
 use crate::inode::Inode;
 use fuser::{FileAttr, FileType, INodeNo, Owner};
@@ -78,7 +79,7 @@ impl ArchiveItem {
         let times = records.filter(|record| record.key_bytes() == b"mtime");
         let precise_mtime = times
             .last()
-            .and_then(|time| whole_seconds(time.value_bytes()));
+            .and_then(|time| time_of_record(time.value_bytes()));
         let header = entry.header();
         let content = match header.entry_type() {
             EntryType::Directory => Content::Directory(Children::new()),
@@ -117,8 +118,9 @@ impl ArchiveItem {
         let gid = header.gid().ok().and_then(|gid| gid.try_into().ok());
 
         let mtime = precise_mtime
-            .or(header.mtime().ok()) // Python rounds it, so it can be the next second
-            .and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t)))
+            // Python rounds the one in the header, so it can be the next second
+            .or(header.mtime().ok().map(Duration::from_secs))
+            .and_then(|time| SystemTime::UNIX_EPOCH.checked_add(time))
             .unwrap_or_else(SystemTime::now);
 
         Ok(ArchiveItem {
@@ -183,8 +185,9 @@ impl ArchiveItem {
         self.ctime = SystemTime::now();
     }
 
-    pub fn mtime_in_seconds(&self) -> u64 {
-        seconds_since_epoch(self.mtime)
+    pub fn mtime_since_epoch(&self) -> Duration {
+        let time = self.mtime.duration_since(SystemTime::UNIX_EPOCH);
+        time.unwrap_or_default()
     }
 
     pub fn file_type(&self) -> FileType {
@@ -232,20 +235,9 @@ fn permissions(mode: u32) -> u16 {
     (mode & 0o7777) as u16
 }
 
-/// Get the closest time that an archive can have, other than its fraction of a second.
+/// Get the closest time that an archive can have.
 fn since_epoch(time: SystemTime) -> SystemTime {
     time.max(SystemTime::UNIX_EPOCH)
-}
-
-fn seconds_since_epoch(time: SystemTime) -> u64 {
-    time.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
-}
-
-/// Read the time from a pax record like `1700000000.123456789`, unless a header can't have it.
-pub fn whole_seconds(time: &[u8]) -> Option<u64> {
-    let seconds = std::str::from_utf8(time).ok()?.split('.').next()?;
-    seconds.parse().ok()
 }
 
 pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {

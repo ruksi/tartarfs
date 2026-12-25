@@ -1,7 +1,9 @@
 use super::entry::BLOCK_SIZE;
-use crate::tartarfs::item::{whole_seconds, ArchiveItem, Content};
+use crate::tartarfs::exact_time::time_of_record;
+use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::pax_records::size_of_first;
 use crate::tartarfs::pax_sparse::{KEY_START, NAME_KEY};
+use std::time::Duration;
 use tar::{EntryType, Header};
 
 /// The keys of attributes that can be under the names of different programs.
@@ -62,8 +64,8 @@ impl Records {
         std::str::from_utf8(self.get(key)?).ok()?.parse().ok()
     }
 
-    pub fn mtime(&self) -> Option<u64> {
-        whole_seconds(self.get("mtime")?)
+    pub fn mtime(&self) -> Option<Duration> {
+        time_of_record(self.get("mtime")?)
     }
 
     pub fn has(&self, key: &str) -> bool {

@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
+use std::time::Duration;
 use tar::{Archive, Entry, EntryType, Header};
 
 pub const BLOCK_SIZE: usize = 512;
@@ -197,16 +198,18 @@ impl OldHeader {
         self.records.number("gid").or(self.header.gid().ok())
     }
 
-    fn mtime(&self) -> Option<u64> {
-        self.records.mtime().or(self.header.mtime().ok())
+    fn mtime(&self) -> Option<Duration> {
+        let in_header = self.header.mtime().ok().map(Duration::from_secs);
+        self.records.mtime().or(in_header)
     }
 
     /// The records without an outdated time, if there is one that the header has too.
     pub fn records_without_old_mtime(&self, item: &ArchiveItem) -> Option<Vec<u8>> {
         let exact = self.records.mtime()?;
         let rounded = self.header.mtime().ok()?;
-        let is_same = rounded.checked_sub(exact).is_some_and(|rest| rest <= 1);
-        let is_outdated = exact != item.mtime_in_seconds();
+        let rest = rounded.checked_sub(exact.as_secs());
+        let is_same = rest.is_some_and(|rest| rest <= 1);
+        let is_outdated = exact != item.mtime_since_epoch();
         (is_same && is_outdated).then(|| self.records.encode_without_mtime())
     }
 
@@ -231,7 +234,7 @@ impl OldHeader {
                 != Some(item.mode.into()),
             is_user_new: self.uid() != Some(item.uid.into()),
             is_group_new: self.gid() != Some(item.gid.into()),
-            is_mtime_new: self.mtime() != Some(item.mtime_in_seconds()),
+            is_mtime_new: self.mtime() != Some(item.mtime_since_epoch()),
         });
         records
     }
@@ -375,7 +378,7 @@ fn set_attributes(header: &mut Header, item: &ArchiveItem, old: Option<&OldHeade
     header.set_mode(item.mode.into());
     header.set_uid(item.uid.into());
     header.set_gid(item.gid.into());
-    header.set_mtime(item.mtime_in_seconds());
+    header.set_mtime(item.mtime_since_epoch().as_secs());
     if let Some(old) = old {
         copy_owner_names(old, item, header);
     }

@@ -1,5 +1,6 @@
 mod changes;
 mod disk;
+mod exact_time;
 mod index;
 mod item;
 mod operations;
@@ -626,8 +627,8 @@ mod tests {
             );
             let metadata = fs::metadata(mounted.mount_path.join(name(number)))?;
             assert_eq!(
-                (metadata.uid(), metadata.mtime()),
-                (3_000_000, 1_000_000_000)
+                (metadata.uid(), metadata.mtime(), metadata.mtime_nsec()),
+                (3_000_000, 1_000_000_000, 750_000_000)
             );
             let link = mounted.mount_path.join(format!("{number}\nlink"));
             assert_eq!(fs::read_link(link)?, Path::new(&name(0)));
