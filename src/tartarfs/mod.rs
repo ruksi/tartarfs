@@ -5,6 +5,7 @@ mod operations;
 mod pax_records;
 mod pax_sparse;
 mod ranges;
+mod read_ahead;
 mod skipping_reader;
 mod source;
 

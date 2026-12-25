@@ -1,4 +1,5 @@
 use super::pax_records::hide_line_breaks;
+use super::read_ahead::{self, ReadAhead};
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::mem;
@@ -22,21 +23,27 @@ pub struct SkippingReader<'a> {
 struct PositionedReader<'a> {
     file: &'a File,
     position: u64,
+    ahead: Option<ReadAhead>,
 }
 
 impl<'a> SkippingReader<'a> {
     pub fn new(file: &'a File) -> Self {
-        Self::with_buffer(file, 0, BUFFER_SIZE)
+        Self::with_buffer(file, 0, BUFFER_SIZE, Some(ReadAhead::default()))
     }
 
     /// Read a few entries as if the archive started at a position.
     pub fn starting_at(file: &'a File, position: u64) -> Self {
-        Self::with_buffer(file, position, SMALL_BUFFER_SIZE)
+        Self::with_buffer(file, position, SMALL_BUFFER_SIZE, None)
     }
 
-    fn with_buffer(file: &'a File, position: u64, size: usize) -> Self {
+    fn with_buffer(file: &'a File, position: u64, size: usize, ahead: Option<ReadAhead>) -> Self {
+        let reader = PositionedReader {
+            file,
+            position,
+            ahead,
+        };
         SkippingReader {
-            reader: BufReader::with_capacity(size, PositionedReader { file, position }),
+            reader: BufReader::with_capacity(size, reader),
             records: Cursor::default(),
             position: 0,
             is_at_end: false,
@@ -51,6 +58,10 @@ impl<'a> SkippingReader<'a> {
 
 impl Read for PositionedReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let Some(ahead) = &mut self.ahead {
+            let range = self.position..self.position + buffer.len() as u64;
+            read_ahead::load(self.file, ahead.advance(range));
+        }
         let count = self.file.read_at(buffer, self.position)?;
         self.position += count as u64;
         Ok(count)
