@@ -94,3 +94,13 @@ already had. Changes are saved to the tar file as you go.
 - Times are in whole seconds.
 - You can add pipes but not sockets, which tar files can't have. Adding devices needs root, as in any other directory.
 - Devices can't be opened in the directory, not even by root. They work once you extract them from the tar file.
+
+The tar file can be on a network drive (NFS or SMB), which is usually a lot faster than having many small files there:
+
+- While it's mounted with `--write`, other mounts of it are refused, also on other computers. That doesn't work between
+  the server itself and other computers, or between NFS and SMB. Don't mount it in two such places if one of them has
+  `--write`, as changes get lost.
+- On SMB, other computers can't read or copy the tar file while it's mounted with `--write`.
+- Gaps take disk space on NFS versions before 4.2.
+- NFS is the safer choice. If an SMB server doesn't answer for 3 minutes, programs that are saving something can hang
+  for good, which is a bug of Linux (seen with version 6.8).
