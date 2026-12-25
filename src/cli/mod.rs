@@ -5,6 +5,7 @@ pub use args::Args;
 use args::{Mount, Place};
 use fuser::{Session, SessionUnmounter};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::num::NonZero;
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
@@ -97,7 +98,18 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<bool> {
         });
         mounted.insert(target.clone(), Mounted { unmounter, save });
     }
+    show_mounted(mounts, &places);
     Ok(wait_until_stopped(mounted, &stopped))
+}
+
+fn show_mounted(mounts: &[Mount], places: &[&Place]) {
+    let lines = mounts.iter().zip(places).map(|(mount, place)| {
+        let (path, target) = (mount.path_to(place), place.target.display());
+        format!("Mounted {} at {target}\n", path.display())
+    });
+    let message = lines.collect::<String>() + "Press Ctrl+C to unmount\n";
+    // it's mounted even if the output is closed
+    let _ = io::stdout().write_all(message.as_bytes());
 }
 
 fn wait_until_stopped<Save>(
