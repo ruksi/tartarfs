@@ -69,6 +69,15 @@ impl Ranges {
         parts
     }
 
+    /// Get only what is covered of a range.
+    pub fn part(&self, range: Range<u64>) -> Self {
+        let parts = self.split(range).into_iter();
+        let covered = parts.filter(|(_, is_covered)| *is_covered);
+        Ranges {
+            ends: covered.map(|(part, _)| (part.start, part.end)).collect(),
+        }
+    }
+
     /// The last range that starts at a position or before it.
     fn last_before(&self, position: u64) -> Option<(u64, u64)> {
         let (start, end) = self.ends.range(..=position).next_back()?;

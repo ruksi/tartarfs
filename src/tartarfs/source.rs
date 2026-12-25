@@ -188,6 +188,15 @@ impl Staged {
         matches!(self.store, Store::InMemory(_))
     }
 
+    /// Get a copy that only knows of the edits in a range.
+    pub fn part(&self, range: Range<u64>) -> Self {
+        Staged {
+            store: self.store.clone(),
+            edited: Arc::new(self.edited.part(range)),
+            recent: Arc::default(),
+        }
+    }
+
     /// Put the data of an edit in its place. It isn't a part of the content before it's recorded.
     pub fn write(&mut self, edit: &Edit) -> io::Result<()> {
         match (&mut self.store, edit) {

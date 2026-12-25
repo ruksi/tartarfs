@@ -95,7 +95,7 @@ impl Changes {
 
     pub fn read(&self, inode: Inode, range: Range<u64>) -> Result<Vec<u8>, Errno> {
         loop {
-            let source = self.state().source(inode)?;
+            let source = self.state().source_of(inode, range.clone())?;
             let data = source.read(&self.archive_file, range.clone());
             // the archive can have something else there if the file was moved meanwhile
             if self.state().source(inode)?.move_count == source.move_count {
@@ -154,11 +154,12 @@ impl Changes {
             // others can go on during the slow part, so check afterwards what they did
             let new_size = edit.new_size(source.size);
             let shared = source.staged.take_if(|_| is_shared);
-            let staged = match &shared {
-                Some(staged) => Ok(staged.clone()),
-                None => source.stage(&self.archive_file, &self.staging_directory, new_size),
+            let newly_staged = match &shared {
+                Some(staged) => staged.clone().write(&edit).map(|()| None),
+                None => source
+                    .stage(&self.archive_file, &self.staging_directory, new_size)
+                    .and_then(|mut staged| staged.write(&edit).map(|()| Some(staged))),
             };
-            let written = staged.and_then(|mut staged| staged.write(&edit).map(|()| staged));
             let mut state = self.changeable_state()?;
             let current = state.source(inode)?;
             let is_same = match &shared {
@@ -167,13 +168,14 @@ impl Changes {
             };
             drop(current);
             if is_same {
-                let staged = written?;
+                let newly_staged = newly_staged?;
+                drop((source, shared)); // otherwise the list of all edits would be copied
                 let item = state.item_mut(inode).ok_or(Errno::ENOENT)?;
                 if item.staged.is_none() {
                     item.before_edits = Some(item.current_version());
                 }
-                if shared.is_none() {
-                    item.staged = Some(staged);
+                if newly_staged.is_some() {
+                    item.staged = newly_staged;
                 }
                 self.record_edit(&mut state, inode, &edit);
                 return Ok(());
@@ -232,6 +234,13 @@ impl State {
     pub fn is_open_for_writing(&self, inode: Inode) -> bool {
         let handles = self.open_files.get(&inode);
         handles.is_some_and(|handles| handles.for_writing > 0)
+    }
+
+    /// Get what it takes to read a range of a file, without holding on to the list of all edits.
+    fn source_of(&self, inode: Inode, range: Range<u64>) -> Result<Source, Errno> {
+        let mut source = self.source(inode)?;
+        source.staged = source.staged.map(|staged| staged.part(range));
+        Ok(source)
     }
 
     fn source(&self, inode: Inode) -> Result<Source, Errno> {
