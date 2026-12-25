@@ -9,7 +9,7 @@ use tracing::debug;
 impl TartarFS {
     pub fn create_impl(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: Inode,
         name: &OsStr,
         mode: u32,
@@ -19,7 +19,7 @@ impl TartarFS {
         debug!("create(parent={}, name={:?})", parent.0, name);
         let file = ArchiveItem::new(Content::File { size: 0, offset: 0 }, mode, owner);
         let created = self
-            .changes()
+            .changes_in(req, parent)
             .and_then(|changes| changes.create(parent, name, file));
         match created {
             Ok(attributes) => reply.created(

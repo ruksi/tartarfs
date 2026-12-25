@@ -118,6 +118,9 @@ already had. Changes are saved to the tar file as you go.
 - Extended attributes in the tar file, like ACLs, are kept, but you can't see or change them in the directory.
 - Times are exact until you unmount, but the tar file only has whole seconds. If you unmount between editing a file and
   running `make`, it can miss an edit from the same second as the last build.
+- Permissions apply as if you owned everything, like after extracting the tar file, so you can also change the
+  permissions of files that belong to somebody else. Without `--write`, you can read everything.
+- If you remove the permission to enter a folder, programs can still open what was already used in it until you unmount.
 - You can add pipes but not sockets, which tar files can't have. Adding devices needs root, as in any other directory.
 - Devices can't be opened in the directory, not even by root. They work once you extract them from the tar file.
 

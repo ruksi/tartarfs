@@ -9,7 +9,7 @@ use tracing::debug;
 impl TartarFS {
     pub fn mkdir_impl(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: Inode,
         name: &OsStr,
         mode: u32,
@@ -19,7 +19,7 @@ impl TartarFS {
         debug!("mkdir(parent={}, name={:?})", parent.0, name);
         let directory = ArchiveItem::new(Content::Directory(Children::new()), mode, owner);
         let added = self
-            .changes()
+            .changes_in(req, parent)
             .and_then(|changes| changes.add(parent, name, directory));
         match added {
             Ok(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),

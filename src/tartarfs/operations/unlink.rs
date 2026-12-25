@@ -6,10 +6,10 @@ use tracing::debug;
 
 impl TartarFS {
     /// Delete anything, as the kernel has checked whether it should be a directory.
-    pub fn unlink_impl(&self, _req: &Request, parent: Inode, name: &OsStr, reply: ReplyEmpty) {
+    pub fn unlink_impl(&self, req: &Request, parent: Inode, name: &OsStr, reply: ReplyEmpty) {
         debug!("unlink(parent={}, name={:?})", parent.0, name);
         let removed = self
-            .changes()
+            .changes_in(req, parent)
             .and_then(|changes| changes.remove(parent, name));
         match removed {
             Ok(()) => reply.ok(),

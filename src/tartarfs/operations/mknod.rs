@@ -2,13 +2,14 @@ use crate::inode::Inode;
 use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::TIME_TO_LIVE;
 use crate::TartarFS;
-use fuser::{Errno, FileType, Generation, Owner, ReplyEntry};
+use fuser::{Errno, FileType, Generation, Owner, ReplyEntry, Request};
 use std::ffi::OsStr;
 use tracing::debug;
 
 impl TartarFS {
     pub fn mknod_impl(
         &self,
+        req: &Request,
         parent: Inode,
         name: &OsStr,
         mode: u32,
@@ -27,7 +28,7 @@ impl TartarFS {
         };
         let added = content.and_then(|content| {
             let item = ArchiveItem::new(content, mode, owner);
-            self.changes()?.add(parent, name, item)
+            self.changes_in(req, parent)?.add(parent, name, item)
         });
         match added {
             Ok(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),

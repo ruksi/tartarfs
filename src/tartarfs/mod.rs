@@ -169,12 +169,12 @@ impl Filesystem for TartarFS {
     }
 
     #[rustfmt::skip]
-    fn setattr(&self, req: &Request, ino: INodeNo, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>, _atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, _fh: Option<FileHandle>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<BsdFileFlags>, _kill_suid_gid: bool, reply: ReplyAttr) {
+    fn setattr(&self, req: &Request, ino: INodeNo, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>, _atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, fh: Option<FileHandle>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<BsdFileFlags>, _kill_suid_gid: bool, reply: ReplyAttr) {
         let mtime = mtime.map(|time| match time {
             TimeOrNow::SpecificTime(time) => time,
             TimeOrNow::Now => SystemTime::now(),
         });
-        self.setattr_impl(req, self.inode(ino), size, NewAttributes { mode, uid, gid, mtime }, reply);
+        self.setattr_impl(req, self.inode(ino), fh, size, NewAttributes { mode, uid, gid, mtime }, reply);
     }
 
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -182,8 +182,8 @@ impl Filesystem for TartarFS {
     }
 
     #[rustfmt::skip]
-    fn mknod(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, rdev: u32, owner: Owner, reply: ReplyEntry) {
-        self.mknod_impl(self.inode(parent), name, mode, rdev, owner, reply);
+    fn mknod(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, rdev: u32, owner: Owner, reply: ReplyEntry) {
+        self.mknod_impl(req, self.inode(parent), name, mode, rdev, owner, reply);
     }
 
     #[rustfmt::skip]

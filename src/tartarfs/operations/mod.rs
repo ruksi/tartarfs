@@ -8,6 +8,7 @@ mod mkdir;
 mod mknod;
 mod open;
 mod opendir;
+mod permissions;
 mod read;
 mod readdirplus;
 mod readlink;

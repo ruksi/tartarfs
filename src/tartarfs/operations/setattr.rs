@@ -2,7 +2,7 @@ use crate::inode::Inode;
 use crate::tartarfs::changes::NewAttributes;
 use crate::tartarfs::TIME_TO_LIVE;
 use crate::TartarFS;
-use fuser::{Errno, ReplyAttr, Request};
+use fuser::{AccessFlags, Errno, FileHandle, ReplyAttr, Request};
 use tracing::debug;
 
 impl TartarFS {
@@ -10,6 +10,7 @@ impl TartarFS {
         &self,
         req: &Request,
         inode: Inode,
+        file: Option<FileHandle>,
         size: Option<u64>,
         new: NewAttributes,
         reply: ReplyAttr,
@@ -20,6 +21,9 @@ impl TartarFS {
             let owner = self.attributes(inode).map(|attributes| attributes.uid);
             if req.uid() != Some(0) && new.uid.is_some() && new.uid != owner {
                 return Err(Errno::EPERM);
+            }
+            if size.is_some() && file.is_none() {
+                self.check_access(req, inode, AccessFlags::W_OK)?;
             }
             if let Some(size) = size {
                 changes.resize(inode, size)?;

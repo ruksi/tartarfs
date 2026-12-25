@@ -1,8 +1,11 @@
 use crate::inode::Inode;
 use crate::tartarfs::TIME_TO_LIVE;
 use crate::TartarFS;
-use fuser::{Errno, FileAttr, FileHandle, FileType, Generation, ReplyDirectoryPlus, Request};
+use fuser::{
+    AccessFlags, Errno, FileAttr, FileHandle, FileType, Generation, ReplyDirectoryPlus, Request,
+};
 use std::ffi::OsStr;
+use std::time::Duration;
 use tracing::debug;
 
 const DOTS: [&str; 2] = [".", ".."];
@@ -10,7 +13,7 @@ const DOTS: [&str; 2] = [".", ".."];
 impl TartarFS {
     pub fn readdirplus_impl(
         &self,
-        _req: &Request,
+        req: &Request,
         directory: Inode,
         listing: FileHandle,
         offset: u64,
@@ -22,9 +25,14 @@ impl TartarFS {
             return reply.error(Errno::ENOENT);
         };
 
+        // otherwise the kernel wouldn't ask whether a program can get to the items by their names
+        let time_to_live = match self.check_access(req, directory, AccessFlags::X_OK) {
+            Ok(()) => TIME_TO_LIVE,
+            Err(_) => Duration::ZERO,
+        };
         let mut is_full_after = |next_offset, item: &FileAttr, name: &OsStr| {
             let generation = Generation(0);
-            reply.add(item.ino, next_offset, name, &TIME_TO_LIVE, item, generation)
+            reply.add(item.ino, next_offset, name, &time_to_live, item, generation)
         };
         for (next_offset, name) in (1..).zip(DOTS).skip(offset as usize) {
             if is_full_after(next_offset, &attributes, OsStr::new(name)) {

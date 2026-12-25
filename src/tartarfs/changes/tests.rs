@@ -520,6 +520,86 @@ fn test_change_attributes() -> io::Result<()> {
 }
 
 #[test]
+fn test_permissions_of_other_owners_apply_to_us() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
+    for (path, mode) in [
+        ("open/", 0o700),
+        ("open/file", 0o600),
+        ("open/fixed", 0o477),
+        ("open/secret", 0o277),
+        ("open/subdirectory/", 0o577),
+        ("full/", 0o577),
+        ("full/file", 0o600),
+        ("unlisted/", 0o377),
+        ("closed/", 0o677),
+        ("closed/file", 0o600),
+    ] {
+        let mut header = Header::new_gnu();
+        header.set_mode(mode);
+        header.set_uid(0);
+        header.set_size(0);
+        if path.ends_with('/') {
+            header.set_entry_type(EntryType::Directory);
+        }
+        builder.append_data(&mut header, path, io::empty())?;
+    }
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    let has_access = |flag: &str, name: &str| {
+        let status = Command::new("test").arg(flag).arg(path(name)).status();
+        status.map(|status| status.success())
+    };
+
+    let refused = [
+        ("write", fs::write(path("open/fixed"), "")),
+        ("read", fs::read(path("open/secret")).map(drop)),
+        ("list", fs::read_dir(path("unlisted")).map(drop)),
+        ("enter", fs::read(path("closed/file")).map(drop)),
+        ("create", fs::write(path("full/new"), "")),
+        ("add directory", fs::create_dir(path("full/new"))),
+        ("add symlink", symlink("file", path("full/new"))),
+        ("link", fs::hard_link(path("open/file"), path("full/new"))),
+        ("delete", fs::remove_file(path("full/file"))),
+        ("move out", fs::rename(path("full/file"), path("open/new"))),
+        ("move in", fs::rename(path("open/file"), path("full/new"))),
+        (
+            "change parent",
+            fs::rename(path("open/subdirectory"), path("moved")),
+        ),
+    ];
+    for (action, result) in refused {
+        let error = result.expect_err(action);
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{action}");
+    }
+    assert_eq!(mounted.list("closed"), ["file"]);
+    assert!(fs::metadata(path("closed/file")).is_err());
+    assert!(!has_access("-w", "open/fixed")?);
+    assert!(!has_access("-x", "open/file")?);
+
+    assert!(has_access("-w", "open/file")?);
+    fs::write(path("full/file"), "edited")?;
+    fs::rename(path("open/subdirectory"), path("open/renamed"))?;
+    let mut options = fs::OpenOptions::new();
+    let mut fixed = options
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(path("open/new"))?;
+    fixed.write_all(b"written once")?;
+    fixed.set_len(7)?;
+    drop(fixed);
+    fs::set_permissions(path("open/fixed"), fs::Permissions::from_mode(0o600))?;
+    fs::write(path("open/fixed"), "allowed")?;
+
+    // nobody could change the permissions here
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("open/new", Some(0o400), Some("written"));
+    mounted.assert_is_file("open/secret", Some(0o277), Some(""));
+    mounted.assert_is_file("closed/file", Some(0o600), Some(""));
+    Ok(())
+}
+
+#[test]
 fn test_exact_times_until_unmounted() -> io::Result<()> {
     let time = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 250_000_000);
     let mounted = TestSetup::writable(&padded_archive()?)?;
@@ -826,7 +906,10 @@ fn test_add_to_original_directories() -> io::Result<()> {
         )?;
         let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
 
-        fs::write(mounted.mount_path.join("one/new.txt"), "new")?;
+        let read_only = mounted.mount_path.join("one");
+        fs::set_permissions(&read_only, PermissionsExt::from_mode(0o755))?;
+        fs::write(read_only.join("new.txt"), "new")?;
+        fs::set_permissions(&read_only, PermissionsExt::from_mode(0o555))?;
 
         let modified = |name| fs::metadata(mounted.mount_path.join(name))?.modified();
         assert!(modified("one")? > old);

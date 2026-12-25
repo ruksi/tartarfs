@@ -1,7 +1,7 @@
 use crate::inode::Inode;
 use crate::tartarfs::TIME_TO_LIVE;
 use crate::TartarFS;
-use fuser::{FileAttr, FileType, Generation, INodeNo, ReplyEntry, Request};
+use fuser::{AccessFlags, FileAttr, FileType, Generation, INodeNo, ReplyEntry, Request};
 use std::time::SystemTime;
 use tracing::debug;
 
@@ -28,12 +28,15 @@ const NOTHING: FileAttr = FileAttr {
 impl TartarFS {
     pub fn lookup_impl(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: Inode,
         name: &std::ffi::OsStr,
         reply: ReplyEntry,
     ) {
         debug!("lookup(parent={}, name={:?})", parent.0, name);
+        if let Err(e) = self.check_access(req, parent, AccessFlags::X_OK) {
+            return reply.error(e);
+        }
         let attributes = self
             .child(parent, name)
             .and_then(|inode| self.attributes(inode))

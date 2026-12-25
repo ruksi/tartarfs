@@ -10,7 +10,7 @@ use tracing::debug;
 impl TartarFS {
     pub fn symlink_impl(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: Inode,
         name: &OsStr,
         target: &Path,
@@ -21,7 +21,7 @@ impl TartarFS {
         let target = target.as_os_str().to_owned();
         let link = ArchiveItem::new(Content::Symlink { target }, 0o777, owner);
         let added = self
-            .changes()
+            .changes_in(req, parent)
             .and_then(|changes| changes.add(parent, name, link));
         match added {
             Ok(attributes) => reply.entry(&TIME_TO_LIVE, &attributes, Generation(0)),
