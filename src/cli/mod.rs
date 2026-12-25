@@ -1,10 +1,12 @@
 mod args;
 mod compression;
+mod signals;
 
 use crate::{Backlog, TartarFS};
 pub use args::Args;
 use args::{Mount, Place};
 use fuser::{Session, SessionUnmounter};
+use libc::c_int;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::num::NonZero;
@@ -16,7 +18,7 @@ use std::{fs, io, thread};
 use tracing::{debug, info};
 
 enum Stop {
-    Interrupted,
+    Interrupted(c_int),
     Unmounted(PathBuf, io::Result<()>),
 }
 
@@ -58,15 +60,9 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<bool> {
     // listen before mounting, as a signal that nobody handles would leave the mounts behind
     let (stop, stopped) = mpsc::channel();
     let interrupt = stop.clone();
-    let hangup_action = unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
-    ctrlc::set_handler(move || {
-        let _ = interrupt.send(Stop::Interrupted);
-    })
-    .expect("Error setting interrupt handler");
-    if hangup_action == libc::SIG_IGN {
-        // `nohup` asks for this, but `ctrlc` listens to hangups regardless
-        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
-    }
+    signals::listen(move |signal| {
+        let _ = interrupt.send(Stop::Interrupted(signal));
+    })?;
 
     let mut sessions = Vec::with_capacity(mounts.len());
     for (mount, (place, filesystem)) in mounts.iter().zip(opened) {
@@ -127,8 +123,8 @@ where
                 mounted.remove(&target);
                 is_fine &= report(&target, result);
             }
-            Stop::Interrupted => {
-                info!("Interrupt received, unmounting...");
+            Stop::Interrupted(signal) => {
+                info!("Received signal {signal}, unmounting...");
                 for mount in mounted.values_mut() {
                     let _ = mount.unmounter.unmount();
                 }
