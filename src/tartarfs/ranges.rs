@@ -5,6 +5,7 @@ use std::ops::Range;
 #[derive(Clone, Default)]
 pub struct Ranges {
     ends: BTreeMap<u64, u64>, // by where they start, and never next to each other
+    size: u64,                // of all of them
 }
 
 impl From<Range<u64>> for Ranges {
@@ -25,19 +26,27 @@ impl Ranges {
             && other_end >= start
         {
             self.ends.remove(&other_start);
+            self.size -= other_end - other_start;
             start = start.min(other_start);
             end = end.max(other_end);
         }
         self.ends.insert(start, end);
+        self.size += end - start;
     }
 
     /// Remove everything after a position.
     pub fn cut(&mut self, position: u64) {
-        self.ends.split_off(&position);
+        let removed = self.ends.split_off(&position);
+        self.size -= removed.iter().map(|(start, end)| end - start).sum::<u64>();
         if let Some(mut last) = self.ends.last_entry() {
             let end = position.min(*last.get());
+            self.size -= *last.get() - end;
             last.insert(end);
         }
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Range<u64>> {
@@ -73,9 +82,9 @@ impl Ranges {
     pub fn part(&self, range: Range<u64>) -> Self {
         let parts = self.split(range).into_iter();
         let covered = parts.filter(|(_, is_covered)| *is_covered);
-        Ranges {
-            ends: covered.map(|(part, _)| (part.start, part.end)).collect(),
-        }
+        let mut ranges = Ranges::default();
+        covered.for_each(|(part, _)| ranges.add(part));
+        ranges
     }
 
     /// The last range that starts at a position or before it.
@@ -96,6 +105,7 @@ mod tests {
             ranges.add(range);
         }
         assert_eq!(ranges.iter().collect::<Vec<_>>(), [5..8, 10..25, 40..80]);
+        assert_eq!(ranges.size(), 58);
 
         ranges.cut(50);
         assert_eq!(
@@ -109,6 +119,8 @@ mod tests {
                 (50..100, false)
             ]
         );
+        assert_eq!(ranges.size(), 28);
+        assert_eq!(ranges.part(12..45).size(), 18);
         assert_eq!(ranges.split(12..20), [(12..20, true)]);
         assert_eq!(ranges.split(30..35), [(30..35, false)]);
         ranges.cut(5);

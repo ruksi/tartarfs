@@ -98,7 +98,9 @@ impl Unsaved {
         !self.needs_new_entry
             && match &self.staged {
                 Some(_) if self.has_grown => true,
-                Some(staged) => end == entry.end && is_mostly_kept(staged, self.size()),
+                Some(staged) => {
+                    end == entry.end && is_mostly_kept(staged.edited().size(), self.size())
+                }
                 None => self.has_content() || entry.content == entry.end,
             }
     }
@@ -111,7 +113,7 @@ impl Unsaved {
         let staged = self.staged.as_ref();
         !self.needs_new_entry
             && is_growing
-            && staged.is_some_and(|staged| is_mostly_kept(staged, self.size()))
+            && staged.is_some_and(|staged| is_mostly_kept(staged.edited().size(), self.size()))
             && archive.has_space_after(entry, new_end)
     }
 
@@ -461,11 +463,9 @@ impl Unsaved {
     }
 }
 
-/// Whether at least half of what an entry has room for stays as it was.
-fn is_mostly_kept(staged: &Staged, size: u64) -> bool {
-    let parts = staged.edited().split(0..size).into_iter();
-    let edited = parts.filter(|(_, is_edited)| *is_edited);
-    edited.map(|(part, _)| part.end - part.start).sum::<u64>() * 2 <= size
+/// Whether at least half of a file stays as it was.
+pub fn is_mostly_kept(edited: u64, size: u64) -> bool {
+    edited.saturating_mul(2) <= size
 }
 
 /// Write the edited parts to an entry, as far as it goes.
