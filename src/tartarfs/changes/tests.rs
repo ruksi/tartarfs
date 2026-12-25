@@ -520,6 +520,27 @@ fn test_change_attributes() -> io::Result<()> {
 }
 
 #[test]
+fn test_exact_times_until_unmounted() -> io::Result<()> {
+    let time = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 250_000_000);
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let modified = |name: &str| fs::metadata(mounted.mount_path.join(name))?.modified();
+
+    write_synced(mounted.mount_path.join("source"), "new")?;
+    write_synced(mounted.mount_path.join("built"), "new")?;
+    let note = fs::File::open(mounted.mount_path.join("original/note.txt"))?;
+    note.set_modified(time)?;
+    note.sync_all()?;
+
+    assert!(modified("source")? < modified("built")?);
+    assert_eq!(modified("original/note.txt")?, time);
+    drop(note);
+    let mounted = mounted.remount()?;
+    let note = fs::metadata(mounted.mount_path.join("original/note.txt"))?;
+    assert_eq!((note.mtime(), note.mtime_nsec()), (1_000_000_000, 0));
+    Ok(())
+}
+
+#[test]
 fn test_change_attributes_of_every_type() -> io::Result<()> {
     let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     let long_name = "long".repeat(50);

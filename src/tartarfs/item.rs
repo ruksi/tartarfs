@@ -60,7 +60,7 @@ impl ArchiveItem {
 
     /// An item that a program adds, with what an archive can hold about it.
     pub fn new(content: Content, mode: u32, owner: Owner) -> Self {
-        let now = in_whole_seconds(SystemTime::now());
+        let now = SystemTime::now();
         ArchiveItem {
             content,
             links: 0,
@@ -144,7 +144,7 @@ impl ArchiveItem {
     }
 
     pub fn is_changed_by(&self, new: &NewAttributes) -> bool {
-        let mtime = new.mtime.map(in_whole_seconds);
+        let mtime = new.mtime.map(since_epoch);
         new.mode.is_some_and(|mode| permissions(mode) != self.mode)
             || new.uid.is_some_and(|uid| uid != self.uid)
             || new.gid.is_some_and(|gid| gid != self.gid)
@@ -155,7 +155,7 @@ impl ArchiveItem {
         self.mode = new.mode.map_or(self.mode, permissions);
         self.uid = new.uid.unwrap_or(self.uid);
         self.gid = new.gid.unwrap_or(self.gid);
-        self.mtime = new.mtime.map_or(self.mtime, in_whole_seconds);
+        self.mtime = new.mtime.map_or(self.mtime, since_epoch);
         self.mark_status_changed();
     }
 
@@ -180,7 +180,7 @@ impl ArchiveItem {
 
     /// Note that something else than the content has changed, like the names.
     pub fn mark_status_changed(&mut self) {
-        self.ctime = in_whole_seconds(SystemTime::now());
+        self.ctime = SystemTime::now();
     }
 
     pub fn mtime_in_seconds(&self) -> u64 {
@@ -232,8 +232,9 @@ fn permissions(mode: u32) -> u16 {
     (mode & 0o7777) as u16
 }
 
-fn in_whole_seconds(time: SystemTime) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds_since_epoch(time))
+/// Get the closest time that an archive can have, other than its fraction of a second.
+fn since_epoch(time: SystemTime) -> SystemTime {
+    time.max(SystemTime::UNIX_EPOCH)
 }
 
 fn seconds_since_epoch(time: SystemTime) -> u64 {

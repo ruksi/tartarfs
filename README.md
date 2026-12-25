@@ -116,7 +116,8 @@ already had. Changes are saved to the tar file as you go.
   of the tar file, which can take a while.
 - A deleted file of over 64 MB stays in the tar file until every program has closed it.
 - Extended attributes in the tar file, like ACLs, are kept, but you can't see or change them in the directory.
-- Times are in whole seconds.
+- Times are exact until you unmount, but the tar file only has whole seconds. If you unmount between editing a file and
+  running `make`, it can miss an edit from the same second as the last build.
 - You can add pipes but not sockets, which tar files can't have. Adding devices needs root, as in any other directory.
 - Devices can't be opened in the directory, not even by root. They work once you extract them from the tar file.
 
