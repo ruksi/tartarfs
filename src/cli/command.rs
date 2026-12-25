@@ -32,7 +32,7 @@ impl Running {
 
     /// Send a signal to the command, unless it got it already.
     pub fn pass_on(&self, signal: &Signal) {
-        if !signal.is_ctrl_c {
+        if !signal.is_key {
             // SAFETY: this only sends a signal
             unsafe { libc::kill(self.child.id() as c_int, signal.number) };
         }

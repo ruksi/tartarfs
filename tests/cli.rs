@@ -492,7 +492,7 @@ fn test_signals_that_stop_it() -> io::Result<()> {
     let archive = archive_with_file(b"hello")?;
     let alone = ["--write", ARCHIVE, MOUNT];
     let with_command = [&alone[..], &["--", "sleep", "60"]].concat();
-    for signal in [libc::SIGTERM, libc::SIGHUP] {
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGUSR1] {
         for (args, code) in [(&alone[..], 0), (&with_command, 128 + signal)] {
             let (keyboard, terminal) = open_terminal()?;
             let mut cli = Cli::start_command(args, &[MOUNT], &[(ARCHIVE, &archive)], |command| {
@@ -515,11 +515,12 @@ fn test_signals_that_stop_it() -> io::Result<()> {
 }
 
 #[test]
-fn test_a_command_decides_what_ctrl_c_does() -> io::Result<()> {
+fn test_a_command_decides_what_keys_do() -> io::Result<()> {
     let archive = archive_with_file(b"hello")?;
     let script = "trap 'echo interrupted' INT
+        trap 'echo quit' QUIT
         trap 'kill $!; cat out/greeting.txt; exit 4' TERM
-        { echo started; exec sleep 60; } & wait; wait";
+        { echo started; exec sleep 60; } & wait; wait; wait";
     let args = [ARCHIVE, MOUNT, "--", "sh", "-c", script];
     let (mut keyboard, terminal) = open_terminal()?;
     let mut cli = Cli::start_command(&args, &[MOUNT], &[(ARCHIVE, &archive)], |command| {
@@ -530,9 +531,11 @@ fn test_a_command_decides_what_ctrl_c_does() -> io::Result<()> {
     let mut next_line = || lines.next().transpose();
 
     assert_eq!(next_line()?.as_deref(), Some("started"));
-    keyboard.write_all(b"\x03")?;
-    assert_eq!(next_line()?.as_deref(), Some("interrupted"));
-    // this only gets to the command after the program has handled Ctrl+C
+    for (key, output) in [(b"\x03", "interrupted"), (b"\x1c", "quit")] {
+        keyboard.write_all(key)?;
+        assert_eq!(next_line()?.as_deref(), Some(output));
+    }
+    // this only gets to the command after the program has handled the keys
     cli.signal(libc::SIGTERM)?;
 
     assert_eq!(next_line()?.as_deref(), Some("hello"));
@@ -555,10 +558,14 @@ fn open_terminal() -> io::Result<(File, File)> {
 }
 
 /// Run a program as the first one in a terminal, which sends it signals then.
+/// It can't get them if they were ignored before, like in the background of a script.
 fn use_terminal(command: &mut Command, terminal: File) -> &mut Command {
     let screen = terminal.try_clone().expect("files can be cloned");
     unsafe {
         command.stdin(terminal).stderr(screen).pre_exec(|| {
+            for signal in [libc::SIGHUP, libc::SIGQUIT] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
             match libc::setsid() != -1 && libc::ioctl(0, libc::TIOCSCTTY, 0) != -1 {
                 true => Ok(()),
                 false => Err(io::Error::last_os_error()),

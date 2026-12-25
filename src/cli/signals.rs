@@ -3,14 +3,23 @@ use std::io::{self, PipeWriter, Read, Write};
 use std::sync::OnceLock;
 use std::{mem, ptr, thread};
 
-const STOPPING: [c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+const STOPPING: [c_int; 8] = [
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGQUIT,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+    libc::SIGALRM,
+    libc::SIGXCPU,
+];
 
 static RECEIVED: OnceLock<PipeWriter> = OnceLock::new();
 
 pub struct Signal {
     pub number: c_int,
-    /// Whether it's from a terminal, which sends this one to everything that runs in it.
-    pub is_ctrl_c: bool,
+    /// Whether it's a key like Ctrl+C, which the terminal sends to everything that runs in it.
+    pub is_key: bool,
 }
 
 /// Call a function on every signal that asks the program to stop, instead of just stopping.
@@ -24,7 +33,7 @@ pub fn listen(mut on_signal: impl FnMut(Signal) + Send + 'static) -> io::Result<
         while received.read_exact(&mut signal).is_ok() {
             on_signal(Signal {
                 number: signal[0].into(),
-                is_ctrl_c: signal[1] != 0,
+                is_key: signal[1] != 0,
             });
         }
     });
@@ -36,8 +45,9 @@ fn handle(signal: c_int) -> io::Result<()> {
     unsafe {
         let mut action: libc::sigaction = mem::zeroed();
         check(libc::sigaction(signal, ptr::null(), &mut action))?;
-        if signal == libc::SIGHUP && action.sa_sigaction == libc::SIG_IGN {
-            return Ok(()); // `nohup` asks for this
+        let is_ignored = action.sa_sigaction == libc::SIG_IGN;
+        if is_ignored && !matches!(signal, libc::SIGINT | libc::SIGTERM) {
+            return Ok(()); // `nohup` asks for this, and scripts do for background programs
         }
         action.sa_sigaction = note as *const () as usize;
         action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
@@ -52,9 +62,9 @@ extern "C" fn note(signal: c_int, info: *mut siginfo_t, _context: *mut c_void) {
     let before = *error_number;
     // SAFETY: the kernel always gives this to handlers with SA_SIGINFO
     let is_from_kernel = unsafe { (*info).si_code } == libc::SI_KERNEL;
-    let is_ctrl_c = signal == libc::SIGINT && is_from_kernel;
+    let is_key = matches!(signal, libc::SIGINT | libc::SIGQUIT) && is_from_kernel;
     if let Some(mut writer) = RECEIVED.get() {
-        let _ = writer.write(&[signal as u8, is_ctrl_c.into()]);
+        let _ = writer.write(&[signal as u8, is_key.into()]);
     }
     *error_number = before;
 }
