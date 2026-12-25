@@ -9,7 +9,7 @@ mod mknod;
 mod open;
 mod opendir;
 mod read;
-mod readdir;
+mod readdirplus;
 mod readlink;
 mod rename;
 mod setattr;

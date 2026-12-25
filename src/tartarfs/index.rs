@@ -3,7 +3,7 @@ use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
 use super::pax_sparse::{path_of, PaxSparseFile};
 use super::skipping_reader::SkippingReader;
 use crate::inode::Inode;
-use fuser::FileType;
+use fuser::FileAttr;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -197,13 +197,13 @@ impl Index {
         &self,
         directory: Inode,
         position: u64,
-        mut is_full_after: impl FnMut(u64, Inode, FileType, &OsStr) -> bool,
+        mut is_full_after: impl FnMut(u64, &FileAttr, &OsStr) -> bool,
     ) {
         let children = self.children(directory);
         let children = children.and_then(|children| children.get_range(position as usize..));
         for (next_position, (name, inode)) in (position + 1..).zip(children.into_iter().flatten()) {
-            let file_type = self.items[inode.0 as usize - 1].file_type();
-            if is_full_after(next_position, *inode, file_type, name) {
+            let item = &self.items[inode.0 as usize - 1];
+            if is_full_after(next_position, &item.get_file_attributes(*inode), name) {
                 break;
             }
         }

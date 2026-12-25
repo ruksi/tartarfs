@@ -1,0 +1,45 @@
+use crate::inode::Inode;
+use crate::tartarfs::TIME_TO_LIVE;
+use crate::TartarFS;
+use fuser::{Errno, FileAttr, FileHandle, FileType, Generation, ReplyDirectoryPlus, Request};
+use std::ffi::OsStr;
+use tracing::debug;
+
+const DOTS: [&str; 2] = [".", ".."];
+
+impl TartarFS {
+    pub fn readdirplus_impl(
+        &self,
+        _req: &Request,
+        directory: Inode,
+        listing: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        debug!("readdirplus(inode={}, offset={})", directory.0, offset);
+        let attributes = self.attributes(directory);
+        let Some(attributes) = attributes.filter(|item| item.kind == FileType::Directory) else {
+            return reply.error(Errno::ENOENT);
+        };
+
+        let mut is_full_after = |next_offset, item: &FileAttr, name: &OsStr| {
+            let generation = Generation(0);
+            reply.add(item.ino, next_offset, name, &TIME_TO_LIVE, item, generation)
+        };
+        for (next_offset, name) in (1..).zip(DOTS).skip(offset as usize) {
+            if is_full_after(next_offset, &attributes, OsStr::new(name)) {
+                return reply.ok();
+            }
+        }
+        let first_child = DOTS.len() as u64;
+        let position = offset.saturating_sub(first_child);
+        let is_full_after = |position, item: &FileAttr, name: &OsStr| {
+            is_full_after(first_child + position, item, name)
+        };
+        match &self.changes {
+            Some(changes) => changes.list_after(directory, listing.0, position, is_full_after),
+            None => self.index.list_after(directory, position, is_full_after),
+        }
+        reply.ok();
+    }
+}

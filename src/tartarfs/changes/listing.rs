@@ -1,7 +1,7 @@
 use super::state::State;
 use super::Changes;
 use crate::inode::Inode;
-use fuser::FileType;
+use fuser::FileAttr;
 use std::ffi::OsStr;
 
 impl Changes {
@@ -25,7 +25,7 @@ impl Changes {
         directory: Inode,
         listing: u64,
         position: u64,
-        mut is_full_after: impl FnMut(u64, Inode, FileType, &OsStr) -> bool,
+        mut is_full_after: impl FnMut(u64, &FileAttr, &OsStr) -> bool,
     ) {
         if position == 0 {
             let mut state = self.state_mut();
@@ -36,7 +36,7 @@ impl Changes {
         let state = self.state();
         let mut is_full_after = |position, inode, name| {
             let item = state.attributes(inode);
-            item.is_some_and(|item| is_full_after(position, inode, item.file_type(), name))
+            item.is_some_and(|item| is_full_after(position, &item.get_file_attributes(inode), name))
         };
         let originals = state.original.children(directory);
         let first_added = originals.map_or(0, |originals| originals.len()) as u64;

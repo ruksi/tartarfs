@@ -153,10 +153,6 @@ impl Changes {
         self.state().child(parent, name)
     }
 
-    pub fn is_directory(&self, inode: Inode) -> bool {
-        self.state().is_directory(inode)
-    }
-
     pub fn add(
         &self,
         parent: Inode,

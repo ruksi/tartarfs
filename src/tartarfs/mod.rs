@@ -17,8 +17,8 @@ use disk::WaitingAnswerers;
 use fuser::{
     AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, InitFlags,
     KernelConfig, LockOwner, MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    TimeOrNow, WriteFlags,
+    ReplyData, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite,
+    Request, TimeOrNow, WriteFlags,
 };
 use index::{Index, ROOT};
 use std::ffi::OsStr;
@@ -149,6 +149,9 @@ impl TartarFS {
 
 impl Filesystem for TartarFS {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        // with this, the kernel lists directories only with `readdirplus`
+        let has_details = config.add_capabilities(InitFlags::FUSE_DO_READDIRPLUS);
+        has_details.map_err(|_| io::ErrorKind::Unsupported)?;
         // without this, the kernel looks up one name at a time in each directory
         let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
         // without this, the kernel empties a file with a request of its own before opening it
@@ -268,8 +271,8 @@ impl Filesystem for TartarFS {
     }
 
     #[rustfmt::skip]
-    fn readdir(&self, req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, reply: ReplyDirectory) {
-        self.readdir_impl(req, self.inode(ino), fh, offset, reply);
+    fn readdirplus(&self, req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, reply: ReplyDirectoryPlus) {
+        self.readdirplus_impl(req, self.inode(ino), fh, offset, reply);
     }
 
     fn statfs(&self, req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
@@ -401,12 +404,16 @@ mod tests {
             .map(|n| OsString::from(format!("file-{n:04}.txt")))
             .collect();
         let source_dir = TempDir::new()?;
-        for name in &names {
-            fs::write(source_dir.path().join(name), "")?;
+        for (size, name) in names.iter().enumerate() {
+            fs::write(source_dir.path().join(name), vec![0; size])?;
         }
         let mounted = TestSetup::from_dir(source_dir.path())?;
 
         assert_eq!(mounted.list(""), names);
+        for (size, name) in names.iter().enumerate() {
+            let listed = fs::metadata(mounted.mount_path.join(name))?;
+            assert_eq!(listed.len(), size as u64);
+        }
         Ok(())
     }
 
