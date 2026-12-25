@@ -1,3 +1,4 @@
+use super::claim::Claim;
 use super::entry::BLOCK_SIZE;
 use std::fs::File;
 use std::io::{self, Write};
@@ -9,6 +10,8 @@ const BUFFER_SIZE: usize = 1024 * 1024;
 /// Writes everything except the first block, which is left for last.
 pub struct EntryWriter<'a> {
     archive_file: &'a File,
+    claim: Option<&'a mut Claim>, // for what comes after the end
+    start: u64,
     first_block: Vec<u8>,
     buffer: Vec<u8>,
     position: u64, // where the buffer ends in the archive
@@ -18,9 +21,19 @@ impl<'a> EntryWriter<'a> {
     pub fn new(archive_file: &'a File, position: u64) -> Self {
         EntryWriter {
             archive_file,
+            claim: None,
+            start: position,
             first_block: Vec::with_capacity(BLOCK_SIZE),
             buffer: Vec::new(),
             position,
+        }
+    }
+
+    /// Write after the end of the archive, so that it shows if that's never finished.
+    pub fn after_end(archive_file: &'a File, end: u64, claim: &'a mut Claim) -> Self {
+        EntryWriter {
+            claim: Some(claim),
+            ..Self::new(archive_file, end)
         }
     }
 }
@@ -59,6 +72,30 @@ impl EntryWriter<'_> {
         }
     }
 
+    /// Have something on the disk that tells what the buffer has from another archive.
+    fn claim_space(&mut self, buffer_start: u64) -> io::Result<()> {
+        let Some(claim) = &mut self.claim else {
+            return Ok(());
+        };
+        let is_first = buffer_start == self.start + BLOCK_SIZE as u64;
+        let second_block_size = match is_first {
+            true => BLOCK_SIZE.min(self.buffer.len()),
+            false => 0,
+        };
+        let (second_block, others) = self.buffer.split_at(second_block_size);
+        if !has_content(others) && !claim.is_held() {
+            return Ok(());
+        }
+        if self.buffer.len() >= BUFFER_SIZE && has_content(second_block) {
+            // another archive would have two empty blocks before it, so this is enough for any size
+            self.archive_file.write_all_at(second_block, buffer_start)?;
+            self.archive_file.sync_data()?;
+            self.claim = None;
+            return Ok(());
+        }
+        claim.extend(self.start, self.position)
+    }
+
     /// Fill the last block, as every entry starts at a new one.
     pub fn finish_block(&mut self) -> io::Result<()> {
         let missing = self.position.next_multiple_of(BLOCK_SIZE as u64) - self.position;
@@ -84,8 +121,13 @@ impl Write for EntryWriter<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         let start = self.position - self.buffer.len() as u64;
+        self.claim_space(start)?;
         self.archive_file.write_all_at(&self.buffer, start)?;
         self.buffer.clear();
         Ok(())
     }
+}
+
+fn has_content(data: &[u8]) -> bool {
+    data.iter().any(|byte| *byte != 0)
 }

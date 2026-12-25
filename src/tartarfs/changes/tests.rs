@@ -1,3 +1,4 @@
+use super::archive_writer::ArchiveWriter;
 use super::entry::{encode_comment, MAX_COMMENT_SIZE};
 use crate::tartarfs::index::ERASED_LABEL;
 use crate::test_utils::{write_sparse_file, TestSetup};
@@ -6,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
+use std::iter;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{
     chown, symlink, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
@@ -56,6 +58,16 @@ fn content_positions(archive_path: &Path) -> io::Result<Vec<u64>> {
     entries
         .map(|entry| Ok(entry?.raw_file_position()))
         .collect()
+}
+
+/// Where the end marker of an archive starts.
+fn end_of_entries(archive_path: &Path) -> io::Result<u64> {
+    let mut end = 0;
+    for entry in Archive::new(fs::File::open(archive_path)?).entries()? {
+        let entry = entry?;
+        end = (entry.raw_file_position() + entry.size()).next_multiple_of(512);
+    }
+    Ok(end)
 }
 
 /// Everything in a directory, with the content or target of each and the first of its names.
@@ -353,7 +365,7 @@ fn test_edit_in_place() -> io::Result<()> {
     write_synced(path("small.bin"), &"secret".repeat(500))?;
     fs::hard_link(path("small.bin"), path("link.bin"))?;
     sync_files(&mounted.mount_path)?;
-    let size_before = fs::metadata(&mounted.archive_path)?.len();
+    let end_before = end_of_entries(&mounted.archive_path)?;
 
     for name in ["large.bin", "small.bin"] {
         let mut expected = fs::read(path(name))?;
@@ -373,10 +385,10 @@ fn test_edit_in_place() -> io::Result<()> {
         file.sync_all()?;
     }
 
-    assert_eq!(fs::metadata(&mounted.archive_path)?.len(), size_before);
+    assert_eq!(end_of_entries(&mounted.archive_path)?, end_before);
     let expected = describe(&mounted.mount_path)?;
     let mounted = mounted.remount()?;
-    assert_eq!(fs::metadata(&mounted.archive_path)?.len(), size_before);
+    assert_eq!(end_of_entries(&mounted.archive_path)?, end_before);
     assert!(describe(&mounted.mount_path)? == expected);
     assert!(describe(mounted.extract()?.path())? == expected);
     let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
@@ -438,7 +450,7 @@ fn test_grow_in_place() -> io::Result<()> {
     write_synced(path("gap"), &large)?;
     write_synced(path("gap"), "")?;
     write_synced(path("last.log"), &large.repeat(2))?;
-    let size_before = fs::metadata(&mounted.archive_path)?.len();
+    let end_before = end_of_entries(&mounted.archive_path)?;
 
     for (name, growth) in [("first.log", 0), ("last.log", 80 * 512)] {
         let mut file = fs::OpenOptions::new().append(true).open(path(name))?;
@@ -447,8 +459,8 @@ fn test_grow_in_place() -> io::Result<()> {
             file.write_all_at(b"edited", number * 10_000)?;
             file.sync_all()?;
         }
-        let size = fs::metadata(&mounted.archive_path)?.len();
-        assert_eq!(size, size_before + growth, "after {name}");
+        let end = end_of_entries(&mounted.archive_path)?;
+        assert_eq!(end, end_before + growth, "after {name}");
     }
 
     write_synced(path("mostly new"), "")?;
@@ -498,7 +510,7 @@ fn test_change_attributes() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     fs::create_dir(mounted.mount_path.join("new"))?;
     write_synced(mounted.mount_path.join("new/note.txt"), "hello")?;
-    let size_before = fs::metadata(&mounted.archive_path)?.len();
+    let end_before = end_of_entries(&mounted.archive_path)?;
 
     for (path, mode) in changed {
         let path = mounted.mount_path.join(path);
@@ -527,8 +539,7 @@ fn test_change_attributes() -> io::Result<()> {
         assert_eq!(metadata.modified()?, time, "extracted time of {path}");
     }
     // only the mount point gets an entry, as the archive has one for everything else
-    let size_after = fs::metadata(&mounted.archive_path)?.len();
-    assert_eq!(size_after, size_before + 512);
+    assert_eq!(end_of_entries(&mounted.archive_path)?, end_before + 512);
     Ok(())
 }
 
@@ -1738,7 +1749,7 @@ fn test_reuse_the_space_of_older_versions() -> io::Result<()> {
         write_synced(path("temporary"), &content)?;
         fs::rename(path("temporary"), path("replaced"))?;
         fs::File::open(&mounted.mount_path)?.sync_all()?;
-        largest = largest.max(fs::metadata(&mounted.archive_path)?.len());
+        largest = largest.max(end_of_entries(&mounted.archive_path)?);
     }
 
     // everything that was written is more than a million bytes
@@ -2227,30 +2238,54 @@ fn test_archive_that_ends_without_a_marker() -> io::Result<()> {
 
 #[test]
 fn test_unfinished_entries_are_removed() -> io::Result<()> {
-    let mut archive = padded_archive()?;
-    archive.truncate(1536);
-    archive.extend([0; 512]); // where the first of the entries would start
-    archive.extend([b'x'; 5_000]);
+    let mut with_start = padded_archive()?;
+    with_start.truncate(1536);
+    with_start.extend([0; 512]); // where the first of the entries would start
+    with_start.extend([b'x'; 5_000]);
 
-    for names in [&["original"][..], &["new", "original"]] {
-        let mounted = TestSetup::writable(&archive)?;
-        for name in names {
-            let path = mounted.mount_path.join(name);
-            match path.exists() {
-                true => fs::set_permissions(path, PermissionsExt::from_mode(0o700))?,
-                false => fs::create_dir(path)?,
+    let test_dir = TempDir::new()?;
+    let archive_path = test_dir.path().join("test.tar");
+    fs::write(&archive_path, padded_archive()?)?;
+    let archive_file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&archive_path)?;
+    let mut archive =
+        ArchiveWriter::new(Arc::new(archive_file), 1536, iter::empty(), iter::empty())?;
+    let mut without_start = Vec::new();
+    archive.append(|writer| {
+        writer.write_all(&[b'x'; 512])?;
+        writer.write_all(&[0; 1_000])?; // like where the disk doesn't have the entries yet
+        writer.write_all(&[b'x'; 5_000])?;
+        writer.flush()?;
+        writer.write_all(&[0; 2_000_000])?;
+        writer.flush()?;
+        without_start = fs::read(&archive_path)?;
+        Ok(())
+    })?;
+
+    for archive in [with_start, without_start] {
+        for names in [&["original"][..], &["new", "original"]] {
+            let mounted = TestSetup::writable(&archive)?;
+            for name in names {
+                let path = mounted.mount_path.join(name);
+                match path.exists() {
+                    true => fs::set_permissions(path, PermissionsExt::from_mode(0o700))?,
+                    false => fs::create_dir(path)?,
+                }
             }
+
+            let mounted = mounted.remount()?;
+            assert_eq!(mounted.list(""), names);
+            let size = fs::metadata(&mounted.archive_path)?.len();
+            let end = end_of_entries(&mounted.archive_path)?;
+            assert_eq!(size, end + 1024, "unfinished entries are left");
+            mounted.extract()?;
         }
 
-        let mounted = mounted.remount()?;
-        assert_eq!(mounted.list(""), names);
-        let saved = fs::read(&mounted.archive_path)?;
-        assert!(!saved.ends_with(b"x"), "unfinished entries are left");
-        mounted.extract()?;
+        let mounted = TestSetup::writable(&archive)?.remount()?;
+        assert!(fs::read(&mounted.archive_path)? == archive);
     }
-
-    let mounted = TestSetup::writable(&archive)?.remount()?;
-    assert!(fs::read(&mounted.archive_path)? == archive);
     Ok(())
 }
 

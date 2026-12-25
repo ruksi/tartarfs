@@ -2,6 +2,7 @@ mod archive_writer;
 mod attributes;
 mod backlog;
 mod blanks;
+mod claim;
 mod directories;
 mod disk_space;
 mod entry;

@@ -16,6 +16,9 @@ use tracing::{debug, error, warn};
 /// How long new items can wait for others to be saved with, which is as long as ext4 waits.
 const SAVE_DELAY: Duration = Duration::from_secs(5);
 
+/// How long nothing has to be saved until the archive has nothing after its end marker again.
+const IDLE_DELAY: Duration = Duration::from_millis(100);
+
 /// How much can be written before it's worth saving without a delay.
 const WORTH_SAVING: u64 = 8 * 1024 * 1024;
 
@@ -59,7 +62,16 @@ impl Changes {
     ) -> io::Result<()> {
         let mut retry_at = None;
         loop {
-            let mut round = wait_for_round(&requests, retry_at, || self.measure_disk_space());
+            let mut round = wait_for_round(
+                &requests,
+                retry_at,
+                || self.measure_disk_space(),
+                || {
+                    if let Err(e) = archive.release_claim() {
+                        debug!("Failed to shorten the archive: {}", e);
+                    }
+                },
+            );
             let mut result = self.save_round(&mut archive, &mut round);
             if round.is_last && result.is_ok() {
                 result = self.finish_archive(&mut archive);
@@ -109,6 +121,7 @@ impl Changes {
         }
         self.move_misplaced(archive)?;
         archive.remove_unfinished_entries()?;
+        archive.release_claim()?;
         archive.finish_all_separators(
             |path| self.state().directory_entry(path),
             || self.state().directory_entries(),
@@ -459,10 +472,13 @@ fn wait_for_round(
     requests: &Receiver<Request>,
     mut save_at: Option<Instant>,
     prepare: impl Fn(),
+    on_idle: impl FnOnce(),
 ) -> Round {
     let mut round = Round::default();
+    let mut idle = Some((Instant::now() + IDLE_DELAY, on_idle));
     loop {
-        let request = match save_at {
+        let idle_at = idle.as_ref().map(|(time, _)| *time);
+        let request = match save_at.into_iter().chain(idle_at).min() {
             Some(time) => requests.recv_timeout(time.saturating_duration_since(Instant::now())),
             None => requests.recv().map_err(RecvTimeoutError::from),
         };
@@ -477,7 +493,12 @@ fn wait_for_round(
                 round.add(request);
                 break;
             }
-            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                match idle.take_if(|(idle_at, _)| save_at.is_none_or(|time| *idle_at < time)) {
+                    Some((_, on_idle)) => on_idle(),
+                    None => break,
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => {
                 round.is_last = true;
                 break;

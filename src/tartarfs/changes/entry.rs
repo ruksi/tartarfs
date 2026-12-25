@@ -1,6 +1,6 @@
 use super::records::{Changed, Records};
 use crate::tartarfs::exact_time::{exact_mtime, mtime_of_header, set_exact_mtime};
-use crate::tartarfs::index::{Location, ERASED_LABEL, VOLUME_LABEL};
+use crate::tartarfs::index::{Location, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::pax_sparse::{path_for_others, path_of, NAME_KEY};
 use crate::tartarfs::skipping_reader::SkippingReader;
@@ -27,9 +27,10 @@ const PREFIX_SIZE: usize = 155;
 const LONG_NAME: &[u8] = b"././@LongLink";
 
 /// The header of a volume label, which GNU tar skips whatever its content is. Other programs don't,
-/// so it's only for the time that erasing something takes, and only if no other header would do.
-pub fn encode_label(size: u64) -> io::Result<Vec<u8>> {
-    let header = skipped_header(EntryType::new(VOLUME_LABEL), ERASED_LABEL, size)?;
+/// so before the end of an archive, it's only for the time that erasing something takes, and only
+/// if no other header would do.
+pub fn encode_label(name: &str, size: u64) -> io::Result<Vec<u8>> {
+    let header = skipped_header(EntryType::new(VOLUME_LABEL), name, size)?;
     Ok(header.as_bytes().to_vec())
 }
 

@@ -1,13 +1,14 @@
 use super::blanks::{
     divide, has_room_for_comment, is_inside, join_adjacent, start_of_last, Blanks, Later, Ranges,
 };
+use super::claim::{is_claimed, Claim};
 use super::entry::{
     can_come_twice, encode_comment, encode_label, update_other_version, BLOCK_SIZE,
 };
 use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use super::separators::{Search, Separator};
-use crate::tartarfs::index::Location;
+use crate::tartarfs::index::{Location, ERASED_LABEL};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -42,6 +43,7 @@ pub struct ArchiveWriter {
     blanks: Blanks,
     grown: HashMap<u64, u64>, // where entries end now by where they start
     has_unsynced_headers: bool,
+    claim: Claim,
     can_have_holes: Cell<bool>, // so that large gaps take hardly any space on the disk
     has_unfinished_entries: bool, // after the end, when it was opened
     is_changed: bool,
@@ -77,7 +79,8 @@ impl ArchiveWriter {
         let outdated = blanks.adjacent_comments();
         blanks.replace(&outdated, Blanks::default());
         let is_new = archive_file.metadata()?.len() == 0;
-        let archive = ArchiveWriter {
+        let mut archive = ArchiveWriter {
+            claim: Claim::new(Arc::clone(&archive_file)),
             archive_file,
             end,
             outdated,
@@ -113,17 +116,17 @@ impl ArchiveWriter {
         &mut self,
         write_entries: impl FnOnce(&mut EntryWriter) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut writer = EntryWriter::new(&self.archive_file, self.end);
+        let mut writer = EntryWriter::after_end(&self.archive_file, self.end, &mut self.claim);
         write_entries(&mut writer)?;
         let end = writer.position();
         writer.write_all(&END_MARKER)?;
         writer.flush()?;
-        self.archive_file.set_len(writer.position())?;
+        let first_block = writer.first_block().to_vec();
+        self.claim.cut_unclaimed(end + END_MARKER.len() as u64)?;
         self.archive_file.sync_data()?;
 
         // until this block is written, the archive ends at the empty block that it replaces
-        self.archive_file
-            .write_all_at(writer.first_block(), self.end)?;
+        self.archive_file.write_all_at(&first_block, self.end)?;
         self.sync()?;
         self.end = end;
         self.is_changed = true;
@@ -131,11 +134,16 @@ impl ArchiveWriter {
     }
 
     /// Remove what was left when adding entries stopped halfway, unless nothing else has changed.
-    pub fn remove_unfinished_entries(&self) -> io::Result<()> {
+    pub fn remove_unfinished_entries(&mut self) -> io::Result<()> {
         match self.has_unfinished_entries && self.is_changed {
             true => self.cut(self.end),
             false => Ok(()),
         }
+    }
+
+    /// Have nothing after the end marker until something is added again.
+    pub fn release_claim(&mut self) -> io::Result<()> {
+        self.claim.release(self.end + END_MARKER.len() as u64)
     }
 
     pub fn end(&self) -> u64 {
@@ -260,18 +268,22 @@ impl ArchiveWriter {
             self.open_gaps(&space)?;
         }
 
-        let mut writer = EntryWriter::new(&self.archive_file, entry.end);
+        let mut writer = match is_last {
+            true => EntryWriter::after_end(&self.archive_file, entry.end, &mut self.claim),
+            false => EntryWriter::new(&self.archive_file, entry.end),
+        };
         write_rest(&mut writer)?;
         assert_eq!(writer.position(), new_end, "the size is wrong");
         if is_last {
             writer.write_all(&END_MARKER)?;
         }
         writer.flush()?;
+        let first_block = writer.first_block().to_vec();
         let mut rest = Blanks::default();
         self.cover_rest(new_end..space_end, &mut rest)?;
-        let first_block = writer.first_block().to_vec();
         if is_last {
-            self.archive_file.set_len(writer.position())?;
+            self.claim
+                .cut_unclaimed(new_end + END_MARKER.len() as u64)?;
         }
         self.sync()?;
 
@@ -526,7 +538,7 @@ impl ArchiveWriter {
                 .older_version(*end, content_size)?;
             let label = match separator {
                 Some(separator) => separator.header,
-                None => encode_label(end - start)?,
+                None => encode_label(ERASED_LABEL, end - start)?,
             };
             self.archive_file.write_all_at(&label, *start)?;
         }
@@ -740,8 +752,8 @@ impl ArchiveWriter {
     }
 
     /// Leave only the end marker after a position.
-    fn cut(&self, end: u64) -> io::Result<()> {
-        self.archive_file.set_len(end)?;
+    fn cut(&mut self, end: u64) -> io::Result<()> {
+        self.claim.cut(end)?;
         self.archive_file.set_len(end + END_MARKER.len() as u64)?;
         self.archive_file.sync_data()
     }
@@ -794,9 +806,9 @@ fn has_unfinished_entries(archive_file: &File, end: u64) -> io::Result<bool> {
             return Ok(false);
         }
         if let Some(found) = buffer[..count].iter().position(|byte| *byte != 0) {
-            // entries that were never finished have only one empty block before them
-            let is_unfinished = position == second_block && found < BLOCK_SIZE;
-            return match is_unfinished {
+            // other archives come after two empty blocks and don't end with a claim
+            let has_one_empty_block = position == second_block && found < BLOCK_SIZE;
+            return match has_one_empty_block || is_claimed(archive_file, end)? {
                 true => Ok(true),
                 false => Err(io::Error::new(
                     io::ErrorKind::Unsupported,
