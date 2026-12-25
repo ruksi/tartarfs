@@ -2,6 +2,7 @@ use super::state::{Item, State};
 use super::writer::{Request, Urgency};
 use super::Changes;
 use crate::inode::Inode;
+use crate::tartarfs::disk::{self, ReadAt};
 use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::source::{Edit, Source, Staged};
 use fuser::{Errno, FileAttr};
@@ -9,7 +10,7 @@ use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::sync::{Arc, RwLockWriteGuard};
-use tracing::{error, warn};
+use tracing::warn;
 
 /// How large a deleted file can be to copy it for the programs that have it open. The archive has
 /// the others until they are closed.
@@ -93,16 +94,13 @@ impl Changes {
         }
     }
 
-    pub fn read(&self, inode: Inode, range: Range<u64>) -> Result<Vec<u8>, Errno> {
+    pub fn read(&self, inode: Inode, range: Range<u64>, read_at: ReadAt) -> Result<Vec<u8>, Errno> {
         loop {
             let source = self.state().source_of(inode, range.clone())?;
-            let data = source.read(&self.archive_file, range.clone());
+            let data = source.read(&self.archive_file, range.clone(), read_at);
             // the archive can have something else there if the file was moved meanwhile
             if self.state().source(inode)?.move_count == source.move_count {
-                return data.map_err(|e| {
-                    error!("Failed to read inode {}: {}", inode.0, e);
-                    Errno::EIO
-                });
+                return data.map_err(|e| disk::read_error(inode, e));
             }
         }
     }

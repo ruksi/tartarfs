@@ -1,3 +1,4 @@
+use super::disk::{self, ReadAt};
 use super::item::{ArchiveItem, Content, Piece};
 use super::ranges::Ranges;
 use fuser::Errno;
@@ -66,10 +67,15 @@ impl Source {
     }
 
     /// Read as much of a range as there is.
-    pub fn read(&self, archive_file: &File, range: Range<u64>) -> io::Result<Vec<u8>> {
+    pub fn read(
+        &self,
+        archive_file: &File,
+        range: Range<u64>,
+        read_at: ReadAt,
+    ) -> io::Result<Vec<u8>> {
         let range = range.start.min(self.size)..range.end.min(self.size);
         let Some(staged) = &self.staged else {
-            return self.archived.read(archive_file, range);
+            return self.archived.read(archive_file, range, read_at);
         };
         match &staged.store {
             Store::InMemory(content) => {
@@ -79,8 +85,8 @@ impl Source {
                 let mut data = Vec::with_capacity((range.end - range.start) as usize);
                 for (part, is_edited) in staged.edited.split(range) {
                     data.extend(match is_edited {
-                        true => read_with_zeros(file, part)?,
-                        false => self.archived.read(archive_file, part)?,
+                        true => read_with_zeros(file, part, read_at)?,
+                        false => self.archived.read(archive_file, part, read_at)?,
                     });
                 }
                 Ok(data)
@@ -115,7 +121,7 @@ impl Source {
         edited.cut(size);
         recent.cut(size);
         let store = match new_size <= MEMORY_LIMIT {
-            true => Store::InMemory(Arc::new(self.read(archive_file, 0..size)?)),
+            true => Store::InMemory(Arc::new(self.read(archive_file, 0..size, disk::read)?)),
             false => Store::OnDisk(self.copy(&edited, archive_file, directory)?),
         };
         Ok(Staged {
@@ -129,7 +135,11 @@ impl Source {
     pub fn stage_everything(&self, archive_file: &File, directory: &File) -> io::Result<Staged> {
         let everything = Arc::new(Ranges::from(0..self.size));
         let store = match self.size <= MEMORY_LIMIT {
-            true => Store::InMemory(Arc::new(self.read(archive_file, 0..self.size)?)),
+            true => Store::InMemory(Arc::new(self.read(
+                archive_file,
+                0..self.size,
+                disk::read,
+            )?)),
             false => Store::OnDisk(self.copy(&everything, archive_file, directory)?),
         };
         Ok(Staged {
@@ -147,7 +157,8 @@ impl Source {
         for part in parts.iter() {
             for start in part.clone().step_by(COPY_SIZE) {
                 let end = part.end.min(start + COPY_SIZE as u64);
-                file.write_all_at(&self.read(archive_file, start..end)?, start)?;
+                let content = self.read(archive_file, start..end, disk::read)?;
+                file.write_all_at(&content, start)?;
             }
         }
         Ok(Arc::new(file))
@@ -171,14 +182,14 @@ impl Source {
 }
 
 impl Archived {
-    fn read(&self, archive_file: &File, range: Range<u64>) -> io::Result<Vec<u8>> {
+    fn read(&self, archive_file: &File, range: Range<u64>, read_at: ReadAt) -> io::Result<Vec<u8>> {
         match self {
             Archived::Whole { offset } => {
                 let mut data = vec![0; (range.end - range.start) as usize];
-                archive_file.read_exact_at(&mut data, offset + range.start)?;
+                read_at(archive_file, &mut data, offset + range.start)?;
                 Ok(data)
             }
-            Archived::Pieces(pieces) => read_pieces(archive_file, pieces, range),
+            Archived::Pieces(pieces) => read_pieces(archive_file, pieces, range, read_at),
         }
     }
 }
@@ -255,7 +266,7 @@ impl Staged {
             ),
             Store::OnDisk(file) => range.clone().step_by(COPY_SIZE).try_for_each(|start| {
                 let end = range.end.min(start + COPY_SIZE as u64);
-                write(&read_with_zeros(file, start..end)?, start)
+                write(&read_with_zeros(file, start..end, disk::read)?, start)
             }),
         }
     }
@@ -279,22 +290,21 @@ impl Edit<'_> {
 }
 
 /// Read a range of a file as if it went on with zeros after its end.
-fn read_with_zeros(file: &File, range: Range<u64>) -> io::Result<Vec<u8>> {
+fn read_with_zeros(file: &File, range: Range<u64>, read_at: ReadAt) -> io::Result<Vec<u8>> {
     let mut data = vec![0; (range.end - range.start) as usize];
-    let mut count = 0;
-    while count < data.len() {
-        match file.read_at(&mut data[count..], range.start + count as u64) {
-            Ok(0) => break,
-            Ok(more) => count += more,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
+    let end = file.metadata()?.len().clamp(range.start, range.end);
+    let available = (end - range.start) as usize;
+    read_at(file, &mut data[..available], range.start)?;
     Ok(data)
 }
 
 /// Read a range of a file, with zeros where it has no pieces.
-fn read_pieces(archive_file: &File, pieces: &[Piece], range: Range<u64>) -> io::Result<Vec<u8>> {
+fn read_pieces(
+    archive_file: &File,
+    pieces: &[Piece],
+    range: Range<u64>,
+    read_at: ReadAt,
+) -> io::Result<Vec<u8>> {
     let mut data = vec![0; (range.end - range.start) as usize];
     let first = pieces.partition_point(|piece| piece.start + piece.length <= range.start);
     for piece in &pieces[first..] {
@@ -304,7 +314,8 @@ fn read_pieces(archive_file: &File, pieces: &[Piece], range: Range<u64>) -> io::
         let start = piece.start.max(range.start);
         let end = range.end.min(piece.start + piece.length);
         let target = (start - range.start) as usize..(end - range.start) as usize;
-        archive_file.read_exact_at(&mut data[target], piece.offset + (start - piece.start))?;
+        let position = piece.offset + (start - piece.start);
+        read_at(archive_file, &mut data[target], position)?;
     }
     Ok(data)
 }

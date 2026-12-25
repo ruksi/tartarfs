@@ -1,4 +1,5 @@
 mod changes;
+mod disk;
 mod index;
 mod item;
 mod operations;
@@ -12,6 +13,7 @@ mod source;
 use crate::inode::Inode;
 pub use changes::Backlog;
 use changes::{Changes, NewAttributes};
+use disk::WaitingAnswerers;
 use fuser::{
     AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, InitFlags,
     KernelConfig, LockOwner, MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
@@ -31,15 +33,17 @@ use tracing::info;
 /// How long the kernel can remember items, as it takes part in every change to them.
 const TIME_TO_LIVE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How many requests are answered at a time. More takes more processor time, but small files are
-/// not read any faster.
+/// How many requests are answered at a time, other than the reads that wait for the disk in threads
+/// of their own. More takes more processor time, but isn't any faster.
 const THREADS: usize = 4;
 
+#[derive(Clone)]
 pub struct TartarFS {
     archive_file: Arc<File>,
     index: Arc<Index>,
     changes: Option<Arc<Changes>>,
     root: Inode, // of what is shown
+    waiting: Arc<WaitingAnswerers>,
 }
 
 impl TartarFS {
@@ -82,6 +86,7 @@ impl TartarFS {
             index: Arc::new(index),
             changes: None,
             root: ROOT,
+            waiting: Arc::default(),
         })
     }
 
@@ -148,6 +153,7 @@ impl Filesystem for TartarFS {
         let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
         // without this, the kernel empties a file with a request of its own before opening it
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
+        let _ = config.set_max_background(disk::MOST_WAITING as u16);
         Ok(())
     }
 
@@ -297,8 +303,9 @@ mod tests {
     use super::lock;
     use crate::test_utils::{write_sparse_file, TestSetup};
     use std::ffi::{OsStr, OsString};
-    use std::fs::{self, TryLockError};
+    use std::fs::{self, File, TryLockError};
     use std::io;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -360,14 +367,31 @@ mod tests {
         let content: Vec<u8> = (0..250_000u32).flat_map(u32::to_le_bytes).collect();
         let source_dir = TempDir::new()?;
         fs::write(source_dir.path().join("numbers.bin"), &content)?;
-        let mounted = TestSetup::from_dir(source_dir.path())?;
+        for is_cached in [true, false] {
+            let mounted = TestSetup::from_dir(source_dir.path())?;
+            if !is_cached {
+                forget_content(&mounted.archive_path)?;
+            }
 
-        let mounted_path = mounted.mount_path.join("numbers.bin");
-        let mounted_content = fs::read(&mounted_path)?;
+            let mounted_path = mounted.mount_path.join("numbers.bin");
+            let mounted_content = fs::read(&mounted_path)?;
 
-        assert!(mounted_content == content, "content should be preserved");
-        assert_eq!(fs::metadata(&mounted_path)?.blocks(), 1954);
-        assert_eq!(fs::metadata(&mounted_path)?.blksize(), 4096);
+            assert!(mounted_content == content, "content should be preserved");
+            assert_eq!(fs::metadata(&mounted_path)?.blocks(), 1954);
+            assert_eq!(fs::metadata(&mounted_path)?.blksize(), 4096);
+        }
+        Ok(())
+    }
+
+    /// Have the kernel read a file from the disk the next time.
+    fn forget_content(path: &Path) -> io::Result<()> {
+        let file = File::open(path)?;
+        file.sync_all()?;
+        let forget = libc::POSIX_FADV_DONTNEED;
+        assert_eq!(
+            unsafe { libc::posix_fadvise64(file.as_raw_fd(), 0, 0, forget) },
+            0
+        );
         Ok(())
     }
 

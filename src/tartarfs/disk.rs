@@ -1,0 +1,179 @@
+use crate::inode::Inode;
+use crate::tartarfs::THREADS;
+use fuser::Errno;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::thread;
+use tracing::error;
+
+/// How many reads can wait for the disk in threads of their own, for all archives together.
+pub const MOST_WAITING: usize = 64;
+
+/// How to fill a buffer from a position of a file.
+pub type ReadAt = fn(&File, &mut [u8], u64) -> io::Result<()>;
+
+const NEVER_POISONED: &str = "jobs run without the lock";
+
+static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
+    jobs: VecDeque::new(),
+    threads: 0,
+    idle_threads: 0,
+});
+static HAS_JOBS: Condvar = Condvar::new();
+
+type Job = Box<dyn FnOnce() + Send>;
+
+struct Waiting {
+    jobs: VecDeque<Job>,
+    threads: usize,
+    idle_threads: usize,
+}
+
+pub fn read(file: &File, buffer: &mut [u8], position: u64) -> io::Result<()> {
+    file.read_exact_at(buffer, position)
+}
+
+/// Read only what the kernel has in memory, or fail with `WouldBlock`.
+pub fn read_cached(file: &File, buffer: &mut [u8], position: u64) -> io::Result<()> {
+    let target = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    let position = position as libc::off64_t;
+    // SAFETY: the target is a buffer of that length, which nothing else uses during the call
+    let count = unsafe { libc::preadv2(file.as_raw_fd(), &target, 1, position, libc::RWF_NOWAIT) };
+    match count == buffer.len() as isize {
+        true => Ok(()),
+        // also if it can't tell, like on network drives, or if something is wrong with the file
+        false => Err(io::ErrorKind::WouldBlock.into()),
+    }
+}
+
+/// Get what to reply, or `EAGAIN` if only the disk has the content.
+pub fn read_error(inode: Inode, error: io::Error) -> Errno {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return Errno::EAGAIN;
+    }
+    error!("Failed to read inode {}: {}", inode.0, error);
+    Errno::EIO
+}
+
+/// How many of the threads that answer requests are waiting for the disk.
+#[derive(Default)]
+pub struct WaitingAnswerers {
+    count: AtomicUsize,
+}
+
+impl WaitingAnswerers {
+    /// Run something that waits for the disk, here if enough others can still answer requests, as
+    /// starting it in another thread takes a bit longer.
+    pub fn wait(&self, job: impl FnOnce() + Send + 'static) {
+        let others = self.count.fetch_add(1, Ordering::Relaxed);
+        if others < THREADS / 2 {
+            job();
+            self.count.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            self.count.fetch_sub(1, Ordering::Relaxed);
+            wait_elsewhere(job);
+        }
+    }
+}
+
+fn wait_elsewhere(job: impl FnOnce() + Send + 'static) {
+    let mut waiting = lock_waiting();
+    waiting.jobs.push_back(Box::new(job));
+    if waiting.jobs.len() <= waiting.idle_threads {
+        HAS_JOBS.notify_one();
+    } else if waiting.threads < MOST_WAITING {
+        waiting.threads += 1;
+        drop(waiting);
+        if thread::Builder::new().spawn(run_jobs).is_err() {
+            run_without_thread();
+        }
+    }
+}
+
+fn run_jobs() {
+    let mut waiting = lock_waiting();
+    loop {
+        if let Some(job) = waiting.jobs.pop_front() {
+            drop(waiting);
+            // the kernel gets an error if a job panics, and others still need the thread
+            let _ = panic::catch_unwind(AssertUnwindSafe(job));
+            waiting = lock_waiting();
+        } else {
+            waiting.idle_threads += 1;
+            waiting = HAS_JOBS.wait(waiting).expect(NEVER_POISONED);
+            waiting.idle_threads -= 1;
+        }
+    }
+}
+
+/// Make up for a thread that couldn't be started, if there are no others.
+fn run_without_thread() {
+    let mut waiting = lock_waiting();
+    waiting.threads -= 1;
+    let job = match waiting.threads {
+        0 => waiting.jobs.pop_front(),
+        _ => None,
+    };
+    drop(waiting);
+    if let Some(job) = job {
+        job();
+    }
+}
+
+fn lock_waiting() -> MutexGuard<'static, Waiting> {
+    WAITING.lock().expect(NEVER_POISONED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{mpsc, Arc, Barrier};
+
+    #[test]
+    fn test_waiting_at_the_same_time() {
+        let everyone = Arc::new(Barrier::new(MOST_WAITING));
+        let (done, all_done) = mpsc::channel();
+        for _ in 0..MOST_WAITING * 2 {
+            let (everyone, done) = (Arc::clone(&everyone), done.clone());
+            wait_elsewhere(move || {
+                everyone.wait();
+                done.send(()).unwrap();
+            });
+        }
+        drop(done);
+
+        assert_eq!(all_done.iter().count(), MOST_WAITING * 2);
+    }
+
+    #[test]
+    fn test_answering_while_others_wait() {
+        let answerers = WaitingAnswerers::default();
+        let everyone = Arc::new(Barrier::new(THREADS + 1));
+        let (answered, answers) = mpsc::channel();
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    let everyone = Arc::clone(&everyone);
+                    answerers.wait(move || {
+                        everyone.wait();
+                    });
+                    answered.send(()).unwrap();
+                });
+            }
+
+            let first_answers = answers.iter().take(THREADS / 2);
+
+            assert_eq!(first_answers.count(), THREADS / 2);
+            everyone.wait();
+        });
+    }
+}
