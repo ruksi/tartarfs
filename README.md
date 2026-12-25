@@ -87,7 +87,7 @@ already had. Changes are saved to the tar file as you go.
   that's most of the file. If the process is killed during that, what wasn't synced can be a mix of the old and the new.
 - Erasing something leaves a gap in the tar file, which later changes fill. Gaps take no disk space on most filesystems,
   but copying or uploading the tar file can fill them with zeros.
-- Unmounting removes the gaps when that's quick, like in tar files of up to 16 MB, or when they are at least a quarter
+- Unmounting removes the gaps when that's quick, like in tar files of up to 4 MB, or when they are at least a quarter
   of the tar file, which can take a while.
 - A deleted file of over 64 MB stays in the tar file until every program has closed it.
 - Extended attributes in the tar file, like ACLs, are kept, but you can't see or change them in the directory.

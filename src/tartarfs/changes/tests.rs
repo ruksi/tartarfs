@@ -1588,7 +1588,7 @@ fn test_fill_gaps_from_an_earlier_mount() -> io::Result<()> {
     let source_dir = TempDir::new()?;
     fs::create_dir(source_dir.path().join("data"))?;
     // the last one is large enough for the gaps not to be worth moving it
-    let sizes = [9, 5000, 9, 3_000_000, 18_000_000];
+    let sizes = [9, 5000, 9, 3_000_000, 10_000_000];
     let names = ["data/1", "data/2", "data/3", "data/4", "data/5"];
     for (name, size) in names.iter().zip(sizes) {
         fs::write(source_dir.path().join(name), "secret".repeat(size / 6 + 1))?;

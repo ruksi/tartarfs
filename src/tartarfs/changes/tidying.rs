@@ -15,7 +15,7 @@ use tracing::debug;
 const MOST_MOVED: u64 = 4 * 1024 * 1024 * 1024;
 
 /// How much is moved to get rid of any gaps, as that takes hardly any time.
-const CHEAP_TO_MOVE: u64 = 16 * 1024 * 1024;
+const CHEAP_TO_MOVE: u64 = 4 * 1024 * 1024;
 
 /// How much is copied before the old entries are erased, as the disk has to have room for both.
 const MOST_AT_A_TIME: u64 = 64 * 1024 * 1024;
