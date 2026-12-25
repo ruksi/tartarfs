@@ -16,6 +16,8 @@ const STOPPING: [c_int; 8] = [
 
 static RECEIVED: OnceLock<PipeWriter> = OnceLock::new();
 
+type Handler = extern "C" fn(c_int, *mut siginfo_t, *mut c_void);
+
 pub struct Signal {
     pub number: c_int,
     /// Whether it's a key like Ctrl+C, which the terminal sends to everything that runs in it.
@@ -37,11 +39,14 @@ pub fn listen(mut on_signal: impl FnMut(Signal) + Send + 'static) -> io::Result<
             });
         }
     });
-    STOPPING.into_iter().try_for_each(handle)
+    // writing over a file size limit is an error then, instead of the end of the program
+    handle(libc::SIGXFSZ, do_nothing)?;
+    let mut stopping = STOPPING.into_iter();
+    stopping.try_for_each(|signal| handle(signal, note))
 }
 
-fn handle(signal: c_int) -> io::Result<()> {
-    // SAFETY: zeros are a valid `sigaction`, and `note` only does what a signal handler can do
+fn handle(signal: c_int, handler: Handler) -> io::Result<()> {
+    // SAFETY: zeros are a valid `sigaction`, and handlers only do what they can in a signal
     unsafe {
         let mut action: libc::sigaction = mem::zeroed();
         check(libc::sigaction(signal, ptr::null(), &mut action))?;
@@ -49,11 +54,14 @@ fn handle(signal: c_int) -> io::Result<()> {
         if is_ignored && !matches!(signal, libc::SIGINT | libc::SIGTERM) {
             return Ok(()); // `nohup` asks for this, and scripts do for background programs
         }
-        action.sa_sigaction = note as *const () as usize;
+        action.sa_sigaction = handler as *const () as usize;
         action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
         check(libc::sigaction(signal, &action, ptr::null_mut()))
     }
 }
+
+/// Unlike ignoring a signal, this doesn't also apply to the programs that are started.
+extern "C" fn do_nothing(_signal: c_int, _info: *mut siginfo_t, _context: *mut c_void) {}
 
 /// Pass a signal on to where more than what's safe in a signal handler can be done.
 extern "C" fn note(signal: c_int, info: *mut siginfo_t, _context: *mut c_void) {
