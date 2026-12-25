@@ -256,6 +256,20 @@ fn test_exits_when_unmounted() -> io::Result<()> {
 }
 
 #[test]
+fn test_exits_when_unmounted_while_mounting() -> io::Result<()> {
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/unmount_early.sh");
+    let args = ["--write", ARCHIVE, MOUNT];
+    let mut cli = Cli::start_command(&args, &[MOUNT], &[], |command| {
+        command.env("FUSERMOUNT_PATH", helper)
+    })?;
+
+    assert!(cli.child.wait()?.success());
+    let archive = fs::metadata(cli.workspace.path().join(ARCHIVE))?;
+    assert_eq!(archive.len(), 1024, "the new archive isn't finished");
+    Ok(())
+}
+
+#[test]
 fn test_saves_additions_before_exiting() -> io::Result<()> {
     let stops: [(&str, fn(&Cli) -> io::Result<()>); 2] = [
         ("interrupted", |cli| cli.signal(libc::SIGINT)),

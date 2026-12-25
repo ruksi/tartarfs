@@ -34,7 +34,7 @@ enum Stop {
 
 /// What it takes to stop serving an archive.
 struct Mounted<Save> {
-    unmounter: SessionUnmounter,
+    unmounter: Option<SessionUnmounter>,
     save: Save,
 }
 
@@ -83,10 +83,9 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
             let action = format!("cannot save to {}", archive.display());
             save().map_err(|e| describe(e, action))
         };
-        let config = filesystem.mount_config();
-        let session = Session::new(filesystem, target, &config);
         // this unmounts the ones before it if it fails
-        sessions.push((target, session.map_err(|e| cannot_mount(e, target))?, save));
+        let session = start_session(filesystem, target).map_err(|e| cannot_mount(e, target))?;
+        sessions.push((target, session, save));
     }
 
     let still_stopping = match args.write {
@@ -96,11 +95,11 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
     let is_stopping = Arc::new(AtomicBool::new(false));
     let mut mounted = HashMap::new();
     for (target, mut session, save) in sessions {
-        let unmounter = session.unmount_callable();
+        let unmounter = session.as_mut().map(Session::unmount_callable);
         let (stop, path, save_after) = (stop.clone(), target.clone(), save.clone());
         let is_stopping = Arc::clone(&is_stopping);
         thread::spawn(move || {
-            let result = session.run();
+            let result = session.map_or(Ok(()), Session::run);
             let result = result.map_err(|e| describe(e, format!("failed at {}", path.display())));
             let notice = || {
                 if !is_stopping.load(Ordering::Relaxed) {
@@ -137,6 +136,16 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
         (0, false) => ExitCode::FAILURE,
         (code, _) => code.into(),
     })
+}
+
+/// Mount a filesystem, or return `None` if something else unmounted it right away.
+fn start_session(filesystem: TartarFS, target: &Path) -> io::Result<Option<Session<TartarFS>>> {
+    let config = filesystem.mount_config();
+    match Session::new(filesystem, target, &config) {
+        // `fuser` gives no error number for this, unlike the kernel for a broken mount in the way
+        Err(e) if e.kind() == io::ErrorKind::NotConnected && e.raw_os_error().is_none() => Ok(None),
+        session => session.map(Some),
+    }
 }
 
 fn run_command(command: &[OsString], stop: Sender<Stop>) -> io::Result<Running> {
@@ -191,8 +200,11 @@ fn unmount_and_save<Save>(mut mounted: HashMap<PathBuf, Mounted<Save>>) -> bool
 where
     Save: Fn() -> io::Result<()> + Sync,
 {
-    for mount in mounted.values_mut() {
-        let _ = mount.unmounter.unmount();
+    for unmounter in mounted
+        .values_mut()
+        .filter_map(|mount| mount.unmounter.as_mut())
+    {
+        let _ = unmounter.unmount();
     }
     // the sessions go on for as long as a program has a file open, so don't wait
     save_all(&mounted)
