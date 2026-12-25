@@ -15,6 +15,12 @@ Requirements:
 sudo apt install fuse3 gcc
 ```
 
+Install it from this directory, which adds the program `tartarfs`:
+
+```bash
+cargo install --locked --path .
+```
+
 The tar file can't be compressed. These turn a compressed one into `files.tar` without unpacking the files in it:
 
 ```bash
@@ -29,7 +35,7 @@ Ubuntu 26.04 and later only allow mounting inside your home directory, `/mnt`, `
 Usage:
 
 ```bash
-RUST_LOG=info cargo run $PWD/files.tar $PWD/out
+tartarfs files.tar out
 
 # the tar file will be mounted until the process receives an interrupt signal like Ctrl+C
 
@@ -41,20 +47,22 @@ fusermount3 -u out
 umount out
 ```
 
+To see what it does, run it with `RUST_LOG=info`.
+
 Mounting several tar files:
 
 ```bash
 # mounts them at data/alpha, data/beta and data/gamma
-cargo run -- --into data alpha.tar beta.tar gamma.tar
+tartarfs --into data alpha.tar beta.tar gamma.tar
 
 # mounts them at data/alpha, data/b and /mnt/gamma
-cargo run -- --into data alpha.tar beta.tar=b gamma.tar=/mnt/gamma
+tartarfs --into data alpha.tar beta.tar=b gamma.tar=/mnt/gamma
 
 # mounts only the folder alpha-1.0 from alpha.tar at data/alpha
-cargo run -- --into data alpha.tar/alpha-1.0=alpha
+tartarfs --into data alpha.tar/alpha-1.0=alpha
 
 # mounts what's in the top folder of each tar file, or everything if it doesn't have just one folder
-cargo run -- --into data --skip-root *.tar
+tartarfs --into data --skip-root *.tar
 ```
 
 After `=`, write `$HOME` instead of `~`, which the shell wouldn't replace there.
@@ -71,7 +79,7 @@ Changing files:
 
 ```bash
 # creates the tar file if it doesn't exist
-cargo run -- --write $PWD/files.tar $PWD/out
+tartarfs --write files.tar out
 ```
 
 You can then create, edit, move, link and delete files as in any other directory, also the ones that the tar file
