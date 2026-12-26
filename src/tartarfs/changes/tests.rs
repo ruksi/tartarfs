@@ -1830,6 +1830,33 @@ fn test_older_versions_stay_out_of_sight() -> io::Result<()> {
 }
 
 #[test]
+fn test_erase_older_versions_after_a_kill() -> io::Result<()> {
+    let mut builder = Builder::new(padded_archive()?[..1_536].to_vec());
+    let mut header = Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(5);
+    builder.append_data(&mut header, "original/note.txt", &b"added"[..])?;
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    for content in ["first secret", "second secret", "public"] {
+        write_synced(mounted.mount_path.join("note.txt"), content)?;
+    }
+    let after_kill = fs::read(&mounted.archive_path)?;
+    let mounted = TestSetup::writable(&after_kill)?;
+    let versions = saved_versions(&mounted.archive_path, "note.txt")?;
+    assert_eq!(versions, ["first secret", "second secret", "public"]);
+
+    let mounted = mounted.remount()?;
+
+    mounted.assert_is_file("note.txt", None, Some("public"));
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    assert!(!archive.contains("secret"), "older versions are left");
+    let versions = saved_versions(&mounted.archive_path, "original/note.txt")?;
+    assert_eq!(versions, ["hello", "added"], "another program added these");
+    mounted.extract()?;
+    Ok(())
+}
+
+#[test]
 fn test_what_python_cannot_replace_is_erased_at_once() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = |name: &str| mounted.mount_path.join(name);

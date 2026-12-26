@@ -33,6 +33,7 @@ use entry::BLOCK_SIZE;
 pub use entry::{encode_other_version, is_placeholder, repeat_directory};
 use fuser::{Errno, FileAttr};
 use original::Original;
+pub use postponed::is_postponed;
 use state::{Item, State};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};

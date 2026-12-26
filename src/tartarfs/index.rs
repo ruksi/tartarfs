@@ -1,4 +1,4 @@
-use super::changes::{encode_other_version, is_placeholder, repeat_directory};
+use super::changes::{encode_other_version, is_placeholder, is_postponed, repeat_directory};
 use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
 use super::pax_sparse::{path_of, PaxSparseFile};
 use super::skipping_reader::SkippingReader;
@@ -61,6 +61,7 @@ pub struct Index {
     comments: Vec<Range<u64>>, // entries that are about the whole archive
     half_erased: Vec<Location>,
     placeholders: HashMap<Inode, Location>, // that have an inode as nothing has replaced them yet
+    postponed: HashSet<Inode>,              // whose entries tartarfs was going to erase
     separators: Separators,
     path_start: Option<&'static str>,
     end: u64,
@@ -81,6 +82,7 @@ impl Index {
             comments: Vec::new(),
             half_erased: Vec::new(),
             placeholders: HashMap::new(),
+            postponed: HashSet::new(),
             separators: Separators::default(),
             path_start: None,
             end: 0,
@@ -280,7 +282,7 @@ impl Index {
             if is_link {
                 self.detached.insert(inode);
             }
-            self.take_placeholder(parent, name);
+            self.take_leftover(parent, name);
             self.add_link(parent, name, inode, location);
             return Ok(());
         }
@@ -291,27 +293,35 @@ impl Index {
             item.content = Content::SparseFile { size, pieces };
         }
         if let Content::Directory(_) = item.content {
-            self.take_placeholder(parent, name);
+            self.take_leftover(parent, name);
             let inode = self.directory(parent, name);
             return self.add_directory(inode, item, location, entry, archive_file);
         }
-        self.take_placeholder(parent, name);
+        self.take_leftover(parent, name);
         let inode = self.insert(parent, name, item);
-        if location.content - location.start == BLOCK_SIZE && is_placeholder(entry.header()) {
+        if is_postponed(entry.header()) {
+            self.postponed.insert(inode);
+        } else if location.content - location.start == BLOCK_SIZE && is_placeholder(entry.header())
+        {
             self.placeholders.insert(inode, location.clone());
         }
         self.entries[inode.0 as usize - 1] = Some(location);
         Ok(())
     }
 
-    /// Set aside what tartarfs has written before another version of a file. If it has content,
-    /// that was being erased.
-    fn take_placeholder(&mut self, parent: Inode, name: &OsStr) {
+    /// Set aside what tartarfs has left before another version of a file. If it has content, that was
+    /// being erased or going to be.
+    fn take_leftover(&mut self, parent: Inode, name: &OsStr) {
         let Some(inode) = self.child(parent, name) else {
             return;
         };
         if self.get(inode).is_none_or(|item| item.links > 1) {
             return;
+        }
+        if self.postponed.remove(&inode) {
+            let hidden = self.hidden.remove(&inode).into_iter().flatten();
+            let entry = self.entries[inode.0 as usize - 1].take();
+            self.half_erased.extend(hidden.chain(entry));
         }
         if let Some(placeholder) = self.placeholders.remove(&inode) {
             self.entries[inode.0 as usize - 1] = None;

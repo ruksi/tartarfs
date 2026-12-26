@@ -10,7 +10,7 @@ The [README](README.md) has what you need to know before using TartarFS. These a
   that's most of the file. If the process is killed during that, what wasn't synced can be a mix of the old and the new.
 - When a program syncs a small file with `fsync`, the version that it replaces is erased up to 5 seconds later, so that
   the program doesn't have to wait for that. If the process is killed before, the older versions of up to 100 files stay
-  in the tar file until you change those files again.
+  in the tar file until you mount it with `--write` again.
 - If the process is killed, the tar file can have unused space after its end until the next time you change something.
 
 ## Disk Space

@@ -7,6 +7,7 @@ use super::entry::{
 };
 use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
+use super::postponed::{is_postponed, mark_postponed};
 use super::separators::{Search, Separator};
 use crate::tartarfs::index::{Location, ERASED_LABEL};
 use std::cell::Cell;
@@ -325,6 +326,19 @@ impl ArchiveWriter {
         self.archive_file.write_all_at(block, position)?;
         self.mark_changed();
         Ok(true)
+    }
+
+    /// Have it in the archive that an entry is only waiting to be erased.
+    pub fn mark_postponed(&mut self, entry: &Location) -> io::Result<()> {
+        let position = entry.content - BLOCK_SIZE as u64;
+        let mut header = self.header_at(position)?;
+        if !is_postponed(&header) {
+            mark_postponed(&mut header);
+            self.archive_file
+                .write_all_at(header.as_bytes(), position)?;
+            self.mark_changed();
+        }
+        Ok(())
     }
 
     pub fn has_separators_for(&self, entry: &Location) -> bool {

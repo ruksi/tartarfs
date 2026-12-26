@@ -68,8 +68,9 @@ impl Changes {
                 save_at,
                 || self.measure_disk_space(),
                 || {
-                    if let Err(e) = archive.release_claim() {
-                        debug!("Failed to shorten the archive: {}", e);
+                    let synced = archive.sync_changes();
+                    if let Err(e) = synced.and_then(|()| archive.release_claim()) {
+                        debug!("Failed to tidy up the archive: {}", e);
                     }
                 },
             );
@@ -251,11 +252,18 @@ impl Changes {
             }
         }
         drop(state);
-        let others = match is_urgent {
+        let (postponed, others) = match is_urgent {
             true => self.postpone(others),
-            false => others.into_iter().map(|outdated| outdated.entry).collect(),
+            false => {
+                let others = others.into_iter().map(|outdated| outdated.entry);
+                (Vec::new(), others.collect())
+            }
         };
-        self.discard_in_order(archive, [first, others])
+        self.discard_in_order(archive, [first, others])?;
+        // nobody has to wait for this, as the archive is right without it
+        postponed
+            .iter()
+            .try_for_each(|entry| archive.mark_postponed(entry))
     }
 
     /// Erase entries in steps, as the disk could otherwise get the later ones first.
