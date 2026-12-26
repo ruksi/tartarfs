@@ -1990,6 +1990,31 @@ fn test_remove_small_gaps_from_small_archives() -> io::Result<()> {
 }
 
 #[test]
+fn test_fill_small_gaps_in_large_archives() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
+    // the second one is too large to be moved because of a small gap
+    for (path, size) in [("deleted", 3000), ("large", 10_000_000), ("last", 3000)] {
+        let mut header = Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(size);
+        builder.append_data(&mut header, path, io::repeat(b'x').take(size))?;
+    }
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+    fs::remove_file(mounted.mount_path.join("deleted"))?;
+
+    let expected = describe(&mounted.mount_path)?;
+    let mounted = mounted.remount()?;
+    assert!(describe(&mounted.mount_path)? == expected);
+    assert!(describe(mounted.extract()?.path())? == expected);
+    let mut archive = Archive::new(fs::File::open(&mounted.archive_path)?);
+    let paths = archive.entries()?.map(|entry| Ok(entry?.path()?.into()));
+    let paths: Vec<PathBuf> = paths.collect::<io::Result<_>>()?;
+    assert_eq!(paths, ["last", "large"].map(PathBuf::from));
+    Ok(())
+}
+
+#[test]
 fn test_fill_gaps_before_older_versions_of_directories() -> io::Result<()> {
     let mut builder = Builder::new(Vec::new());
     let secret = "secret".repeat(1000);

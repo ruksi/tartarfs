@@ -19,8 +19,8 @@ The [README](README.md) has what you need to know before using TartarFS. These a
   wrote before that is saved. Changes can take longer when it's nearly full.
 - Erasing something leaves a gap in the tar file, which later changes fill. Gaps take no disk space on most filesystems,
   but copying or uploading the tar file can fill them with zeros.
-- Unmounting removes the gaps when that's quick, like in tar files of up to 4 MB, or when they are at least a quarter
-  of the tar file, which can take a while.
+- Unmounting fills gaps by moving up to 4 MB of the last files in the tar file, which is quick. If at least a quarter
+  of the tar file is gaps, it moves more, which can take a while.
 - A deleted file of over 64 MB stays in the tar file until every program has closed it.
 
 ## Permissions, Times and Special Files

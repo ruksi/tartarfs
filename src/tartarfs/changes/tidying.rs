@@ -27,9 +27,9 @@ struct Moving {
 }
 
 impl Changes {
-    /// Make the archive smaller if a large part of it is gaps, by moving the last entries to them.
-    /// If those are too large, copying them to the end first leaves one gap that has room for all,
-    /// which also gets rid of the last small gaps.
+    /// Make the archive smaller by moving the last entries to gaps, which are only a few unless a large
+    /// part of it is gaps. If those are too large, copying them to the end first leaves one gap that
+    /// has room for all, which also gets rid of the last small gaps.
     pub(super) fn shrink(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
         if self.state().items.is_empty() {
             return Ok(()); // since nothing has changed
@@ -40,6 +40,8 @@ impl Changes {
             if has_large_gaps(archive) {
                 most = most.max((MOST_MOVED - moved) / 2);
             }
+        } else {
+            self.fill_from_end(archive, CHEAP_TO_MOVE)?;
         }
         let last = self.last_with_gaps(archive, most);
         let Some(first) = last.first().map(|moving| moving.entry.start) else {
