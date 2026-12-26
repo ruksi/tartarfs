@@ -114,4 +114,5 @@ While it's mounted with `--write`, other mounts of it are refused, also on other
 the server itself and other computers, or between NFS and SMB. Don't mount it in two such places if one of them has
 `--write`, as changes get lost.
 
-[DETAILS.md](DETAILS.md) has more on saving changes, disk space, permissions and network drives.
+[DETAILS.md](DETAILS.md) has more on saving changes, disk space, permissions, network drives and extracting with
+`cpio` or 7-Zip.

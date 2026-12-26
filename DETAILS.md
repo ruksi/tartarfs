@@ -37,3 +37,10 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - Gaps take disk space on NFS versions before 4.2.
 - NFS is the safer choice. If an SMB server doesn't answer for 3 minutes, programs that are saving something can hang
   for good, which is a bug of Linux (seen with version 6.8).
+
+## Other Programs
+
+- `cpio` and 7-Zip extract the gaps in some tar files as a file called `pax_global_header`, which you can delete. They
+  can also leave out other files or extract them empty, unless you let them overwrite files with `cpio -idu` or
+  `7z x -y`. After unmounting, this only affects tar files that don't list their folders, like one made with
+  `tar cf files.tar *.txt`. While it's mounted, or if the process was killed, it can be any tar file with gaps.
