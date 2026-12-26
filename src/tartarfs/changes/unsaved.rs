@@ -176,7 +176,7 @@ impl Unsaved {
     /// Return whether the content has to be on the disk before the header, as it's longer now.
     pub fn replace_content(
         &self,
-        archive: &ArchiveWriter,
+        archive: &mut ArchiveWriter,
         archive_file: &File,
     ) -> io::Result<bool> {
         let (Some(entry), Some(staged)) = (&self.entry, &self.staged) else {
@@ -191,6 +191,7 @@ impl Unsaved {
             return Ok(false);
         }
 
+        archive.mark_changed();
         write_over(entry, staged, archive_file)?;
         let old_size = old_header.and_then(|header| header.size());
         if old_size != Some(self.size()) {

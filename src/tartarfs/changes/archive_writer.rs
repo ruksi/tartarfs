@@ -42,7 +42,7 @@ pub struct ArchiveWriter {
     comments: Ranges, // that others have written
     blanks: Blanks,
     grown: HashMap<u64, u64>, // where entries end now by where they start
-    has_unsynced_headers: bool,
+    has_unsynced_changes: bool,
     claim: Claim,
     can_have_holes: Cell<bool>, // so that large gaps take hardly any space on the disk
     has_unfinished_entries: bool, // after the end, when it was opened
@@ -88,7 +88,7 @@ impl ArchiveWriter {
             comments: others,
             blanks,
             grown: HashMap::new(),
-            has_unsynced_headers: false,
+            has_unsynced_changes: false,
             can_have_holes: Cell::new(true),
             has_unfinished_entries,
             is_changed: false,
@@ -311,8 +311,7 @@ impl ArchiveWriter {
             }
             self.update_separators(entry, block)?;
             self.archive_file.write_all_at(block, position)?;
-            self.has_unsynced_headers = true;
-            self.is_changed = true;
+            self.mark_changed();
         }
         Ok(changed.len() <= 1)
     }
@@ -324,8 +323,7 @@ impl ArchiveWriter {
             return Ok(false);
         };
         self.archive_file.write_all_at(block, position)?;
-        self.has_unsynced_headers = true;
-        self.is_changed = true;
+        self.mark_changed();
         Ok(true)
     }
 
@@ -424,13 +422,20 @@ impl ArchiveWriter {
 
     pub fn sync(&mut self) -> io::Result<()> {
         self.archive_file.sync_data()?;
-        self.has_unsynced_headers = false;
+        self.has_unsynced_changes = false;
         Ok(())
     }
 
-    /// Have the headers on the disk that separators could be versions of.
-    fn sync_headers(&mut self) -> io::Result<()> {
-        match self.has_unsynced_headers {
+    /// Note that a part of an entry has been written over, which the disk may not have yet.
+    pub fn mark_changed(&mut self) {
+        self.has_unsynced_changes = true;
+        self.is_changed = true;
+    }
+
+    /// Have the headers on the disk that separators could be versions of, and everything else that
+    /// was written over.
+    pub fn sync_changes(&mut self) -> io::Result<()> {
+        match self.has_unsynced_changes {
             true => self.sync(),
             false => Ok(()),
         }
@@ -530,7 +535,7 @@ impl ArchiveWriter {
         if ranges.is_empty() {
             return Ok(());
         }
-        self.sync_headers()?;
+        self.sync_changes()?;
         for (start, end) in ranges {
             let content_size = end - start - BLOCK_SIZE as u64;
             let separator = self
@@ -631,7 +636,7 @@ impl ArchiveWriter {
                 .as_ref()
                 .map(|separator| separator.header_of_later);
             if !is_written {
-                self.sync_headers()?;
+                self.sync_changes()?;
             }
             if old_header != new_header {
                 let header = match &separator {
@@ -652,7 +657,7 @@ impl ArchiveWriter {
 
     /// Write over ranges that have labels so that the archive is valid at every step, and none of
     /// the entries that were there can be seen half erased.
-    fn write_blanks(&self, ranges: &Ranges) -> io::Result<Blanks> {
+    fn write_blanks(&mut self, ranges: &Ranges) -> io::Result<Blanks> {
         let mut blanks = Blanks::default();
         let mut first_blocks = Vec::with_capacity(ranges.len());
         for (start, end) in ranges {
@@ -715,12 +720,12 @@ impl ArchiveWriter {
     }
 
     /// Show what has been written, which has to be on the disk before.
-    fn write_first_blocks(&self, first_blocks: Vec<(u64, Vec<u8>)>) -> io::Result<()> {
-        self.archive_file.sync_data()?;
+    fn write_first_blocks(&mut self, first_blocks: Vec<(u64, Vec<u8>)>) -> io::Result<()> {
+        self.sync()?;
         for (start, block) in first_blocks {
             self.archive_file.write_all_at(&block, start)?;
         }
-        self.archive_file.sync_data()
+        self.sync()
     }
 
     /// Leave only empty bytes in a range, which don't take any space if the filesystem has holes.

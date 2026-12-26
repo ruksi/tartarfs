@@ -170,8 +170,8 @@ impl Changes {
                 }
                 Ok(())
             })?;
-        } else if !batch.is_empty() {
-            archive.sync()?;
+        } else {
+            archive.sync_changes()?;
         }
         written.resize_with(batch.len(), Written::default);
         self.discard_older(archive, batch.iter().zip(written))
@@ -306,7 +306,10 @@ impl Changes {
                     ready.extend(waiting.remove(&path));
                 }
             }
-            if !ready.is_empty() {
+            if ready
+                .iter()
+                .any(|position| batch[*position].entry.is_some())
+            {
                 // the disk could otherwise get these before the ones that they wait for
                 archive.sync()?;
             }
