@@ -1,5 +1,6 @@
 use super::archive_writer::ArchiveWriter;
 use super::moves::{Moved, TakenPaths};
+use super::postponed::Outdated;
 use super::state::State;
 use super::unsaved::{Unsaved, Written};
 use super::Changes;
@@ -60,11 +61,11 @@ impl Changes {
         mut archive: ArchiveWriter,
         requests: Receiver<Request>,
     ) -> io::Result<()> {
-        let mut retry_at = None;
+        let mut save_at = None;
         loop {
             let mut round = wait_for_round(
                 &requests,
-                retry_at,
+                save_at,
                 || self.measure_disk_space(),
                 || {
                     if let Err(e) = archive.release_claim() {
@@ -85,6 +86,7 @@ impl Changes {
             }
             // nothing more can be written after an error, so nobody should wait for the rest
             let rest = error.map_or(0, |_| mem::take(&mut state.written));
+            let has_postponed = state.has_postponed();
             drop(state);
             self.backlog.start_saving(rest);
             self.backlog.finish_saving(round.size + rest);
@@ -104,7 +106,11 @@ impl Changes {
                 archive.unlock();
                 return result;
             }
-            retry_at = result.is_err().then(|| Instant::now() + SAVE_DELAY);
+            let later = Instant::now() + SAVE_DELAY;
+            save_at = match result {
+                Ok(()) => has_postponed.then(|| save_at.unwrap_or(later)),
+                Err(_) => Some(later),
+            };
         }
     }
 
@@ -137,8 +143,8 @@ impl Changes {
         self.discard_in_order(archive, [batch.uncovered, batch.deleted])?;
         let mut taken = TakenPaths::new(&batch.moved, &self.archive_file)?;
         self.replace_headers(archive, &mut batch.items, &mut taken)?;
-        let others = self.fill_gaps(archive, batch.items, &taken)?;
-        self.append(archive, &others)
+        let others = self.fill_gaps(archive, batch.items, &taken, round.is_urgent())?;
+        self.append(archive, &others, round.is_urgent())
     }
 
     /// Save the original files that have something else over them, before it can be deleted.
@@ -157,11 +163,16 @@ impl Changes {
         let uncovered = mem::take(&mut state.uncovered);
         drop(state);
         archive.discard(uncovered)?;
-        self.append(archive, &batch)
+        self.append(archive, &batch, false)
     }
 
     /// Save what new headers weren't enough for.
-    fn append(&self, archive: &mut ArchiveWriter, batch: &[Unsaved]) -> io::Result<()> {
+    fn append(
+        &self,
+        archive: &mut ArchiveWriter,
+        batch: &[Unsaved],
+        is_urgent: bool,
+    ) -> io::Result<()> {
         let mut written = Vec::with_capacity(batch.len());
         if batch.iter().any(Unsaved::needs_new_entries) {
             archive.append(|writer| {
@@ -174,7 +185,7 @@ impl Changes {
             archive.sync_changes()?;
         }
         written.resize_with(batch.len(), Written::default);
-        self.discard_older(archive, batch.iter().zip(written))
+        self.discard_older(archive, batch.iter().zip(written), is_urgent)
     }
 
     /// Save the items that fit between others, and return the rest.
@@ -183,6 +194,7 @@ impl Changes {
         archive: &mut ArchiveWriter,
         batch: Vec<Unsaved>,
         taken: &TakenPaths,
+        is_urgent: bool,
     ) -> io::Result<Vec<Unsaved>> {
         let mut gaps = archive.gaps();
         if gaps.is_empty() {
@@ -207,7 +219,7 @@ impl Changes {
             Ok(())
         })?;
         let saved = placed.iter().map(|(_, unsaved)| unsaved).zip(written);
-        self.discard_older(archive, saved)?;
+        self.discard_older(archive, saved, is_urgent)?;
         Ok(others)
     }
 
@@ -216,22 +228,33 @@ impl Changes {
         &self,
         archive: &mut ArchiveWriter,
         saved: impl Iterator<Item = (&'a Unsaved, Written)>,
+        is_urgent: bool,
     ) -> io::Result<()> {
         let mut state = self.state_mut();
         let mut first = Vec::new();
         let mut others = Vec::new();
         for (unsaved, written) in saved {
             let erased_first = unsaved.erased_first(&written);
+            let newest = written.content.as_ref().or(unsaved.entry.as_ref());
+            let newest_start = newest.map_or(0, |entry| entry.start);
             let outdated = state.mark_saved(unsaved, written).into_iter();
             state.count_space(unsaved.inode);
             for entry in outdated {
                 match erased_first.contains(&entry.start) {
                     true => first.push(entry),
-                    false => others.push(entry),
+                    false => others.push(Outdated {
+                        entry,
+                        newest_start,
+                        saved: unsaved,
+                    }),
                 }
             }
         }
         drop(state);
+        let others = match is_urgent {
+            true => self.postpone(others),
+            false => others.into_iter().map(|outdated| outdated.entry).collect(),
+        };
         self.discard_in_order(archive, [first, others])
     }
 
@@ -327,7 +350,10 @@ impl Changes {
         }
         state.requested = None;
         round.size = mem::take(&mut state.written);
-        let uncovered = mem::take(&mut state.uncovered);
+        let mut uncovered = mem::take(&mut state.uncovered);
+        if !round.is_urgent() {
+            uncovered.extend(state.take_postponed());
+        }
         let deleted = mem::take(&mut state.deleted);
         let unsaved: Vec<_> = state.unsaved.iter().copied().collect();
         let items = unsaved.into_iter().filter_map(|inode| {
@@ -425,7 +451,7 @@ impl State {
         for (name, link) in item.names.iter_mut().skip(1).zip(&mut links) {
             name.link = link.take().or(name.link.take());
         }
-        if has_new_entry {
+        if has_new_entry && !self.postponed.contains(&saved.inode) {
             older.append(&mut item.hidden);
         }
         older.append(&mut item.replaced);
@@ -456,6 +482,11 @@ fn error_number(error: &io::Error) -> Errno {
 impl Round {
     fn includes_everything(&self) -> bool {
         self.is_last || self.waiting.iter().any(|(inode, _)| inode.is_none())
+    }
+
+    /// Whether somebody waits for a file, and not for more space.
+    fn is_urgent(&self) -> bool {
+        !self.waiting.is_empty() && !self.includes_everything()
     }
 
     fn includes_open_file(&self, inode: Inode) -> bool {

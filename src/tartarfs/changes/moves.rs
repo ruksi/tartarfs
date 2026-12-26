@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use tar::Archive;
+use tar::{Archive, Header};
 
 /// The paths where the archive has items that have moved away or been deleted since. An item that
 /// takes over one of them could end up hidden by the old entry.
@@ -55,7 +55,7 @@ impl TakenPaths {
             let newest = item.entry.iter().map(|entry| (entry, true));
             let replaced = item.replaced.iter().map(|entry| (entry, false));
             for (entry, is_newest) in newest.chain(replaced) {
-                let path = read_path(archive_file, entry)?;
+                let (path, _) = read_path_and_header(archive_file, entry)?;
                 if is_newest {
                     paths.insert(item.inode, path.clone());
                 }
@@ -105,11 +105,18 @@ impl TakenPaths {
     }
 }
 
-fn read_path(archive_file: &File, entry: &Location) -> io::Result<PathBuf> {
+pub fn read_path_and_header(
+    archive_file: &File,
+    entry: &Location,
+) -> io::Result<(PathBuf, Header)> {
     let reader = SkippingReader::starting_at(archive_file, entry.start);
     let mut archive = Archive::new(reader);
     match archive.entries()?.next() {
-        Some(entry) => Ok(path_inside_archive(&path_of(&mut entry?)?)),
+        Some(entry) => {
+            let mut entry = entry?;
+            let path = path_inside_archive(&path_of(&mut entry)?);
+            Ok((path, entry.header().clone()))
+        }
         None => Err(io::ErrorKind::InvalidData.into()),
     }
 }

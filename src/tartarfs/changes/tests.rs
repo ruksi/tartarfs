@@ -51,6 +51,25 @@ fn saved_versions(archive_path: &Path, path: &str) -> io::Result<Vec<String>> {
     Ok(versions)
 }
 
+/// The content of an archive, with empty bytes in place of older versions that can still be there.
+fn read_newest(archive_path: &Path) -> io::Result<String> {
+    let mut content = fs::read(archive_path)?;
+    let mut newest = HashMap::new();
+    let mut older = Vec::new();
+    let mut start = 0;
+    for entry in Archive::new(&content[..]).entries()? {
+        let entry = entry?;
+        let end = (entry.raw_file_position() + entry.size()).next_multiple_of(512);
+        if !entry.header().entry_type().is_pax_global_extensions() {
+            let path = entry.path()?.into_owned();
+            older.extend(newest.insert(path, start as usize..end as usize));
+        }
+        start = end;
+    }
+    older.into_iter().for_each(|range| content[range].fill(0));
+    Ok(String::from_utf8_lossy(&content).into_owned())
+}
+
 /// Where an archive has the content of each entry.
 fn content_positions(archive_path: &Path) -> io::Result<Vec<u64>> {
     let mut archive = Archive::new(fs::File::open(archive_path)?);
@@ -798,7 +817,7 @@ fn test_change_files_with_extended_attributes() -> io::Result<()> {
         sync_files(&mounted.mount_path)?;
         fs::File::open(&mounted.mount_path)?.sync_all()?;
         mounted.extract()?;
-        Ok(String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned())
+        read_newest(&mounted.archive_path)
     };
     let assert_has = |archive: &str, expected: &[(&str, usize)], step: &str| {
         for (record, count) in expected {
@@ -1743,7 +1762,7 @@ fn test_reuse_the_space_of_older_versions() -> io::Result<()> {
 
     let mut largest = 0;
     for round in 100..150 {
-        let content = round.to_string().repeat(1000 + round * 10);
+        let content = round.to_string().repeat(50_000 + round * 100);
         write_synced(path("edited"), &content)?;
         write_synced(path("linked"), &content)?;
         write_synced(path("temporary"), &content)?;
@@ -1752,13 +1771,82 @@ fn test_reuse_the_space_of_older_versions() -> io::Result<()> {
         largest = largest.max(end_of_entries(&mounted.archive_path)?);
     }
 
-    // everything that was written is more than a million bytes
-    assert!(largest < 300_000, "the archive grew to {largest} bytes");
+    // everything that was written is more than 25 MB
+    assert!(largest < 10_000_000, "the archive grew to {largest} bytes");
     assert_eq!(io::read_to_string(first_version)?, "replaced".repeat(1000));
     let expected = describe(&mounted.mount_path)?;
     let mounted = mounted.remount()?;
     assert_eq!(describe(&mounted.mount_path)?, expected);
     assert_eq!(describe(mounted.extract()?.path())?, expected);
+    Ok(())
+}
+
+#[test]
+fn test_older_versions_stay_out_of_sight() -> io::Result<()> {
+    let long_name = "long".repeat(50);
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    let names = ["renamed", "deleted", "replaced", "linked", "moved/file"];
+    fs::create_dir(path("moved"))?;
+    for version in ["first", "second", "third"] {
+        for name in names {
+            write_synced(path("temporary"), &format!("{version} {name}"))?;
+            fs::rename(path("temporary"), path(name))?;
+        }
+    }
+    let steps: [(&str, &dyn Fn() -> io::Result<()>); 7] = [
+        ("saving", &|| Ok(())),
+        ("renaming", &|| {
+            fs::rename(path("renamed"), path("new name"))
+        }),
+        ("deleting", &|| fs::remove_file(path("deleted"))),
+        ("replacing", &|| {
+            fs::rename(path("new name"), path("replaced"))
+        }),
+        ("needing a longer header", &|| {
+            fs::rename(path("replaced"), path(&long_name))
+        }),
+        ("moving a link", &|| {
+            fs::hard_link(path("linked"), path("link"))?;
+            fs::remove_file(path("linked"))
+        }),
+        ("moving a directory", &|| {
+            fs::rename(path("moved"), path("other"))
+        }),
+    ];
+
+    for (step, change) in steps {
+        change()?;
+        fs::File::open(&mounted.mount_path)?.sync_all()?;
+        let extracted = describe(mounted.extract()?.path())?;
+        assert_eq!(extracted, describe(&mounted.mount_path)?, "after {step}");
+    }
+
+    let mounted = mounted.remount()?;
+    let archive = String::from_utf8_lossy(&fs::read(&mounted.archive_path)?).into_owned();
+    assert!(!archive.contains("first"), "older versions are left");
+    assert!(!archive.contains("second"), "older versions are left");
+    Ok(())
+}
+
+#[test]
+fn test_what_python_cannot_replace_is_erased_at_once() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    symlink("original/note.txt", path("link"))?;
+    write_synced(path("read-only"), "old")?;
+    fs::set_permissions(path("read-only"), fs::Permissions::from_mode(0o444))?;
+    for name in ["link", "read-only"] {
+        write_synced(path("temporary"), "new")?;
+        fs::rename(path("temporary"), path(name))?;
+    }
+    fs::File::open(&mounted.mount_path)?.sync_all()?;
+
+    for entry in Archive::new(fs::File::open(&mounted.archive_path)?).entries()? {
+        let header = entry?.header().clone();
+        assert_ne!(header.entry_type(), EntryType::Symlink);
+        assert_ne!(header.mode()? & 0o200, 0);
+    }
     Ok(())
 }
 

@@ -25,11 +25,12 @@ pub struct State {
     pub last_listing: u64,
     pub unsaved: BTreeSet<Inode>,
     pub disk_space: Arc<DiskSpace>,
-    pub archive_end: Option<u64>, // unless something is being saved
-    pub moved: HashSet<Inode>,    // the archive has them at a path that others can take
-    pub detached: HashSet<Inode>, // the archive has something else over their older entries
-    pub deleted: Vec<Location>,   // entries that the archive still has
-    pub uncovered: Vec<Location>, // older ones that would show without the deleted ones
+    pub archive_end: Option<u64>,  // unless something is being saved
+    pub moved: HashSet<Inode>,     // the archive has them at a path that others can take
+    pub detached: HashSet<Inode>,  // the archive has something else over their older entries
+    pub deleted: Vec<Location>,    // entries that the archive still has
+    pub uncovered: Vec<Location>,  // older ones that would show without the deleted ones
+    pub postponed: HashSet<Inode>, // files with older versions that only wait to be erased
     pub requested: Option<Urgency>,
     pub written: u64, // since saving was last started, in bytes
     pub save_error: Option<Errno>,
@@ -293,6 +294,7 @@ impl State {
         new_inode: Inode,
     ) {
         self.set_apart(inode, copy);
+        let older = self.take_postponed_of(inode);
         self.remove_name(parent, name, inode);
         let is_open = self.open_files.contains_key(&inode);
         if let Some(old) = self
@@ -300,6 +302,7 @@ impl State {
             .filter(|old| old.is_deleted() && !(is_open && old.needs_archive()))
         {
             let mut entries = mem::take(&mut old.replaced);
+            entries.extend(older);
             entries.extend(old.entry.take());
             if let Some(new) = self.item_mut(new_inode) {
                 new.replaced.append(&mut entries);
@@ -307,6 +310,8 @@ impl State {
             if self.detached.remove(&inode) {
                 self.detached.insert(new_inode);
             }
+        } else {
+            self.uncovered.extend(older);
         }
         self.forget_if_deleted(inode);
     }

@@ -257,6 +257,10 @@ impl Unsaved {
         Ok(is_replaced)
     }
 
+    pub fn has_one_name(&self) -> bool {
+        self.links.is_empty()
+    }
+
     pub fn needs_new_entries(&self) -> bool {
         self.needs_new_entry || self.links.iter().any(|link| link.entry.is_none())
     }

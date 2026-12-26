@@ -8,6 +8,9 @@ The [README](README.md) has what you need to know before using TartarFS. These a
   killed. Several tar files that are mounted together share those 512 MB.
 - Files of up to 1 MB are saved whole when you edit them. Of larger files, only the parts that change are saved, unless
   that's most of the file. If the process is killed during that, what wasn't synced can be a mix of the old and the new.
+- When a program syncs a small file with `fsync`, the version that it replaces is erased up to 5 seconds later, so that
+  the program doesn't have to wait for that. If the process is killed before, the older versions of up to 100 files stay
+  in the tar file until you change those files again.
 - If the process is killed, the tar file can have unused space after its end until the next time you change something.
 
 ## Disk Space
@@ -41,6 +44,6 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 ## Other Programs
 
 - `cpio` and 7-Zip extract the gaps in some tar files as a file called `pax_global_header`, which you can delete. They
-  can also leave out other files or extract them empty, unless you let them overwrite files with `cpio -idu` or
-  `7z x -y`. After unmounting, this only affects tar files that don't list their folders, like one made with
-  `tar cf files.tar *.txt`. While it's mounted, or if the process was killed, it can be any tar file with gaps.
+  can also leave out other files, or extract them empty or with older content, unless you let them overwrite files with
+  `cpio -idu` or `7z x -y`. After unmounting, this only affects tar files that don't list their folders, like one made
+  with `tar cf files.tar *.txt`. While it's mounted, or if the process was killed, it can be any tar file.

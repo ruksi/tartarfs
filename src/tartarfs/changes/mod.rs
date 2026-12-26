@@ -12,6 +12,7 @@ mod gaps;
 mod listing;
 mod moves;
 mod original;
+mod postponed;
 mod records;
 mod separators;
 mod state;
@@ -102,6 +103,7 @@ impl Changes {
                 detached: HashSet::new(),
                 deleted: index.half_erased().to_vec(),
                 uncovered: Vec::new(),
+                postponed: HashSet::new(),
                 requested: None,
                 written: 0,
                 save_error: None,
