@@ -257,6 +257,10 @@ impl Unsaved {
         Ok(is_replaced)
     }
 
+    pub fn is_small(&self) -> bool {
+        self.size() <= MEMORY_LIMIT
+    }
+
     pub fn has_one_name(&self) -> bool {
         self.links.is_empty()
     }

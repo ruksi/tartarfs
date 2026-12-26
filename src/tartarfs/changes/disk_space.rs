@@ -85,6 +85,12 @@ impl DiskSpace {
         })
     }
 
+    /// Whether there's more space than what is needed.
+    pub fn has_spare(&self, size: u64) -> bool {
+        let known = self.known.lock().expect(NOT_POISONED);
+        known.free.saturating_sub(known.needed) >= size
+    }
+
     /// Take a gap for a change instead, if it could fit in one.
     fn try_gap(&self, size: u64) -> Option<Reserved<'_>> {
         let largest_gap = self.known.lock().expect(NOT_POISONED).largest_gap;

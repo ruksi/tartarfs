@@ -2,6 +2,7 @@ use super::archive_writer::ArchiveWriter;
 use super::moves::{Moved, TakenPaths};
 use super::postponed::Outdated;
 use super::state::State;
+use super::tidying::CHEAP_TO_MOVE;
 use super::unsaved::{Unsaved, Written};
 use super::Changes;
 use crate::inode::Inode;
@@ -201,9 +202,17 @@ impl Changes {
         if gaps.is_empty() {
             return Ok(batch);
         }
+        // writing to a gap takes longer than to the end, and unmounting fills this much quickly
+        let can_leave_gaps = is_urgent
+            && gaps.size() < CHEAP_TO_MOVE
+            && self.disk_space.has_spare(2 * CHEAP_TO_MOVE);
         let mut placed = Vec::new();
         let mut others = Vec::new();
         for unsaved in batch {
+            if can_leave_gaps && unsaved.is_small() {
+                others.push(unsaved);
+                continue;
+            }
             match unsaved.take_gap(&mut gaps, taken, &self.archive_file)? {
                 Some(place) => placed.push((place, unsaved)),
                 None => others.push(unsaved),
