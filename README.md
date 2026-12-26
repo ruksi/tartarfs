@@ -105,35 +105,13 @@ already had. Changes are saved to the tar file as you go.
 - After unmounting, wait for the process to exit, as it saves the last changes before that. It says so if that takes
   longer than a second.
 - If the process is killed, you can lose changes from the last few seconds and changes to files that were still open.
-  If the disk can't keep up, that can be up to 512 MB of changes, which also take up memory until they are saved. Several
-  tar files that are mounted together share those 512 MB. The tar files stay readable, and everything that a program has
-  synced with `fsync` is there. They can have unused space after their end until the next time you change something.
-- When only about 4 MB are left on the disk, programs get an error, as in any other directory on a full disk. What they
-  wrote before that is saved. Changes can take longer when it's nearly full.
+  The tar files stay readable, and everything that a program has synced with `fsync` is there.
 - If another program fills the disk, or you reach a quota, the changes from the last few seconds can wait in memory.
   Free some space before unmounting to save them. Otherwise they are lost, and the process says so and exits with 1.
-- Files of up to 1 MB are saved whole when you edit them. Of larger files, only the parts that change are saved, unless
-  that's most of the file. If the process is killed during that, what wasn't synced can be a mix of the old and the new.
-- Erasing something leaves a gap in the tar file, which later changes fill. Gaps take no disk space on most filesystems,
-  but copying or uploading the tar file can fill them with zeros.
-- Unmounting removes the gaps when that's quick, like in tar files of up to 4 MB, or when they are at least a quarter
-  of the tar file, which can take a while.
-- A deleted file of over 64 MB stays in the tar file until every program has closed it.
-- Extended attributes in the tar file, like ACLs, are kept, but you can't see or change them in the directory.
-- Times stay exact when you mount the tar file again, except those of pipes and devices. Other programs that read or
-  extract the tar file only see whole seconds of what you add or change.
-- Permissions apply as if you owned everything, like after extracting the tar file, so you can also change the
-  permissions of files that belong to somebody else. Without `--write`, you can read everything.
-- If you remove the permission to enter a folder, programs can still open what was already used in it until you unmount.
-- You can add pipes but not sockets, which tar files can't have. Adding devices needs root, as in any other directory.
-- Devices can't be opened in the directory, not even by root. They work once you extract them from the tar file.
 
-The tar file can be on a network drive (NFS or SMB), which is usually a lot faster than having many small files there:
+The tar file can be on a network drive (NFS or SMB), which is usually a lot faster than having many small files there.
+While it's mounted with `--write`, other mounts of it are refused, also on other computers. That doesn't work between
+the server itself and other computers, or between NFS and SMB. Don't mount it in two such places if one of them has
+`--write`, as changes get lost.
 
-- While it's mounted with `--write`, other mounts of it are refused, also on other computers. That doesn't work between
-  the server itself and other computers, or between NFS and SMB. Don't mount it in two such places if one of them has
-  `--write`, as changes get lost.
-- On SMB, other computers can't read or copy the tar file while it's mounted with `--write`.
-- Gaps take disk space on NFS versions before 4.2.
-- NFS is the safer choice. If an SMB server doesn't answer for 3 minutes, programs that are saving something can hang
-  for good, which is a bug of Linux (seen with version 6.8).
+[DETAILS.md](DETAILS.md) has more on saving changes, disk space, permissions and network drives.
