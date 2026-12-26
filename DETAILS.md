@@ -11,6 +11,8 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - When a program syncs a small file with `fsync`, the version that it replaces is erased up to 5 seconds later, so that
   the program doesn't have to wait for that. If the process is killed before, the older versions of up to 100 files stay
   in the tar file until you mount it with `--write` again.
+- Unmount before you copy or upload the tar file. A copy can be incomplete if changes are being saved meanwhile, which
+  can start up to 5 seconds after the last change.
 - If the process is killed, the tar file can have unused space after its end until the next time you change something.
 
 ## Disk Space
