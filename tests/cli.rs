@@ -544,6 +544,11 @@ fn test_syncs_what_a_disk_failed_to_write_before() -> io::Result<()> {
     sync_to_failing_disk(|mount| {
         let shortened = File::options().write(true).open(mount.join("other.txt"))?;
         shortened.set_len(3)
+    })?;
+    sync_to_failing_disk(|mount| {
+        let edited = File::options().write(true).open(mount.join("other.txt"))?;
+        edited.write_all_at(b"O", 0)?;
+        fs::write(mount.join("new.txt"), [b'x'; 5_000])
     })
 }
 

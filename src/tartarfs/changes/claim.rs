@@ -29,9 +29,11 @@ impl Claim {
         }
         // as nothing tells how much more an entry has, this doubles
         let spare = SPARE.max(end - start);
-        // there can be a limit on the size of files or space for only what's needed
-        self.claim_until(archive_file, end + spare)
-            .or_else(|_| self.claim_until(archive_file, end))
+        match self.claim_until(archive_file, end + spare) {
+            // there can be a limit on the size of files or space for only what's needed
+            Err(_) if !archive_file.has_failed() => self.claim_until(archive_file, end),
+            result => result,
+        }
     }
 
     fn claim_until(&mut self, archive_file: &ArchiveFile, end: u64) -> io::Result<()> {
