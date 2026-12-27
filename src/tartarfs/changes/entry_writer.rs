@@ -1,3 +1,4 @@
+use super::archive_file::ArchiveFile;
 use super::claim::Claim;
 use super::entry::BLOCK_SIZE;
 use std::fs::File;
@@ -9,7 +10,7 @@ const BUFFER_SIZE: usize = 1024 * 1024;
 
 /// Writes everything except the first block, which is left for last.
 pub struct EntryWriter<'a> {
-    archive_file: &'a File,
+    archive_file: &'a ArchiveFile,
     claim: Option<&'a mut Claim>, // for what comes after the end
     start: u64,
     first_block: Vec<u8>,
@@ -18,7 +19,7 @@ pub struct EntryWriter<'a> {
 }
 
 impl<'a> EntryWriter<'a> {
-    pub fn new(archive_file: &'a File, position: u64) -> Self {
+    pub fn new(archive_file: &'a ArchiveFile, position: u64) -> Self {
         EntryWriter {
             archive_file,
             claim: None,
@@ -30,7 +31,7 @@ impl<'a> EntryWriter<'a> {
     }
 
     /// Write after the end of the archive, so that it shows if that's never finished.
-    pub fn after_end(archive_file: &'a File, end: u64, claim: &'a mut Claim) -> Self {
+    pub fn after_end(archive_file: &'a ArchiveFile, end: u64, claim: &'a mut Claim) -> Self {
         EntryWriter {
             claim: Some(claim),
             ..Self::new(archive_file, end)
@@ -88,12 +89,12 @@ impl EntryWriter<'_> {
         }
         if self.buffer.len() >= BUFFER_SIZE && has_content(second_block) {
             // another archive would have two empty blocks before it, so this is enough for any size
-            self.archive_file.write_all_at(second_block, buffer_start)?;
-            self.archive_file.sync_data()?;
+            self.archive_file.write(second_block, buffer_start)?;
+            self.archive_file.sync()?;
             self.claim = None;
             return Ok(());
         }
-        claim.extend(self.start, self.position)
+        claim.extend(self.archive_file, self.start, self.position)
     }
 
     /// Fill the last block, as every entry starts at a new one.
@@ -122,7 +123,7 @@ impl Write for EntryWriter<'_> {
     fn flush(&mut self) -> io::Result<()> {
         let start = self.position - self.buffer.len() as u64;
         self.claim_space(start)?;
-        self.archive_file.write_all_at(&self.buffer, start)?;
+        self.archive_file.write(&self.buffer, start)?;
         self.buffer.clear();
         Ok(())
     }

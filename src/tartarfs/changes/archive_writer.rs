@@ -1,3 +1,4 @@
+use super::archive_file::ArchiveFile;
 use super::blanks::{
     divide, has_room_for_comment, is_inside, join_adjacent, start_of_last, Blanks, Later, Ranges,
 };
@@ -10,13 +11,11 @@ use super::gaps::Gaps;
 use super::postponed::{is_postponed, mark_postponed};
 use super::separators::{Search, Separator};
 use crate::tartarfs::index::{Location, ERASED_LABEL};
-use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Write};
 use std::mem;
 use std::ops::Range;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -36,7 +35,7 @@ const MOST_CHANGED_TOGETHER: usize = 16;
 
 /// Writes to an archive so that it stays valid even if the computer stops halfway.
 pub struct ArchiveWriter {
-    archive_file: Arc<File>,
+    archive_file: ArchiveFile,
     end: u64,
     outdated: Ranges, // entries that nothing needs, but that are still there
     outdated_links: Ranges,
@@ -45,7 +44,6 @@ pub struct ArchiveWriter {
     grown: HashMap<u64, u64>, // where entries end now by where they start
     has_unsynced_changes: bool,
     claim: Claim,
-    can_have_holes: Cell<bool>, // so that large gaps take hardly any space on the disk
     has_unfinished_entries: bool, // after the end, when it was opened
     is_changed: bool,
 }
@@ -81,8 +79,8 @@ impl ArchiveWriter {
         blanks.replace(&outdated, Blanks::default());
         let is_new = archive_file.metadata()?.len() == 0;
         let mut archive = ArchiveWriter {
-            claim: Claim::new(Arc::clone(&archive_file)),
-            archive_file,
+            claim: Claim::default(),
+            archive_file: ArchiveFile::new(archive_file),
             end,
             outdated,
             outdated_links: Ranges::new(),
@@ -90,7 +88,6 @@ impl ArchiveWriter {
             blanks,
             grown: HashMap::new(),
             has_unsynced_changes: false,
-            can_have_holes: Cell::new(true),
             has_unfinished_entries,
             is_changed: false,
         };
@@ -123,11 +120,12 @@ impl ArchiveWriter {
         writer.write_all(&END_MARKER)?;
         writer.flush()?;
         let first_block = writer.first_block().to_vec();
-        self.claim.cut_unclaimed(end + END_MARKER.len() as u64)?;
-        self.archive_file.sync_data()?;
+        self.claim
+            .cut_unclaimed(&self.archive_file, end + END_MARKER.len() as u64)?;
+        self.archive_file.sync()?;
 
         // until this block is written, the archive ends at the empty block that it replaces
-        self.archive_file.write_all_at(&first_block, self.end)?;
+        self.archive_file.write(&first_block, self.end)?;
         self.sync()?;
         self.end = end;
         self.is_changed = true;
@@ -144,7 +142,8 @@ impl ArchiveWriter {
 
     /// Have nothing after the end marker until something is added again.
     pub fn release_claim(&mut self) -> io::Result<()> {
-        self.claim.release(self.end + END_MARKER.len() as u64)
+        self.claim
+            .release(&self.archive_file, self.end + END_MARKER.len() as u64)
     }
 
     pub fn end(&self) -> u64 {
@@ -163,7 +162,8 @@ impl ArchiveWriter {
     /// The size of the largest gap that an entry can fill on a full disk.
     pub fn largest_gap_on_disk(&self) -> u64 {
         let gaps = self.gaps_in_order().into_iter();
-        let on_disk = gaps.filter(|gap| !self.can_have_holes.get() || !has_whole_page(gap));
+        let on_disk =
+            gaps.filter(|gap| !self.archive_file.can_have_holes() || !has_whole_page(gap));
         on_disk.map(|gap| gap.end - gap.start).max().unwrap_or(0)
     }
 
@@ -215,6 +215,11 @@ impl ArchiveWriter {
         Ok(())
     }
 
+    /// Write over a part of the content of an entry.
+    pub fn write_content(&self, data: &[u8], position: u64) -> io::Result<()> {
+        self.archive_file.write(data, position)
+    }
+
     /// Whether an entry can be longer without moving anything.
     pub fn has_space_after(&self, entry: &Location, new_end: u64) -> bool {
         entry.end == self.end || self.blanks.end_of_parts(entry.end, new_end) >= new_end
@@ -233,6 +238,7 @@ impl ArchiveWriter {
     ) -> io::Result<()> {
         let mut old_header = vec![0; header.len()];
         self.archive_file
+            .as_file()
             .read_exact_at(&mut old_header, entry.start)?;
         let is_last = entry.end == self.end;
         let result = self.try_grow(entry, new_end, header, write_rest);
@@ -284,7 +290,7 @@ impl ArchiveWriter {
         self.cover_rest(new_end..space_end, &mut rest)?;
         if is_last {
             self.claim
-                .cut_unclaimed(new_end + END_MARKER.len() as u64)?;
+                .cut_unclaimed(&self.archive_file, new_end + END_MARKER.len() as u64)?;
         }
         self.sync()?;
 
@@ -311,7 +317,7 @@ impl ArchiveWriter {
                 self.free(&[entry.range()])?;
             }
             self.update_separators(entry, block)?;
-            self.archive_file.write_all_at(block, position)?;
+            self.archive_file.write(block, position)?;
             self.mark_changed();
         }
         Ok(changed.len() <= 1)
@@ -323,7 +329,7 @@ impl ArchiveWriter {
         let [(position, block)] = changed[..] else {
             return Ok(false);
         };
-        self.archive_file.write_all_at(block, position)?;
+        self.archive_file.write(block, position)?;
         self.mark_changed();
         Ok(true)
     }
@@ -334,8 +340,7 @@ impl ArchiveWriter {
         let mut header = self.header_at(position)?;
         if !is_postponed(&header) {
             mark_postponed(&mut header);
-            self.archive_file
-                .write_all_at(header.as_bytes(), position)?;
+            self.archive_file.write(header.as_bytes(), position)?;
             self.mark_changed();
         }
         Ok(())
@@ -381,7 +386,7 @@ impl ArchiveWriter {
         for position in self.separators_for(entry) {
             let mut other = self.header_at(position)?;
             update_other_version(&mut other, &header);
-            self.archive_file.write_all_at(other.as_bytes(), position)?;
+            self.archive_file.write(other.as_bytes(), position)?;
         }
         Ok(())
     }
@@ -397,7 +402,9 @@ impl ArchiveWriter {
 
     fn header_at(&self, position: u64) -> io::Result<Header> {
         let mut block = [0; BLOCK_SIZE];
-        self.archive_file.read_exact_at(&mut block, position)?;
+        self.archive_file
+            .as_file()
+            .read_exact_at(&mut block, position)?;
         Ok(header_from(&block))
     }
 
@@ -424,7 +431,9 @@ impl ArchiveWriter {
         blocks: &'a [u8],
     ) -> io::Result<Vec<(u64, &'a [u8])>> {
         let mut old_blocks = vec![0; blocks.len()];
-        self.archive_file.read_exact_at(&mut old_blocks, start)?;
+        self.archive_file
+            .as_file()
+            .read_exact_at(&mut old_blocks, start)?;
         let blocks = old_blocks.chunks(BLOCK_SIZE).zip(blocks.chunks(BLOCK_SIZE));
         let positions = (start..).step_by(BLOCK_SIZE);
         let changed = positions
@@ -435,7 +444,7 @@ impl ArchiveWriter {
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
-        self.archive_file.sync_data()?;
+        self.archive_file.sync()?;
         self.has_unsynced_changes = false;
         Ok(())
     }
@@ -559,14 +568,14 @@ impl ArchiveWriter {
                 Some(separator) => separator.header,
                 None => encode_label(ERASED_LABEL, end - start)?,
             };
-            self.archive_file.write_all_at(&label, *start)?;
+            self.archive_file.write(&label, *start)?;
         }
         self.sync()
     }
 
     fn search<'a>(&'a self, changing: &'a Ranges) -> Search<'a> {
         Search {
-            archive_file: &self.archive_file,
+            archive_file: self.archive_file.as_file(),
             blanks: &self.blanks,
             changing,
         }
@@ -657,7 +666,7 @@ impl ArchiveWriter {
                     Some(separator) => &separator.header,
                     None => &encode_comment(BLOCK_SIZE as u64)?,
                 };
-                self.archive_file.write_all_at(header, start)?;
+                self.archive_file.write(header, start)?;
                 is_written = true;
             }
             add_block(&mut self.blanks, start, separator.as_ref());
@@ -675,7 +684,7 @@ impl ArchiveWriter {
         let mut blanks = Blanks::default();
         let mut first_blocks = Vec::with_capacity(ranges.len());
         for (start, end) in ranges {
-            self.erase(start + BLOCK_SIZE as u64..*end)?;
+            self.archive_file.erase(start + BLOCK_SIZE as u64..*end)?;
             let is_after_comment = self.blanks.has_comment_until(*start)
                 || start_of_last(&self.comments, *start).is_some();
             let is_before_comment =
@@ -707,7 +716,7 @@ impl ArchiveWriter {
                 _ => encode_comment(part.end - part.start)?,
             };
             if has_room_for_comment(&part) {
-                self.archive_file.write_all_at(b"\n", part.end - 1)?;
+                self.archive_file.write(b"\n", part.end - 1)?;
                 blanks.add_comment(part.clone());
             } else {
                 add_block(blanks, part.start, separator.as_ref());
@@ -718,7 +727,7 @@ impl ArchiveWriter {
                 first_block = mem::replace(&mut blocks, others);
                 start += BLOCK_SIZE as u64;
             }
-            self.archive_file.write_all_at(&blocks, start)?;
+            self.archive_file.write(&blocks, start)?;
         }
         Ok(first_block)
     }
@@ -730,51 +739,29 @@ impl ArchiveWriter {
             return Ok(());
         }
         let first_block = self.write_parts(vec![rest.clone()], rest.end, blanks)?;
-        self.archive_file.write_all_at(&first_block, rest.start)
+        self.archive_file.write(&first_block, rest.start)
     }
 
     /// Show what has been written, which has to be on the disk before.
     fn write_first_blocks(&mut self, first_blocks: Vec<(u64, Vec<u8>)>) -> io::Result<()> {
         self.sync()?;
         for (start, block) in first_blocks {
-            self.archive_file.write_all_at(&block, start)?;
+            self.archive_file.write(&block, start)?;
         }
         self.sync()
-    }
-
-    /// Leave only empty bytes in a range, which don't take any space if the filesystem has holes.
-    fn erase(&self, range: Range<u64>) -> io::Result<()> {
-        if range.is_empty() {
-            return Ok(());
-        }
-        let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
-        let size = range.end - range.start;
-        let descriptor = self.archive_file.as_raw_fd();
-        // SAFETY: the file stays open for the call, which uses no memory of the program
-        let result =
-            unsafe { libc::fallocate64(descriptor, mode, range.start as i64, size as i64) };
-        self.can_have_holes.set(result == 0);
-        if result == 0 {
-            return Ok(());
-        }
-        for start in range.clone().step_by(BUFFER_SIZE) {
-            let size = (range.end - start).min(BUFFER_SIZE as u64) as usize;
-            self.archive_file.write_all_at(&vec![0; size], start)?;
-        }
-        Ok(())
     }
 
     /// Let others write to the archive, which would otherwise wait for every copy of the file to
     /// be closed.
     pub fn unlock(self) {
-        let _ = self.archive_file.unlock();
+        self.archive_file.unlock();
     }
 
     /// Leave only the end marker after a position.
     fn cut(&mut self, end: u64) -> io::Result<()> {
-        self.claim.cut(end)?;
+        self.claim.cut(&self.archive_file, end)?;
         self.archive_file.set_len(end + END_MARKER.len() as u64)?;
-        self.archive_file.sync_data()
+        self.archive_file.sync()
     }
 }
 

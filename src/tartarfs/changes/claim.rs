@@ -1,8 +1,8 @@
+use super::archive_file::ArchiveFile;
 use super::entry::{encode_label, BLOCK_SIZE};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
 
 const BUFFER_SIZE: u64 = 1024 * 1024;
 
@@ -12,41 +12,33 @@ const SPARE: u64 = 256 * 1024;
 /// The space after the end of an archive that new entries can be written to, up to a block that
 /// says so. The disk can get the parts of entries in any order, and without that block, there'd be
 /// no telling unfinished ones from another archive that follows the first one.
+#[derive(Default)]
 pub struct Claim {
-    archive_file: Arc<File>,
     position: Option<u64>, // of the block
 }
 
 impl Claim {
-    pub fn new(archive_file: Arc<File>) -> Self {
-        Claim {
-            archive_file,
-            position: None,
-        }
-    }
-
     pub fn is_held(&self) -> bool {
         self.position.is_some()
     }
 
     /// Claim the space from one position to another, and more for what comes next.
-    pub fn extend(&mut self, start: u64, end: u64) -> io::Result<()> {
+    pub fn extend(&mut self, archive_file: &ArchiveFile, start: u64, end: u64) -> io::Result<()> {
         if self.has(end) {
             return Ok(());
         }
         // as nothing tells how much more an entry has, this doubles
         let spare = SPARE.max(end - start);
         // there can be a limit on the size of files or space for only what's needed
-        self.claim_until(end + spare)
-            .or_else(|_| self.claim_until(end))
+        self.claim_until(archive_file, end + spare)
+            .or_else(|_| self.claim_until(archive_file, end))
     }
 
-    fn claim_until(&mut self, end: u64) -> io::Result<()> {
-        let position = end.max(self.archive_file.metadata()?.len());
+    fn claim_until(&mut self, archive_file: &ArchiveFile, end: u64) -> io::Result<()> {
+        let position = end.max(archive_file.as_file().metadata()?.len());
         let position = position.next_multiple_of(BLOCK_SIZE as u64);
-        self.archive_file
-            .write_all_at(&encode_claim(position)?, position)?;
-        self.archive_file.sync_data()?;
+        archive_file.write(&encode_claim(position)?, position)?;
+        archive_file.sync()?;
         self.position = Some(position);
         Ok(())
     }
@@ -56,24 +48,24 @@ impl Claim {
     }
 
     /// Have the file end at a position, unless what comes after it is claimed.
-    pub fn cut_unclaimed(&mut self, end: u64) -> io::Result<()> {
+    pub fn cut_unclaimed(&mut self, archive_file: &ArchiveFile, end: u64) -> io::Result<()> {
         match self.has(end) {
             true => Ok(()),
-            false => self.cut(end),
+            false => self.cut(archive_file, end),
         }
     }
 
     /// Have the file end at a position if it has a claim.
-    pub fn release(&mut self, end: u64) -> io::Result<()> {
+    pub fn release(&mut self, archive_file: &ArchiveFile, end: u64) -> io::Result<()> {
         match self.position {
-            Some(_) => self.cut(end),
+            Some(_) => self.cut(archive_file, end),
             None => Ok(()),
         }
     }
 
-    pub fn cut(&mut self, end: u64) -> io::Result<()> {
+    pub fn cut(&mut self, archive_file: &ArchiveFile, end: u64) -> io::Result<()> {
         self.position = None;
-        self.archive_file.set_len(end)
+        archive_file.set_len(end)
     }
 }
 

@@ -12,7 +12,6 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// An item as it was when saving it started.
@@ -159,7 +158,7 @@ impl Unsaved {
             return Ok(false);
         }
 
-        write_over(entry, staged, archive_file)?;
+        write_over(entry, staged, archive)?;
         archive.grow(entry, new_end, &header, |writer| {
             staged.read_edited(old_size..self.size(), |data, _| writer.write_all(data))?;
             writer.finish_block()
@@ -192,11 +191,11 @@ impl Unsaved {
         }
 
         archive.mark_changed();
-        write_over(entry, staged, archive_file)?;
+        write_over(entry, staged, archive)?;
         let old_size = old_header.and_then(|header| header.size());
         if old_size != Some(self.size()) {
             let end = entry.content + self.size();
-            archive_file.write_all_at(&vec![0; (entry.end - end) as usize], end)?;
+            archive.write_content(&vec![0; (entry.end - end) as usize], end)?;
         }
         Ok(old_size < Some(self.size()))
     }
@@ -478,11 +477,11 @@ pub fn is_mostly_kept(edited: u64, size: u64) -> bool {
 }
 
 /// Write the edited parts to an entry, as far as it goes.
-fn write_over(entry: &Location, staged: &Staged, archive_file: &File) -> io::Result<()> {
+fn write_over(entry: &Location, staged: &Staged, archive: &ArchiveWriter) -> io::Result<()> {
     let parts = staged.edited().split(0..entry.end - entry.content);
     for (part, _) in parts.into_iter().filter(|(_, is_edited)| *is_edited) {
         staged.read_edited(part, |data, start| {
-            archive_file.write_all_at(data, entry.content + start)
+            archive.write_content(data, entry.content + start)
         })?;
     }
     Ok(())

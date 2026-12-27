@@ -1,3 +1,4 @@
+mod archive_file;
 mod archive_writer;
 mod attributes;
 mod backlog;
