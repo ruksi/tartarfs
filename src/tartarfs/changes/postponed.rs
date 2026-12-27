@@ -84,6 +84,21 @@ impl State {
         }
     }
 
+    /// Leave the older versions of something that a new file has replaced for later as well, unless
+    /// the new one wouldn't hide them.
+    pub fn keep_postponed(&mut self, older: Vec<Location>, new_inode: Inode) {
+        let new = self.items.get_mut(&new_inode).filter(|new| {
+            new.names.len() == 1 && matches!(new.attributes.content, Content::File { .. })
+        });
+        match new {
+            Some(new) if !older.is_empty() => {
+                new.hidden.extend(older);
+                self.postponed.insert(new_inode);
+            }
+            _ => self.uncovered.extend(older),
+        }
+    }
+
     pub fn has_postponed(&self) -> bool {
         !self.postponed.is_empty()
     }

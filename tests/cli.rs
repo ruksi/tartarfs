@@ -502,13 +502,17 @@ impl FailingDisk {
     }
 
     /// Mount an archive that is on the disk, with what the disk really has in `disk.tar`.
-    fn mount(&self, failing_sync: u32) -> io::Result<Cli> {
+    fn mount(
+        &self,
+        failing_sync: u32,
+        configure: impl FnOnce(&mut Command) -> &mut Command,
+    ) -> io::Result<Cli> {
         let archive = archive_with_hard_links()?;
         let args = [ARCHIVE, MOUNT, "--write"];
         let archives = [(ARCHIVE, &archive[..]), ("disk.tar", &archive)];
         let cli = Cli::start_command(&args, &[MOUNT], &archives, |command| {
             let library = self.directory.path().join("failing_disk.so");
-            command
+            configure(command)
                 .env("LD_PRELOAD", library)
                 .env("FAILING_SYNC", failing_sync.to_string())
         })?;
@@ -531,7 +535,7 @@ fn sync_everything(directory: &Path) -> io::Result<()> {
 fn sync_to_failing_disk(change: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     let disk = FailingDisk::new()?;
     for failing_sync in 1.. {
-        let mut cli = disk.mount(failing_sync)?;
+        let mut cli = disk.mount(failing_sync, |command| command)?;
 
         change(&cli.mount_paths[0])?;
         let first_sync = sync_everything(&cli.mount_paths[0]);
@@ -573,6 +577,50 @@ fn test_syncs_what_a_disk_failed_to_write_before() -> io::Result<()> {
             .iter()
             .try_for_each(|path| fs::remove_file(mount.join(path)))
     })
+}
+
+#[test]
+fn test_power_cuts_show_no_older_versions() -> io::Result<()> {
+    let disk = FailingDisk::new()?;
+    for failing_sync in 1.. {
+        let mut cli = disk.mount(failing_sync, |c| c.env("KEEPS_LAST_WRITE", ""))?;
+        let path = |name: &str| cli.mount_paths[0].join(name);
+        let has_versions = ["first", "second"].iter().try_for_each(|content| {
+            // with something else after each version, so that they can't be erased all at once
+            ["other.txt", content].iter().try_for_each(|name| {
+                let mut file = File::create(path(name))?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all()
+            })
+        });
+        if has_versions.is_err() {
+            continue;
+        }
+
+        fs::write(path("new.txt"), "third")?;
+        fs::rename(path("new.txt"), path("other.txt"))?;
+        fs::remove_file(path("other.txt"))?;
+        let synced = File::open(&cli.mount_paths[0])?.sync_all();
+        cli.child.kill()?;
+        cli.child.wait()?;
+
+        let mut shown = None;
+        let written = File::open(cli.workspace.path().join("disk.tar"))?;
+        for entry in tar::Archive::new(written).entries()? {
+            let mut entry = entry?;
+            if entry.path()? == Path::new("other.txt") {
+                shown = Some(io::read_to_string(&mut entry)?);
+            }
+        }
+        assert!(
+            shown.is_none() || synced.is_err() && shown.as_deref() == Some("second"),
+            "{shown:?} came back after failure {failing_sync}"
+        );
+        if synced.is_ok() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[test]

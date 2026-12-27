@@ -242,10 +242,12 @@ impl Changes {
         }
 
         state.rename(inode, (parent, name), (new_parent, new_name));
-        if let Some(replaced) = replaced {
-            state.replace(new_parent, new_name, (replaced, copy), inode);
-        }
+        let older = replaced.map(|replaced| {
+            let replaced = (replaced, copy);
+            state.replace(new_parent, new_name, replaced, inode)
+        });
         state.mark_moved(inode, new_parent, new_name);
+        state.keep_postponed(older.unwrap_or_default(), inode);
         state.mark_children_changed(parent);
         state.mark_children_changed(new_parent);
         self.save_soon(&mut state);

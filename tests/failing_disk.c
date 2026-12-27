@@ -1,6 +1,7 @@
 // Stands in for a disk that fails once, when loaded with LD_PRELOAD. What a program writes to
 // files.tar gets to disk.tar when the program waits for that. The wait that FAILING_SYNC counts to
-// fails instead, and what it was for never gets there, although files.tar still has it.
+// fails instead, and what it was for never gets there, although files.tar still has it. With
+// KEEPS_LAST_WRITE, only the last part does, as disks can write in any order.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -67,7 +68,8 @@ int fdatasync(int file) {
   int fails = ++syncs == atoi(getenv("FAILING_SYNC"));
   for (struct write *w = first, *next; w; w = next) {
     next = w->next;
-    if (!fails && w->size && write_to(disk, w->data, w->size, w->start) < 0) return -1;
+    int is_kept = !fails || (!next && getenv("KEEPS_LAST_WRITE"));
+    if (is_kept && w->size && write_to(disk, w->data, w->size, w->start) < 0) return -1;
     free(w->data);
     free(w);
   }

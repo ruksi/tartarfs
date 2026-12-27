@@ -285,16 +285,17 @@ impl State {
     }
 
     /// Take a name from an item that a new one has now. If it's deleted, let the archive have it
-    /// for as long as it doesn't have the new one.
+    /// for as long as it doesn't have the new one. Return the older versions that only wait to be
+    /// erased, and can still do so.
     pub fn replace(
         &mut self,
         parent: Inode,
         name: &OsStr,
         (inode, copy): (Inode, Option<Staged>),
         new_inode: Inode,
-    ) {
+    ) -> Vec<Location> {
         self.set_apart(inode, copy);
-        let older = self.take_postponed_of(inode);
+        let mut older = self.take_postponed_of(inode);
         self.remove_name(parent, name, inode);
         let is_open = self.open_files.contains_key(&inode);
         if let Some(old) = self
@@ -302,7 +303,6 @@ impl State {
             .filter(|old| old.is_deleted() && !(is_open && old.needs_archive()))
         {
             let mut entries = mem::take(&mut old.replaced);
-            entries.extend(older);
             entries.extend(old.entry.take());
             if let Some(new) = self.item_mut(new_inode) {
                 new.replaced.append(&mut entries);
@@ -311,9 +311,10 @@ impl State {
                 self.detached.insert(new_inode);
             }
         } else {
-            self.uncovered.extend(older);
+            self.uncovered.append(&mut older);
         }
         self.forget_if_deleted(inode);
+        older
     }
 
     fn set_apart(&mut self, inode: Inode, copy: Option<Staged>) {
