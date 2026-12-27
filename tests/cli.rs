@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -467,6 +467,84 @@ fn test_fails_when_additions_do_not_fit() -> io::Result<()> {
     let archive_after = fs::read(cli.workspace.path().join(ARCHIVE))?;
     assert!(archive_after == archive, "the archive changed");
     Ok(())
+}
+
+/// Stands in for a disk that fails to write once.
+struct FailingDisk {
+    directory: TempDir,
+}
+
+impl FailingDisk {
+    fn new() -> io::Result<Self> {
+        let directory = TempDir::new()?;
+        let mut compiler = Command::new("cc");
+        let compiler = compiler.args(["-shared", "-fPIC", "tests/failing_disk.c", "-o"]);
+        let library = directory.path().join("failing_disk.so");
+        assert!(compiler.arg(library).status()?.success());
+        Ok(Self { directory })
+    }
+
+    /// Mount an archive that is on the disk, with what the disk really has in `disk.tar`.
+    fn mount(&self, failing_sync: u32) -> io::Result<Cli> {
+        let archive = archive_with_files(&["greeting.txt", "other.txt"], b"hello")?;
+        let args = [ARCHIVE, MOUNT, "--write"];
+        let archives = [(ARCHIVE, &archive[..]), ("disk.tar", &archive)];
+        let cli = Cli::start_command(&args, &[MOUNT], &archives, |command| {
+            let library = self.directory.path().join("failing_disk.so");
+            command
+                .env("LD_PRELOAD", library)
+                .env("FAILING_SYNC", failing_sync.to_string())
+        })?;
+        assert!(cli.wait_for_mount()?);
+        Ok(cli)
+    }
+}
+
+/// Sync every file and then the directory, as that alone leaves out files which are open for
+/// writing, and the kernel tells about closed ones a moment later.
+fn sync_everything(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        File::open(entry?.path())?.sync_all()?;
+    }
+    File::open(directory)?.sync_all()
+}
+
+/// Change an archive on a disk that fails to write once. Whenever that is, the first program to
+/// sync has to get an error, and once syncing works, the disk has to have everything.
+fn sync_to_failing_disk(change: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let disk = FailingDisk::new()?;
+    for failing_sync in 1.. {
+        let mut cli = disk.mount(failing_sync)?;
+
+        change(&cli.mount_paths[0])?;
+        let first_sync = sync_everything(&cli.mount_paths[0]);
+        let is_synced = first_sync.is_ok() || sync_everything(&cli.mount_paths[0]).is_ok();
+        cli.child.kill()?;
+        cli.child.wait()?;
+
+        assert!(is_synced, "nothing is saved after failure {failing_sync}");
+        let read = |name| fs::read(cli.workspace.path().join(name));
+        assert!(
+            read(ARCHIVE)? == read("disk.tar")?,
+            "the disk lacks something after failure {failing_sync}"
+        );
+        match first_sync {
+            Ok(()) if failing_sync > 1 => break,
+            result => assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO)),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_syncs_what_a_disk_failed_to_write_before() -> io::Result<()> {
+    let mode = fs::Permissions::from_mode(0o600);
+    sync_to_failing_disk(|mount| fs::set_permissions(mount.join("greeting.txt"), mode.clone()))?;
+    sync_to_failing_disk(|mount| fs::rename(mount.join("other.txt"), mount.join("moved")))?;
+    sync_to_failing_disk(|mount| {
+        let shortened = File::options().write(true).open(mount.join("other.txt"))?;
+        shortened.set_len(3)
+    })
 }
 
 #[test]

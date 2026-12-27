@@ -132,6 +132,16 @@ impl ArchiveWriter {
         Ok(())
     }
 
+    /// Have the archive on the disk as it should be, if the disk has failed since it last was.
+    pub fn recover(&mut self) -> io::Result<()> {
+        if self.archive_file.has_failed() {
+            // an entry that was longer for a moment needs its old header before the rest is gone
+            self.sync()?;
+            self.cut(self.end)?;
+        }
+        Ok(())
+    }
+
     /// Remove what was left when adding entries stopped halfway, unless nothing else has changed.
     pub fn remove_unfinished_entries(&mut self) -> io::Result<()> {
         match self.has_unfinished_entries && self.is_changed {
@@ -243,13 +253,13 @@ impl ArchiveWriter {
         let is_last = entry.end == self.end;
         let result = self.try_grow(entry, new_end, header, write_rest);
         if result.is_err() {
-            // the archive isn't valid without what comes after the new end
-            self.replace_header(entry, &old_header)?;
-            self.sync()?;
             self.grown.insert(entry.start, entry.end);
             if is_last {
                 self.end = entry.end;
             }
+            // the archive isn't valid without what comes after the new end
+            self.replace_header(entry, &old_header)?;
+            self.sync()?;
             let _ = match is_last {
                 true => self.cut(self.end),
                 false => self.discard(Vec::new()),
@@ -317,7 +327,7 @@ impl ArchiveWriter {
                 self.free(&[entry.range()])?;
             }
             self.update_separators(entry, block)?;
-            self.archive_file.write(block, position)?;
+            self.archive_file.replace(block, position)?;
             self.mark_changed();
         }
         Ok(changed.len() <= 1)
@@ -329,7 +339,7 @@ impl ArchiveWriter {
         let [(position, block)] = changed[..] else {
             return Ok(false);
         };
-        self.archive_file.write(block, position)?;
+        self.archive_file.replace(block, position)?;
         self.mark_changed();
         Ok(true)
     }
@@ -340,7 +350,7 @@ impl ArchiveWriter {
         let mut header = self.header_at(position)?;
         if !is_postponed(&header) {
             mark_postponed(&mut header);
-            self.archive_file.write(header.as_bytes(), position)?;
+            self.archive_file.replace(header.as_bytes(), position)?;
             self.mark_changed();
         }
         Ok(())
@@ -386,7 +396,7 @@ impl ArchiveWriter {
         for position in self.separators_for(entry) {
             let mut other = self.header_at(position)?;
             update_other_version(&mut other, &header);
-            self.archive_file.write(other.as_bytes(), position)?;
+            self.archive_file.replace(other.as_bytes(), position)?;
         }
         Ok(())
     }
@@ -503,14 +513,13 @@ impl ArchiveWriter {
         let separators = separators.filter(|start| *start < end).collect();
         self.replace_separators(separators, &join_adjacent(&changing))?;
 
-        self.cut(end)?;
         self.end = end;
         self.is_changed = true;
         self.outdated.split_off(&end);
         self.outdated_links.split_off(&end);
         self.comments.split_off(&end);
         self.blanks.cut(end);
-        Ok(())
+        self.cut(end)
     }
 
     fn erase_outdated(&mut self) -> io::Result<()> {
@@ -666,7 +675,7 @@ impl ArchiveWriter {
                     Some(separator) => &separator.header,
                     None => &encode_comment(BLOCK_SIZE as u64)?,
                 };
-                self.archive_file.write(header, start)?;
+                self.archive_file.replace(header, start)?;
                 is_written = true;
             }
             add_block(&mut self.blanks, start, separator.as_ref());

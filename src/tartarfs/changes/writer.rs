@@ -126,6 +126,7 @@ impl Changes {
         if let Err(e) = self.shrink(archive) {
             // it has everything already
             warn!("Failed to make the archive smaller: {}", e);
+            archive.recover()?;
         }
         self.move_misplaced(archive)?;
         archive.remove_unfinished_entries()?;
@@ -137,6 +138,7 @@ impl Changes {
     }
 
     fn save_round(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
+        archive.recover()?;
         self.save_detached(archive, round)?;
         let mut batch = self.take_batch(round);
         self.backlog.start_saving(round.size);

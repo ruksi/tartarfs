@@ -192,11 +192,9 @@ impl Unsaved {
 
         archive.mark_changed();
         write_over(entry, staged, archive)?;
+        let end = entry.content + self.size();
+        archive.write_content(&vec![0; (entry.end - end) as usize], end)?;
         let old_size = old_header.and_then(|header| header.size());
-        if old_size != Some(self.size()) {
-            let end = entry.content + self.size();
-            archive.write_content(&vec![0; (entry.end - end) as usize], end)?;
-        }
         Ok(old_size < Some(self.size()))
     }
 
