@@ -469,6 +469,23 @@ fn test_fails_when_additions_do_not_fit() -> io::Result<()> {
     Ok(())
 }
 
+/// Archive a file with two more names and another file after them.
+fn archive_with_hard_links() -> io::Result<Vec<u8>> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(5);
+    builder.append_data(&mut header, "greeting.txt", &b"hello"[..])?;
+    let mut link = header.clone();
+    link.set_entry_type(tar::EntryType::Link);
+    link.set_size(0);
+    for path in ["link.1", "link.2"] {
+        builder.append_link(&mut link, path, "greeting.txt")?;
+    }
+    builder.append_data(&mut header, "other.txt", &b"other"[..])?;
+    builder.into_inner()
+}
+
 /// Stands in for a disk that fails to write once.
 struct FailingDisk {
     directory: TempDir,
@@ -486,7 +503,7 @@ impl FailingDisk {
 
     /// Mount an archive that is on the disk, with what the disk really has in `disk.tar`.
     fn mount(&self, failing_sync: u32) -> io::Result<Cli> {
-        let archive = archive_with_files(&["greeting.txt", "other.txt"], b"hello")?;
+        let archive = archive_with_hard_links()?;
         let args = [ARCHIVE, MOUNT, "--write"];
         let archives = [(ARCHIVE, &archive[..]), ("disk.tar", &archive)];
         let cli = Cli::start_command(&args, &[MOUNT], &archives, |command| {
@@ -549,6 +566,12 @@ fn test_syncs_what_a_disk_failed_to_write_before() -> io::Result<()> {
         let edited = File::options().write(true).open(mount.join("other.txt"))?;
         edited.write_all_at(b"O", 0)?;
         fs::write(mount.join("new.txt"), [b'x'; 5_000])
+    })?;
+    sync_to_failing_disk(|mount| {
+        let paths = ["greeting.txt", "link.1", "link.2"];
+        paths
+            .iter()
+            .try_for_each(|path| fs::remove_file(mount.join(path)))
     })
 }
 

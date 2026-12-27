@@ -37,9 +37,9 @@ const MOST_CHANGED_TOGETHER: usize = 16;
 pub struct ArchiveWriter {
     archive_file: ArchiveFile,
     end: u64,
-    outdated: Ranges, // entries that nothing needs, but that are still there
-    outdated_links: Ranges,
-    comments: Ranges, // that others have written
+    outdated: Ranges,       // entries that nothing needs, but that are still there
+    outdated_links: Ranges, // that nothing hides yet
+    comments: Ranges,       // that others have written
     blanks: Blanks,
     grown: HashMap<u64, u64>, // where entries end now by where they start
     has_unsynced_changes: bool,
@@ -542,7 +542,6 @@ impl ArchiveWriter {
         let blanks = self.write_blanks(&gaps)?;
         self.blanks.replace(&gaps, blanks);
         self.outdated.clear();
-        self.outdated_links.clear();
         Ok(())
     }
 
@@ -552,6 +551,8 @@ impl ArchiveWriter {
         self.outdated.extend(gaps);
         self.outdated = join_adjacent(&self.outdated);
         self.write_labels(gaps)?;
+        self.outdated_links
+            .retain(|start, _| !is_inside(gaps, *start));
         self.blanks.replace(gaps, Blanks::default());
         self.is_changed = true;
         Ok(())
