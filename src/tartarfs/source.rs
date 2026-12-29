@@ -266,6 +266,16 @@ impl Staged {
         }
     }
 
+    /// Get the whole content of a file, unless some of it is only in the archive.
+    pub fn whole(&self, size: u64) -> Option<Self> {
+        let is_whole = self.is_in_memory() || self.edited.part(0..size).size() == size;
+        is_whole.then(|| Staged {
+            store: self.store.clone(),
+            edited: Arc::new(Ranges::from(0..size)),
+            recent: Arc::default(),
+        })
+    }
+
     /// Get a copy that only knows of the edits in a range.
     pub fn part(&self, range: Range<u64>) -> Self {
         Staged {

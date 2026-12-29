@@ -1,10 +1,11 @@
+use crate::tartarfs::disk;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::Arc;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
@@ -18,16 +19,53 @@ pub struct ArchiveFile {
     can_have_holes: Cell<bool>, // so that large gaps take hardly any space on the disk
     replaced: RefCell<BTreeMap<u64, Vec<u8>>>, // by position, since the last sync
     has_failed: Cell<bool>,     // so that the disk can lack anything since the last sync
+    left_as: Cell<Stamp>,
+    is_left: Cell<bool>, // so that nothing has been written since then
+}
+
+/// What changes when any program writes to a file.
+#[derive(Copy, Clone, PartialEq)]
+struct Stamp {
+    size: u64,
+    modified: Option<(i64, i64)>, // unless the filesystem can be late to tell
 }
 
 impl ArchiveFile {
-    pub fn new(file: Arc<File>) -> Self {
-        ArchiveFile {
+    pub fn new(file: Arc<File>) -> io::Result<Self> {
+        Ok(ArchiveFile {
+            left_as: Cell::new(Stamp::of(&file)?),
+            is_left: Cell::new(true),
             file,
             can_have_holes: Cell::new(true),
             replaced: RefCell::default(),
             has_failed: Cell::new(false),
+        })
+    }
+
+    /// Note that nothing is written for now, so that others can be told apart until the next write.
+    pub fn leave(&self) {
+        if !self.is_left.get()
+            && let Ok(stamp) = Stamp::of(&self.file)
+        {
+            self.left_as.set(stamp);
+            self.is_left.set(true);
         }
+    }
+
+    /// Fail if another program has written to the file since it was left.
+    pub fn check_left_alone(&self) -> io::Result<()> {
+        match self.is_left.get() && Stamp::of(&self.file)? != self.left_as.get() {
+            true => Err(io::Error::other(
+                "another program changed it while it was mounted",
+            )),
+            false => Ok(()),
+        }
+    }
+
+    fn return_to(&self) -> io::Result<()> {
+        self.check_left_alone()?;
+        self.is_left.set(false);
+        Ok(())
     }
 
     /// The file to read from.
@@ -41,6 +79,7 @@ impl ArchiveFile {
 
     /// Write something that is written again if saving fails, as nothing counts on it before that.
     pub fn write(&self, data: &[u8], position: u64) -> io::Result<()> {
+        self.return_to()?;
         self.forget_replaced(position..position + data.len() as u64);
         self.file.write_all_at(data, position)
     }
@@ -50,6 +89,7 @@ impl ArchiveFile {
         if self.replaced.borrow().len() >= MOST_REPLACED {
             self.sync()?;
         }
+        self.return_to()?;
         let replaced = block.to_vec();
         self.replaced.borrow_mut().insert(position, replaced);
         self.file.write_all_at(block, position)
@@ -65,6 +105,7 @@ impl ArchiveFile {
         if range.is_empty() {
             return Ok(());
         }
+        self.return_to()?;
         self.forget_replaced(range.clone());
         let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
         let size = range.end - range.start;
@@ -84,6 +125,7 @@ impl ArchiveFile {
     }
 
     pub fn set_len(&self, size: u64) -> io::Result<()> {
+        self.return_to()?;
         self.forget_replaced(size..u64::MAX);
         let result = self.file.set_len(size);
         if result.is_err() {
@@ -98,6 +140,7 @@ impl ArchiveFile {
     /// what the disk lacks. The next sync would then succeed without it.
     pub fn sync(&self) -> io::Result<()> {
         if self.has_failed() {
+            self.return_to()?;
             for (position, block) in self.replaced.borrow().iter() {
                 self.file.write_all_at(block, *position)?;
             }
@@ -118,5 +161,16 @@ impl ArchiveFile {
     /// be closed.
     pub fn unlock(self) {
         let _ = self.file.unlock();
+    }
+}
+
+impl Stamp {
+    fn of(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        let modified = (metadata.mtime(), metadata.mtime_nsec());
+        Ok(Stamp {
+            size: metadata.len(),
+            modified: disk::is_local(file)?.then_some(modified),
+        })
     }
 }

@@ -11,10 +11,12 @@ use crate::tartarfs::index::Location;
 use crate::tartarfs::source::Staged;
 use fuser::Errno;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io;
 use std::iter;
 use std::mem;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
@@ -78,17 +80,15 @@ impl Changes {
                     if let Err(e) = synced.and_then(|()| archive.release_claim()) {
                         debug!("Failed to tidy up the archive: {}", e);
                     }
+                    archive.leave();
                 },
             );
-            let mut result = self.save_round(&mut archive, &mut round);
-            if round.is_last && result.is_ok() {
-                result = self.finish_archive(&mut archive);
-            }
-            if archive.is_changed() {
-                result = result.and_then(|()| self.check_place(round.is_last));
-            }
-            if round.is_last {
-                result = result.and_then(|()| self.check_for_lost(&round));
+            let mut result = self.save(&mut archive, &mut round);
+            archive.leave();
+            if round.is_last
+                && let Err(e) = archive.check_left_alone()
+            {
+                result = self.save_changes_beside(e);
             }
             let error = result.as_ref().err().map(error_number);
             let mut state = self.state_mut();
@@ -127,6 +127,21 @@ impl Changes {
                 Ok(()) => has_postponed.then(|| save_at.unwrap_or(later)),
                 Err(_) => Some(later),
             };
+        }
+    }
+
+    fn save(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
+        archive.check_left_alone()?;
+        self.save_round(archive, round)?;
+        if round.is_last {
+            self.finish_archive(archive)?;
+        }
+        if archive.is_changed() {
+            self.check_place(round.is_last)?;
+        }
+        match round.is_last {
+            true => self.check_for_lost(round),
+            false => Ok(()),
         }
     }
 
@@ -169,6 +184,49 @@ impl Changes {
             Ok(name) => format!("{e}, so everything is in {} instead", name.display()),
             Err(copy_error) => format!("{e}, and saving everything beside it failed: {copy_error}"),
         }))
+    }
+
+    /// Save what the archive doesn't have to another one, as it can't be written to anymore.
+    fn save_changes_beside(&self, reason: io::Error) -> io::Result<()> {
+        let state = self.state();
+        if state.unsaved.is_empty() && state.deleted.is_empty() {
+            return Ok(());
+        }
+        drop(state);
+        loop {
+            let (items, lost) = self.state_mut().items_for_other_archive();
+            let mut message = match items.is_empty() {
+                true => format!("{reason}, so the last changes are lost"),
+                false => match self.place.write_beside(|file| self.write_new(file, &items)) {
+                    Ok(name) => format!(
+                        "{reason}, so new and edited files are in {} instead",
+                        name.display()
+                    ),
+                    // reading an edited file can be what tells that the disk has lost it
+                    Err(_) if !self.state().files_with_lost_edits().is_subset(&lost) => continue,
+                    Err(e) => {
+                        format!("{reason}, and saving new and edited files beside it failed: {e}")
+                    }
+                },
+            };
+            if !lost.is_empty() {
+                message += &format!(", except for {}", self.state().describe(&lost));
+            }
+            return Err(io::Error::other(message));
+        }
+    }
+
+    /// Write a new archive with nothing but some items.
+    fn write_new(&self, file: File, items: &[Unsaved]) -> io::Result<()> {
+        let (no_comments, no_separators) = (iter::empty(), iter::empty());
+        let mut archive = ArchiveWriter::new(Arc::new(file), 0, no_comments, no_separators)?;
+        archive.append(|writer| {
+            for item in items {
+                item.write_to(writer, &self.archive_file)?;
+            }
+            Ok(())
+        })?;
+        archive.release_claim()
     }
 
     fn check_for_lost(&self, round: &Round) -> io::Result<()> {
@@ -479,11 +537,35 @@ impl State {
         unsaved.filter(|i| self.has_lost_edits(*i)).collect()
     }
 
+    /// Get what another archive can have, and the edited files that it can't.
+    fn items_for_other_archive(&mut self) -> (Vec<Unsaved>, HashSet<Inode>) {
+        let mut lost = self.files_with_lost_edits();
+        let mut items = Vec::new();
+        for inode in self.unsaved.clone() {
+            let Some(unsaved) = self.unsaved(inode).filter(|_| !lost.contains(&inode)) else {
+                continue;
+            };
+            let is_edited = unsaved.staged.is_some();
+            match unsaved.for_other_archive() {
+                Some(item) => items.push(item),
+                None if is_edited => {
+                    lost.insert(inode);
+                }
+                None => {}
+            }
+        }
+        (items, lost)
+    }
+
     fn describe_lost(&self, files: &HashSet<Inode>) -> String {
+        format!("the disk lost the changes to {}", self.describe(files))
+    }
+
+    fn describe(&self, files: &HashSet<Inode>) -> String {
         let paths = files.iter().filter_map(|inode| self.path(*inode));
         let mut paths: Vec<_> = paths.map(|path| path.display().to_string()).collect();
         paths.sort_unstable();
-        format!("the disk lost the changes to {}", paths.join(", "))
+        paths.join(", ")
     }
 
     /// Get items with all the directories that they are in.

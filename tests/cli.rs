@@ -721,6 +721,32 @@ fn test_keeps_changes_when_the_archive_is_replaced() -> io::Result<()> {
 }
 
 #[test]
+fn test_keeps_what_another_program_writes_to_the_archive() -> io::Result<()> {
+    let other = archive_with_file(b"other")?;
+    let overwrite = |directory: &Path| fs::write(directory.join(ARCHIVE), &other);
+    let append = |directory: &Path| {
+        fs::write(directory.join("added.txt"), "added")?;
+        let mut command = Command::new("tar");
+        let command = command.args(["--append", "--file", ARCHIVE, "added.txt"]);
+        assert!(command.current_dir(directory).status()?.success());
+        Ok(())
+    };
+    let interferences: [(Interference, _, _); 2] = [
+        (&overwrite, "greeting.txt", "other"),
+        (&append, "added.txt", "added"),
+    ];
+    for (interfere, name, content) in interferences {
+        let (cli, is_synced, is_successful) = change_after(interfere)?;
+
+        assert!(!is_synced && !is_successful, "the changes seem saved");
+        assert_eq!(cli.read_from(ARCHIVE, name)?, content.as_bytes());
+        let added = cli.read_from("files-unsaved.tar", "after.txt")?;
+        assert_eq!(added, b"after.txt");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_saves_to_a_moved_archive() -> io::Result<()> {
     let (cli, is_synced, is_successful) = change_after(&|directory| {
         fs::rename(directory.join(ARCHIVE), directory.join("moved.tar"))

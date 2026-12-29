@@ -80,7 +80,7 @@ impl ArchiveWriter {
         let is_new = archive_file.metadata()?.len() == 0;
         let mut archive = ArchiveWriter {
             claim: Claim::default(),
-            archive_file: ArchiveFile::new(archive_file),
+            archive_file: ArchiveFile::new(archive_file)?,
             end,
             outdated,
             outdated_links: Ranges::new(),
@@ -158,6 +158,15 @@ impl ArchiveWriter {
 
     pub fn end(&self) -> u64 {
         self.end
+    }
+
+    /// Note that nothing is saved for now.
+    pub fn leave(&self) {
+        self.archive_file.leave();
+    }
+
+    pub fn check_left_alone(&self) -> io::Result<()> {
+        self.archive_file.check_left_alone()
     }
 
     /// Whether anything has been saved to it.

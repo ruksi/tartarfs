@@ -18,6 +18,10 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - You can move or rename the tar file while it's mounted with `--write`. If another program deletes it or puts another
   file in its place, like some sync tools do, you can't change anything from then on. `files-unsaved.tar` next to it
   then gets everything when you unmount, and the process says so and exits with 1.
+- If another program writes to the tar file while it's mounted, like `cp` or `tar -r`, the directory can show damaged
+  files, and you can't change anything from then on. TartarFS leaves the tar file as it is. When you unmount,
+  `files-unsaved.tar` gets the files that you added or edited since then, but nothing that you moved or deleted. A new
+  modification time counts as a change too, like from `touch`. On network drives, only a new size does.
 - If the process is killed, the tar file can have unused space after its end until the next time you change something.
 
 ## Disk Space

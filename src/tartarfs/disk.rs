@@ -16,6 +16,16 @@ use tracing::error;
 /// How many reads can wait for the disk in threads of their own, for all archives together.
 pub const MOST_WAITING: usize = 64;
 
+const LOCAL_FILESYSTEMS: [u32; 7] = [
+    libc::EXT4_SUPER_MAGIC as u32,
+    libc::BTRFS_SUPER_MAGIC as u32,
+    libc::XFS_SUPER_MAGIC as u32,
+    libc::F2FS_SUPER_MAGIC as u32,
+    libc::TMPFS_MAGIC as u32,
+    libc::OVERLAYFS_SUPER_MAGIC as u32,
+    0x2fc1_2fc1, // ZFS, which isn't a part of Linux
+];
+
 /// How to fill a buffer from a position of a file.
 pub type ReadAt = fn(&File, &mut [u8], u64) -> io::Result<()>;
 
@@ -73,6 +83,15 @@ pub fn statistics(file: &File) -> io::Result<libc::statvfs> {
     let mut stats = unsafe { mem::zeroed() };
     match unsafe { libc::fstatvfs(file.as_raw_fd(), &mut stats) } {
         0 => Ok(stats),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Whether a file is on a common filesystem of this computer, which always tells its exact times.
+pub fn is_local(file: &File) -> io::Result<bool> {
+    let mut stats: libc::statfs = unsafe { mem::zeroed() };
+    match unsafe { libc::fstatfs(file.as_raw_fd(), &mut stats) } {
+        0 => Ok(LOCAL_FILESYSTEMS.contains(&(stats.f_type as u32))),
         _ => Err(io::Error::last_os_error()),
     }
 }
