@@ -11,11 +11,19 @@ use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::sync::{Arc, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 /// How large a deleted file can be to copy it for the programs that have it open. The archive has
 /// the others until they are closed.
 const MOST_COPIED: u64 = 64 * 1024 * 1024;
+
+/// How much of an open file can be copied for every delay that it has waited, so that writing the
+/// same again and again takes only a small part of what a disk can do.
+const COPIED_PER_DELAY: u64 = 64 * 1024 * 1024;
+
+/// How many times longer the largest files wait, which is about a day.
+const MOST_DELAYS: u64 = 24 * 60 * 2;
 
 /// How often to try, as something can change the file while it's copied.
 const MOST_COPIES: usize = 3;
@@ -252,6 +260,24 @@ impl State {
     pub fn is_open_for_writing(&self, inode: Inode) -> bool {
         let handles = self.open_files.get(&inode);
         handles.is_some_and(|handles| handles.for_writing > 0)
+    }
+
+    /// When to save a file even if it's still open for writing. That's later the more it takes to
+    /// copy what hasn't changed, unless at least as much has.
+    pub fn open_file_due(&self, inode: Inode, delay: Duration) -> Option<Instant> {
+        let since = self.items.get(&inode)?.unsaved_since?;
+        let (size, edited) = self.size_to_save(inode);
+        let delays = size.saturating_sub(2 * edited) / COPIED_PER_DELAY;
+        Some(since + delay * delays.clamp(1, MOST_DELAYS) as u32)
+    }
+
+    /// When the first file is due that is open for writing.
+    pub fn next_open_file_due(&self, delay: Duration) -> Option<Instant> {
+        let left_out = self.items_to_leave_out();
+        let unsaved = self.unsaved.iter().copied();
+        let open = unsaved.filter(|i| self.is_open_for_writing(*i) && !left_out.contains(i));
+        open.filter_map(|inode| self.open_file_due(inode, delay))
+            .min()
     }
 
     /// Get what it takes to read a range of a file, without holding on to the list of all edits.

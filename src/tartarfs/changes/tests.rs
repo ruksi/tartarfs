@@ -2229,6 +2229,28 @@ fn test_save_while_writing() -> io::Result<()> {
 }
 
 #[test]
+fn test_save_files_that_stay_open() -> io::Result<()> {
+    let backlog = Backlog::with_open_file_delay(Duration::ZERO);
+    let mounted = TestSetup::writable_with(&padded_archive()?, backlog)?;
+    let saved = || saved_versions(&mounted.archive_path, "log.txt");
+    let other = mounted.mount_path.join("other.txt");
+    let mut log = fs::File::create(mounted.mount_path.join("log.txt"))?;
+
+    log.write_all(b"first")?;
+    write_synced(&other, "")?;
+    assert_eq!(saved()?, ["first"]);
+    log.write_all(b", second")?;
+    write_synced(&other, "")?;
+    assert_eq!(saved()?.last().unwrap(), "first, second");
+    log.write_all(b", third")?;
+    drop(log);
+
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("log.txt", None, Some("first, second, third"));
+    Ok(())
+}
+
+#[test]
 fn test_change_original_files() -> io::Result<()> {
     let source_dir = TempDir::new()?;
     fs::write(source_dir.path().join("note.txt"), "secret")?;

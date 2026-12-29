@@ -104,8 +104,8 @@ already had. Changes are saved to the tar file as you go.
 - There is no undo. What you delete or replace is erased from the tar file.
 - After unmounting, wait for the process to exit, as it saves the last changes before that. It says so if that takes
   longer than a second.
-- If the process is killed, you can lose changes from the last few seconds and changes to files that were still open.
-  The tar files stay readable, and everything that a program has synced with `fsync` is there.
+- If the process is killed, you can lose changes from the last few seconds, or from about the last 30 seconds for files
+  that were still open. The tar files stay readable, and everything that a program has synced with `fsync` is there.
 - If another program fills the disk, or you reach a quota, the changes from the last few seconds can wait in memory.
   Free some space before unmounting to save them. Otherwise they are lost, and the process says so and exits with 1.
 

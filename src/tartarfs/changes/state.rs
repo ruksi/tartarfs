@@ -12,6 +12,7 @@ use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub struct State {
     pub original: Original,
@@ -48,6 +49,7 @@ pub struct Item {
     pub has_bad_place: bool,           // where the disk couldn't read or write an entry of it
     pub hidden: Vec<Location>, // older versions, which only the newest one keeps out of sight
     pub replaced: Vec<Location>, // deleted entries that the archive needs until it has this one
+    pub unsaved_since: Option<Instant>,
     pub version: u64,
     pub names_version: u64,
     pub content_version: u64,
@@ -165,6 +167,7 @@ impl State {
         if let Some(item) = self.items.get_mut(&inode) {
             item.version += 1;
             if !item.is_deleted() {
+                item.unsaved_since.get_or_insert_with(Instant::now);
                 self.unsaved.insert(inode);
             }
         }
@@ -432,6 +435,7 @@ impl Item {
             has_bad_place: false,
             hidden: Vec::new(),
             replaced: Vec::new(),
+            unsaved_since: None,
             version: 0,
             names_version: 0,
             content_version: 0,

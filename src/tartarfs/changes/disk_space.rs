@@ -215,6 +215,17 @@ impl State {
         LARGEST_ENTRY_SIZE * item.names.len() as u64 + content
     }
 
+    /// How much has to be written to save a file, without its header, and how much of it is edited.
+    pub fn size_to_save(&self, inode: Inode) -> (u64, u64) {
+        let size = self.attributes(inode);
+        let size = size.map_or(0, |attributes| content_size(&attributes.content));
+        let edited = self.items.get(&inode).map_or(0, Item::edited_size);
+        match self.space_for_content(inode, size, edited) {
+            0 => (edited, edited),
+            size => (size, edited),
+        }
+    }
+
     /// The most that the archive grows by for the content of a file, before the old entry is erased.
     fn space_for_content(&self, inode: Inode, size: u64, edited: u64) -> u64 {
         let entry = self.entry_to_change(inode);

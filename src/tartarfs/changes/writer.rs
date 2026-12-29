@@ -9,7 +9,7 @@ use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::disk;
 use crate::tartarfs::index::Location;
-use crate::tartarfs::source::Staged;
+use crate::tartarfs::source::{Staged, MEMORY_LIMIT};
 use fuser::Errno;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -96,6 +96,7 @@ impl Changes {
             // nothing more can be written after an error, so nobody should wait for the rest
             let rest = error.map_or(0, |_| mem::take(&mut state.written));
             let has_postponed = state.has_postponed();
+            let open_file_due = state.next_open_file_due(self.backlog.open_file_delay);
             let not_saved = state.with_parents(&round.left_out);
             drop(state);
             self.backlog.start_saving(rest);
@@ -106,6 +107,7 @@ impl Changes {
                 self.disk_space
                     .note_largest_gap(archive.largest_gap_on_disk());
             }
+            let planned = save_at.filter(|_| round.is_urgent());
             for (inode, reply) in round.waiting {
                 let is_lost = inode.is_some_and(|inode| not_saved.contains(&inode));
                 let error = error.or(is_lost.then_some(Errno::EIO));
@@ -120,7 +122,11 @@ impl Changes {
             }
             let later = Instant::now() + SAVE_DELAY;
             save_at = match result {
-                Ok(()) => has_postponed.then(|| save_at.unwrap_or(later)),
+                Ok(()) => {
+                    let open_file_due = open_file_due.map(|due| due.max(later));
+                    let next = has_postponed.then_some(later).or(open_file_due);
+                    next.map(|next| planned.map_or(next, |planned| planned.min(next)))
+                }
                 Err(_) => Some(later),
             };
         }
@@ -512,6 +518,14 @@ impl Changes {
         Ok(())
     }
 
+    /// Whether an open file has waited for long enough. Nobody who waits for another file should
+    /// have to wait for a large one too.
+    fn is_open_file_due(&self, state: &State, inode: Inode, now: Instant, is_urgent: bool) -> bool {
+        let due = state.open_file_due(inode, self.backlog.open_file_delay);
+        due.is_some_and(|due| due <= now)
+            && (!is_urgent || state.size_to_save(inode).0 <= MEMORY_LIMIT)
+    }
+
     fn take_batch(&self, round: &mut Round) -> Batch {
         let mut state = self.state_mut();
         if round.is_last {
@@ -526,10 +540,12 @@ impl Changes {
         let deleted = mem::take(&mut state.deleted);
         let unsaved = state.unsaved.iter().copied();
         let unsaved: Vec<_> = unsaved.filter(|i| !state.is_unreadable(*i)).collect();
+        let now = Instant::now();
         let items = unsaved.into_iter().filter_map(|inode| {
             let is_ready = !round.left_out.contains(&inode)
                 && (!state.is_open_for_writing(inode)
                     || round.includes_open_file(inode)
+                    || self.is_open_file_due(&state, inode, now, round.is_urgent())
                     || state.is_growing_at_end(inode));
             match is_ready {
                 true => state.unsaved(inode),
@@ -598,7 +614,7 @@ impl State {
             .is_some_and(|version| item.is_some_and(|item| item.version == *version))
     }
 
-    fn items_to_leave_out(&self) -> HashSet<Inode> {
+    pub fn items_to_leave_out(&self) -> HashSet<Inode> {
         let mut items = self.files_with_lost_edits();
         let unsaved = self.unsaved.iter().copied();
         items.extend(unsaved.filter(|i| self.is_unreadable(*i)));
@@ -735,6 +751,9 @@ impl State {
         self.detached.remove(&saved.inode);
         if item.version == saved.version.number {
             self.unsaved.remove(&saved.inode);
+            item.unsaved_since = None;
+        } else if saved.staged.is_some() {
+            item.unsaved_since = Some(Instant::now());
         }
         older
     }
@@ -793,10 +812,11 @@ fn wait_for_round(
         };
         match request {
             Ok(Request::Save(Urgency::Soon)) => {
-                save_at.get_or_insert_with(|| {
+                let soon = Instant::now() + SAVE_DELAY;
+                if save_at.is_none_or(|time| soon < time) {
                     prepare();
-                    Instant::now() + SAVE_DELAY
-                });
+                    save_at = Some(soon);
+                }
             }
             Ok(request) => {
                 round.add(request);

@@ -6,6 +6,7 @@ use std::io;
 use std::mem;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// How much can be written before programs have to wait for the disk. As much can be waiting while
 /// earlier changes are saved.
@@ -14,12 +15,17 @@ const MOST_WAITING: u64 = 256 * 1024 * 1024;
 /// What part of the memory that can take at most, which matters if there's less than 8 GB of it.
 const MOST_WAITING_PART: u64 = 32;
 
+/// How long changes to open files wait to be saved, which is about as long as Linux waits to write
+/// them to a disk.
+const OPEN_FILE_DELAY: Duration = Duration::from_secs(30);
+
 /// How much there is to save to all the archives, as it takes up the same memory, and the same disk
 /// if they are on one.
 pub struct Backlog {
     most_waiting: u64,
     unsaved: Mutex<Unsaved>,
     pub(super) measure_free_space: MeasureFreeSpace,
+    pub(super) open_file_delay: Duration,
     disks: Mutex<HashMap<u64, Arc<DiskSpace>>>, // by the number of the device
 }
 
@@ -36,6 +42,7 @@ impl Backlog {
             most_waiting,
             unsaved: Mutex::default(),
             measure_free_space,
+            open_file_delay: OPEN_FILE_DELAY,
             disks: Mutex::default(),
         }
     }
@@ -44,6 +51,14 @@ impl Backlog {
     pub fn with_free_space(measure_free_space: MeasureFreeSpace) -> Self {
         Backlog {
             measure_free_space,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_open_file_delay(open_file_delay: Duration) -> Self {
+        Backlog {
+            open_file_delay,
             ..Self::default()
         }
     }
