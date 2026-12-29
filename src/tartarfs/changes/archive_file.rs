@@ -54,11 +54,15 @@ impl ArchiveFile {
 
     /// Fail if another program has written to the file since it was left.
     pub fn check_left_alone(&self) -> io::Result<()> {
-        match self.is_left.get() && Stamp::of(&self.file)? != self.left_as.get() {
-            true => Err(io::Error::other(
+        if !self.is_left.get() {
+            return Ok(());
+        }
+        match Stamp::of(&self.file) {
+            Ok(stamp) if stamp != self.left_as.get() => Err(io::Error::other(
                 "another program changed it while it was mounted",
             )),
-            false => Ok(()),
+            Err(e) if !disk::is_gone(&e) => Err(e),
+            _ => Ok(()),
         }
     }
 

@@ -56,6 +56,8 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 ## Network Drives
 
 - On SMB, other computers can't read or copy the tar file while it's mounted with `--write`.
+- Move or rename the tar file only on the computer where it's mounted. If another one does that, it can seem deleted, and
+  `files-unsaved.tar` gets everything too.
 - Gaps take disk space on NFS versions before 4.2.
 - NFS is the safer choice. If an SMB server doesn't answer for 3 minutes, programs that are saving something can hang
   for good, which is a bug of Linux (seen with version 6.8).

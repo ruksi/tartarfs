@@ -890,7 +890,12 @@ fn test_keeps_changes_when_the_archive_is_replaced() -> io::Result<()> {
         fs::write(directory.join("other.tar"), &other)?;
         fs::rename(directory.join("other.tar"), directory.join(ARCHIVE))
     };
-    let interferences: [Interference; 2] = [&delete, &replace];
+    // NFS does this when an open file is deleted, and deletes it once it's closed
+    let delete_on_nfs = |directory: &Path| {
+        let name = ".nfs0000000000041cdf00000002";
+        fs::rename(directory.join(ARCHIVE), directory.join(name))
+    };
+    let interferences: [Interference; 3] = [&delete, &replace, &delete_on_nfs];
     for interfere in interferences {
         let (cli, is_synced, is_successful) = change_after(interfere)?;
 
@@ -905,6 +910,29 @@ fn test_keeps_changes_when_the_archive_is_replaced() -> io::Result<()> {
         }
         let archive = fs::read(cli.workspace.path().join(ARCHIVE));
         assert!(archive.map_or(true, |content| content == other));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_keeps_changes_when_a_network_drive_lost_the_archive() -> io::Result<()> {
+    let disk = FailingDisk::new()?;
+    for is_gone in ["", "writing", "resizing"] {
+        let mut cli = disk.mount(0, |command| command.env("IS_SMB", ""))?;
+        let add = |name: &str| {
+            let mut file = File::create(cli.mount_paths[0].join(name))?;
+            file.write_all(name.as_bytes())?;
+            file.sync_all()
+        };
+        add("before.txt")?;
+        fs::write(cli.workspace.path().join("is_gone"), is_gone)?;
+        let synced = add("after.txt");
+        cli.signal(libc::SIGINT)?;
+
+        assert!(synced.is_err() && !cli.child.wait()?.success());
+        for name in ["greeting.txt", "before.txt", "after.txt"] {
+            cli.read_from("files-unsaved.tar", name)?;
+        }
     }
     Ok(())
 }

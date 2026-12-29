@@ -1,3 +1,4 @@
+use crate::tartarfs::disk;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Seek};
@@ -30,12 +31,15 @@ impl Place {
     /// Fail if no known path leads to the archive anymore, which can mean that it goes away with
     /// the program.
     pub fn check_not_deleted(&self, archive_file: &File) -> io::Result<()> {
-        if self.has(archive_file) {
+        let has_no_links = disk::has_no_links(archive_file)?;
+        if !has_no_links && self.has(archive_file) {
             return Ok(());
         }
-        let has_no_links = archive_file.metadata()?.nlink() == 0;
         let path = current_path(archive_file)?;
-        match has_no_links || path.as_os_str().as_bytes().ends_with(b" (deleted)") {
+        let name = path.file_name().unwrap_or_default().as_bytes();
+        // NFS renames open files to this instead of deleting them, until they are closed
+        let is_deleted = name.starts_with(b".nfs") || name.ends_with(b" (deleted)");
+        match has_no_links || is_deleted {
             true => Err(io::Error::other(
                 "another program replaced or deleted it while it was mounted",
             )),

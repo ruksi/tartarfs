@@ -7,8 +7,13 @@
 // it. With KEEPS_SIZE, it only gets new sizes together with everything else. With LOSES_UNSAVED, it
 // loses what is written to files without a name, which only sync_file_range reports, and only once.
 //
+//
 // Once there's a file called bad_block, it can't read the block of files.tar with that number, or
 // write only a part of it. Writing all of it helps.
+//
+// With IS_SMB, files.tar is on a network drive. Once there's a file called is_gone, another computer
+// has deleted it, so that nothing can tell its size anymore. If is_gone has "writing" in it, writing
+// fails too, and if it has "resizing", only setting the size does.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -16,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -56,6 +62,31 @@ static off64_t bad_block(int file) {
   return size > 0 && is_archive(file) ? atoi(number) : -1;
 }
 
+static int is_gone(int file, const char *how) {
+  char noted[16] = "";
+  int gone = open("is_gone", O_RDONLY | O_CLOEXEC);
+  if (gone < 0) return 0;
+  ssize_t size = read(gone, noted, sizeof noted - 1);
+  close(gone);
+  return size >= 0 && !strcmp(noted, how) && is_archive(file);
+}
+
+int statx(int file, const char *path, int flags, unsigned int mask, struct statx *found) {
+  int (*real)(int, const char *, int, unsigned int, struct statx *) = dlsym(RTLD_NEXT, "statx");
+  if (!*path && (is_gone(file, "") || is_gone(file, "writing"))) {
+    errno = ENOENT;
+    return -1;
+  }
+  return real(file, path, flags, mask, found);
+}
+
+int fstatfs(int file, struct statfs *found) {
+  int (*real)(int, struct statfs *) = dlsym(RTLD_NEXT, "fstatfs");
+  int result = real(file, found);
+  if (getenv("IS_SMB") && is_archive(file)) found->f_type = 0xfe534d42;
+  return result;
+}
+
 ssize_t pread64(int file, void *data, size_t size, off64_t start) {
   ssize_t (*real)(int, void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pread64");
   off64_t bad = bad_block(file) * BLOCK_SIZE;
@@ -88,6 +119,10 @@ static void add_write(off64_t start, const void *data, size_t size) {
 
 ssize_t pwrite64(int file, const void *data, size_t size, off64_t start) {
   ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
+  if (is_gone(file, "writing")) {
+    errno = ENOENT;
+    return -1;
+  }
   off64_t bad = bad_block(file) * BLOCK_SIZE, end = start + size;
   int has_part = (start > bad && start < bad + BLOCK_SIZE) || (end > bad && end < bad + BLOCK_SIZE);
   if (bad >= 0 && has_part) {
@@ -112,6 +147,10 @@ int ftruncate64(int file, off64_t size) {
   static off64_t end = -1;
   static ssize_t tail_size;
   int (*real)(int, off64_t) = dlsym(RTLD_NEXT, "ftruncate64");
+  if (is_gone(file, "resizing")) {
+    errno = ENOENT;
+    return -1;
+  }
   if (is_archive(file)) {
     for (struct write *w = first; w; w = w->next) {
       off64_t left = size > w->start ? size - w->start : 0;

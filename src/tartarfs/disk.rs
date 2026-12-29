@@ -28,6 +28,9 @@ const LOCAL_FILESYSTEMS: [u32; 7] = [
     0x2fc1_2fc1, // ZFS, which isn't a part of Linux
 ];
 
+/// For version 1 and the later ones.
+const SMB_FILESYSTEMS: [u32; 2] = [0xff53_4d42, 0xfe53_4d42];
+
 /// Where in a file the disk has failed, as other places can still be fine.
 #[derive(Debug)]
 struct BadPlace {
@@ -129,11 +132,51 @@ pub fn statistics(file: &File) -> io::Result<libc::statvfs> {
 
 /// Whether a file is on a common filesystem of this computer, which always tells its exact times.
 pub fn is_local(file: &File) -> io::Result<bool> {
+    Ok(LOCAL_FILESYSTEMS.contains(&filesystem(file)?))
+}
+
+fn is_on_smb(file: &File) -> io::Result<bool> {
+    Ok(SMB_FILESYSTEMS.contains(&filesystem(file)?))
+}
+
+fn filesystem(file: &File) -> io::Result<u32> {
     let mut stats: libc::statfs = unsafe { mem::zeroed() };
     match unsafe { libc::fstatfs(file.as_raw_fd(), &mut stats) } {
-        0 => Ok(LOCAL_FILESYSTEMS.contains(&(stats.f_type as u32))),
+        0 => Ok(stats.f_type as u32),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+/// Whether an open file has been deleted, also by another computer if it's on a network drive.
+pub fn has_no_links(file: &File) -> io::Result<bool> {
+    let has_links = count_links(file).and_then(|count| {
+        if count > 0 && is_on_smb(file)? {
+            // the server doesn't tell about files that it has deleted, but can't resize them
+            file.set_len(file.metadata()?.len())?;
+        }
+        Ok(count > 0)
+    });
+    match has_links {
+        Err(e) if is_gone(&e) => Ok(true),
+        has_links => Ok(!has_links?),
+    }
+}
+
+/// Get how many names an open file has, with an answer from the server on a network drive.
+fn count_links(file: &File) -> io::Result<u32> {
+    let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC;
+    let mut found: libc::statx = unsafe { mem::zeroed() };
+    let (descriptor, path) = (file.as_raw_fd(), c"".as_ptr());
+    // SAFETY: the path ends with a zero, and `found` is as large as the kernel expects
+    match unsafe { libc::statx(descriptor, path, flags, libc::STATX_NLINK, &mut found) } {
+        0 => Ok(found.stx_nlink),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Whether an error about an open file is from a network drive that doesn't find it anymore.
+pub fn is_gone(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESTALE))
 }
 
 /// Get what to reply, or `EAGAIN` if only the disk has the content.

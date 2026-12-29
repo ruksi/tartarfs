@@ -13,7 +13,7 @@ use crate::tartarfs::source::{Staged, MEMORY_LIMIT};
 use fuser::Errno;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::iter;
 use std::mem;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -138,16 +138,19 @@ impl Changes {
             let has_changes = !state.unsaved.is_empty() || !state.deleted.is_empty();
             drop(state);
             return match round.is_last {
-                true if has_changes => Err(self.save_changes_beside(&e, false)),
+                true if has_changes => Err(self.save_changes_beside(&e, false, None)),
                 true => Ok(()),
                 false => Err(e),
             };
         }
         if let Err(e) = self.save_round(archive, round) {
+            if !round.is_last {
+                return Err(e);
+            }
             let is_intact = archive.check_left_alone().is_ok();
-            return Err(match round.is_last {
-                true => self.save_changes_beside(&e, is_intact),
-                false => e,
+            return Err(match self.place.check_not_deleted(&self.archive_file) {
+                Err(e) if is_intact => self.save_changes_beside(&e, true, Some(archive.end())),
+                _ => self.save_changes_beside(&e, is_intact, None),
             });
         }
         if round.is_last {
@@ -211,19 +214,33 @@ impl Changes {
     }
 
     /// Save what the archive doesn't have to another one, as it can't be written to anymore. Parts
-    /// of files can still come from it if it's intact. Return what to tell about that.
-    fn save_changes_beside(&self, reason: &io::Error, mut is_intact: bool) -> io::Error {
+    /// of files can still come from it if it's intact. If it's about to go away, save what it has up
+    /// to its end too. Return what to tell about that.
+    fn save_changes_beside(
+        &self,
+        reason: &io::Error,
+        mut is_intact: bool,
+        mut archive_end: Option<u64>,
+    ) -> io::Error {
         loop {
             let (items, lost) = self.state_mut().items_for_other_archive(is_intact);
-            let mut message = match items.is_empty() {
+            let write = |file| self.write_new(file, archive_end.unwrap_or(0), &items);
+            let mut message = match items.is_empty() && archive_end.is_none() {
                 true => format!("{reason}, so the last changes are lost"),
-                false => match self.place.write_beside(|file| self.write_new(file, &items)) {
-                    Ok(name) => format!(
-                        "{reason}, so new and edited files are in {} instead",
-                        name.display()
-                    ),
+                false => match self.place.write_beside(write) {
+                    Ok(name) => {
+                        let saved = match archive_end {
+                            Some(_) => "everything from the last save, and new and edited files,",
+                            None => "new and edited files",
+                        };
+                        format!("{reason}, so {saved} are in {} instead", name.display())
+                    }
                     // reading an edited file can be what tells that the disk has lost it
                     Err(_) if !self.state().files_with_lost_edits().is_subset(&lost) => continue,
+                    Err(_) if archive_end.is_some() => {
+                        archive_end = None;
+                        continue;
+                    }
                     Err(_) if is_intact => {
                         is_intact = false;
                         continue;
@@ -240,10 +257,13 @@ impl Changes {
         }
     }
 
-    /// Write a new archive with nothing but some items.
-    fn write_new(&self, file: File, items: &[Unsaved]) -> io::Result<()> {
+    /// Write a new archive with what this one has up to a position, and some items.
+    fn write_new(&self, mut file: File, end: u64, items: &[Unsaved]) -> io::Result<()> {
+        let mut source = self.archive_file.as_ref();
+        source.rewind()?;
+        io::copy(&mut source.take(end), &mut file)?;
         let (no_comments, no_separators) = (iter::empty(), iter::empty());
-        let mut archive = ArchiveWriter::new(Arc::new(file), 0, no_comments, no_separators)?;
+        let mut archive = ArchiveWriter::new(Arc::new(file), end, no_comments, no_separators)?;
         archive.append(|writer| {
             for item in items {
                 item.write_to(writer, &self.archive_file)?;
