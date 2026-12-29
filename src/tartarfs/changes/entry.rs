@@ -1,4 +1,5 @@
 use super::records::{Changed, Records};
+use crate::tartarfs::disk;
 use crate::tartarfs::exact_time::{exact_mtime, mtime_of_header, set_exact_mtime};
 use crate::tartarfs::index::{Location, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
@@ -8,7 +9,6 @@ use fuser::FileType;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::FileExt;
 use std::time::Duration;
 use tar::{Archive, Entry, EntryType, Header};
 
@@ -174,7 +174,7 @@ pub struct OldHeader {
 impl OldHeader {
     pub fn read(entry: &Location, archive_file: &File) -> io::Result<Self> {
         let mut blocks = vec![0; (entry.content - entry.start) as usize];
-        archive_file.read_exact_at(&mut blocks, entry.start)?;
+        disk::read_archive(archive_file, &mut blocks, entry.start)?;
         let (before, block) = blocks.split_at(blocks.len() - BLOCK_SIZE);
         let mut header = Header::new_old();
         header.as_mut_bytes().copy_from_slice(block);

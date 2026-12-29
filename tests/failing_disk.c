@@ -3,6 +3,8 @@
 // fails instead, and what it was for never gets there, although files.tar still has it. With
 // KEEPS_LAST_WRITE, only the last part does, as disks can write in any order. With LOSES_UNSAVED, it
 // loses what is written to files without a name, which only sync_file_range reports, and only once.
+// Once there's a file called bad_block, it can't read the block of files.tar with that number, or
+// write only a part of it. Writing all of it helps.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -10,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 struct write {
@@ -37,8 +40,48 @@ static int loses(int file) {
   return getenv("LOSES_UNSAVED") && !fstat(file, &other) && !other.st_nlink;
 }
 
+#define BLOCK_SIZE 4096
+
+static off64_t bad_block(int file) {
+  char number[16] = "";
+  int noted = open("bad_block", O_RDONLY | O_CLOEXEC);
+  if (noted < 0) return -1;
+  ssize_t size = read(noted, number, sizeof number - 1);
+  close(noted);
+  return size > 0 && is_archive(file) ? atoi(number) : -1;
+}
+
+ssize_t pread64(int file, void *data, size_t size, off64_t start) {
+  ssize_t (*real)(int, void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pread64");
+  off64_t bad = bad_block(file) * BLOCK_SIZE;
+  if (bad >= 0 && start < bad + BLOCK_SIZE && start + (off64_t)size > bad) {
+    errno = EIO;
+    if (start >= bad) return -1;
+    size = bad - start;
+  }
+  return real(file, data, size, start);
+}
+
+// so that every read is one of the above
+ssize_t preadv64v2(int file, const struct iovec *data, int count, off64_t start, int flags) {
+  errno = EAGAIN;
+  return -1;
+}
+
+ssize_t preadv2(int file, const struct iovec *data, int count, off_t start, int flags) {
+  errno = EAGAIN;
+  return -1;
+}
+
 ssize_t pwrite64(int file, const void *data, size_t size, off64_t start) {
   ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
+  off64_t bad = bad_block(file) * BLOCK_SIZE, end = start + size;
+  int has_part = (start > bad && start < bad + BLOCK_SIZE) || (end > bad && end < bad + BLOCK_SIZE);
+  if (bad >= 0 && has_part) {
+    errno = EIO;
+    return -1;
+  }
+  if (bad >= 0 && start <= bad && end >= bad + BLOCK_SIZE) unlink("bad_block");
   if (loses(file)) {
     has_lost = 1;
     char *empty = calloc(1, size);

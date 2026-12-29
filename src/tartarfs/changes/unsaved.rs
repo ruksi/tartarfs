@@ -5,6 +5,7 @@ use super::gaps::Gaps;
 use super::moves::TakenPaths;
 use super::state::{State, Version};
 use crate::inode::Inode;
+use crate::tartarfs::disk;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::item::Content;
 use crate::tartarfs::source::{Staged, MEMORY_LIMIT};
@@ -27,6 +28,7 @@ pub struct Unsaved {
     replaced: Vec<Location>,
     links: Vec<HardLink>,
     pub needs_new_entry: bool,
+    has_bad_place: bool,
     is_covered: bool, // so that older entries would show without something else in the archive
     pub staged: Option<Staged>,
     has_grown: bool, // so that the archive has the content already
@@ -83,6 +85,7 @@ impl State {
             replaced: item.replaced.clone(),
             links: links.collect::<Option<_>>()?,
             needs_new_entry: item.needs_new_entry || is_covered,
+            has_bad_place: item.has_bad_place,
             is_covered,
             staged,
             has_grown: false,
@@ -300,7 +303,9 @@ impl Unsaved {
         let first_place = paths.try_fold(self.first_place(), |first, path| {
             Some(first.max(taken.first_place_for(path, self.inode)?))
         });
-        let Some(first_place) = first_place.filter(|_| self.needs_new_entries()) else {
+        // entries that can't be erased have to stay hidden, so the new ones come after them
+        let can_fill_gap = self.needs_new_entries() && !self.has_bad_place;
+        let Some(first_place) = first_place.filter(|_| can_fill_gap) else {
             return Ok(None);
         };
 
@@ -464,7 +469,11 @@ impl Unsaved {
             true => OldHeader::read_for_new_entry,
             false => OldHeader::read,
         };
-        entry.map(|entry| read(entry, archive_file)).transpose()
+        match entry.map(|entry| read(entry, archive_file)).transpose() {
+            // new ones only lose what tartarfs doesn't show, like ACLs
+            Err(e) if self.needs_new_entry && disk::failed_position(&e).is_some() => Ok(None),
+            header => header,
+        }
     }
 
     /// How much the archive will have of the content, which is less than all for sparse files.

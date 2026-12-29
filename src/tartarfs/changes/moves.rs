@@ -3,7 +3,7 @@ use crate::inode::Inode;
 use crate::tartarfs::index::{path_inside_archive, Location};
 use crate::tartarfs::pax_sparse::path_of;
 use crate::tartarfs::skipping_reader::SkippingReader;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::ops::Bound;
@@ -15,6 +15,8 @@ use tar::{Archive, Header};
 pub struct TakenPaths {
     paths: HashMap<Inode, PathBuf>,
     owners: BTreeMap<PathBuf, Vec<Owner>>,
+    moved: HashSet<Inode>,
+    has_unknown: bool, // so that any path could be taken
 }
 
 struct Owner {
@@ -28,6 +30,7 @@ struct Owner {
 pub struct Moved {
     inode: Inode,
     is_deleted: bool,
+    is_readable: bool,
     entry: Option<Location>,
     replaced: Vec<Location>,
 }
@@ -39,6 +42,7 @@ impl State {
             Some(Moved {
                 inode: *inode,
                 is_deleted: item.is_deleted(),
+                is_readable: !item.has_bad_place,
                 entry: item.entry.clone(),
                 replaced: item.replaced.clone(),
             })
@@ -48,10 +52,11 @@ impl State {
 }
 
 impl TakenPaths {
-    pub fn new(moved: &[Moved], archive_file: &File) -> io::Result<Self> {
+    /// The archive can also have leftovers at unknown paths.
+    pub fn new(moved: &[Moved], has_leftovers: bool, archive_file: &File) -> io::Result<Self> {
         let mut paths = HashMap::with_capacity(moved.len());
         let mut owners: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for item in moved {
+        for item in moved.iter().filter(|item| item.is_readable) {
             let newest = item.entry.iter().map(|entry| (entry, true));
             let replaced = item.replaced.iter().map(|entry| (entry, false));
             for (entry, is_newest) in newest.chain(replaced) {
@@ -67,10 +72,18 @@ impl TakenPaths {
                 });
             }
         }
-        Ok(TakenPaths { paths, owners })
+        Ok(TakenPaths {
+            paths,
+            owners,
+            moved: moved.iter().map(|item| item.inode).collect(),
+            has_unknown: has_leftovers || moved.iter().any(|item| !item.is_readable),
+        })
     }
 
     pub fn is_free_for(&self, path: &Path, inode: Inode) -> bool {
+        if self.has_unknown && self.moved.contains(&inode) {
+            return false;
+        }
         let owners = self.owners.get(path);
         owners.is_none_or(|owners| owners.iter().all(|owner| owner.inode == inode))
     }
@@ -78,6 +91,9 @@ impl TakenPaths {
     /// Where an entry with the path could be at the earliest, so that no other item hides it.
     /// There's no such place if the entry could be the first to hide an item for good.
     pub fn first_place_for(&self, path: &Path, inode: Inode) -> Option<u64> {
+        if self.has_unknown {
+            return None;
+        }
         let above = path.ancestors().filter_map(|path| self.owners.get(path));
         let after = (Bound::Excluded(path), Bound::Unbounded);
         let after = self.owners.range::<Path, _>(after);

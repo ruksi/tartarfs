@@ -81,7 +81,8 @@ impl ArchiveFile {
     pub fn write(&self, data: &[u8], position: u64) -> io::Result<()> {
         self.return_to()?;
         self.forget_replaced(position..position + data.len() as u64);
-        self.file.write_all_at(data, position)
+        let written = self.file.write_all_at(data, position);
+        written.map_err(|e| disk::at_position(e, position))
     }
 
     /// Write a block that isn't written again if saving fails, as the archive seems to have it.
@@ -92,7 +93,11 @@ impl ArchiveFile {
         self.return_to()?;
         let replaced = block.to_vec();
         self.replaced.borrow_mut().insert(position, replaced);
-        self.file.write_all_at(block, position)
+        let written = self.file.write_all_at(block, position);
+        written.map_err(|e| {
+            self.replaced.borrow_mut().remove(&position);
+            disk::at_position(e, position)
+        })
     }
 
     fn forget_replaced(&self, range: Range<u64>) {

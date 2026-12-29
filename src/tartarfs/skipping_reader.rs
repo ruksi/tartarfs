@@ -1,3 +1,4 @@
+use super::disk;
 use super::pax_records::hide_line_breaks;
 use super::read_ahead::{self, ReadAhead};
 use std::fs::File;
@@ -62,7 +63,8 @@ impl Read for PositionedReader<'_> {
             let range = self.position..self.position + buffer.len() as u64;
             read_ahead::load(self.file, ahead.advance(range));
         }
-        let count = self.file.read_at(buffer, self.position)?;
+        let read = self.file.read_at(buffer, self.position);
+        let count = read.map_err(|e| disk::at_position(e, self.position))?;
         self.position += count as u64;
         Ok(count)
     }

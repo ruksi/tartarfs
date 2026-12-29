@@ -507,9 +507,17 @@ impl FailingDisk {
         failing_sync: u32,
         configure: impl FnOnce(&mut Command) -> &mut Command,
     ) -> io::Result<Cli> {
-        let archive = archive_with_hard_links()?;
+        self.mount_archive(&archive_with_hard_links()?, failing_sync, configure)
+    }
+
+    fn mount_archive(
+        &self,
+        archive: &[u8],
+        failing_sync: u32,
+        configure: impl FnOnce(&mut Command) -> &mut Command,
+    ) -> io::Result<Cli> {
         let args = [ARCHIVE, MOUNT, "--write"];
-        let archives = [(ARCHIVE, &archive[..]), ("disk.tar", &archive)];
+        let archives = [(ARCHIVE, archive), ("disk.tar", archive)];
         let cli = Cli::start_command(&args, &[MOUNT], &archives, |command| {
             let library = self.directory.path().join("failing_disk.so");
             configure(command)
@@ -668,6 +676,119 @@ fn test_keeps_the_last_version_of_what_a_disk_lost() -> io::Result<()> {
     ] {
         assert_eq!(cli.read_from(ARCHIVE, name)?, content.as_bytes(), "{name}");
     }
+    Ok(())
+}
+
+fn large_content(name: &str) -> Vec<u8> {
+    vec![name.as_bytes()[0]; 3 * 4096 - 512]
+}
+
+/// Archive files that each take three blocks of a disk, with the header at the start of the first.
+fn archive_with_large_files(names: &[&str]) -> io::Result<Vec<u8>> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(3 * 4096 - 512);
+    for name in names {
+        builder.append_data(&mut header, name, &large_content(name)[..])?;
+    }
+    builder.into_inner()
+}
+
+#[test]
+fn test_saves_everything_except_what_a_disk_cannot_read() -> io::Result<()> {
+    let archive = archive_with_large_files(&["a", "bad", "c"])?;
+    let disk = FailingDisk::new()?;
+    let long_name = "l".repeat(200);
+    type Change<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+    let rename: Change = &|out| fs::rename(out.join("bad"), out.join("moved"));
+    let rename_to_long: Change = &|out| fs::rename(out.join("bad"), out.join(&long_name));
+    let swap: Change = &|out| {
+        fs::rename(out.join("bad"), out.join("moved"))?;
+        fs::rename(out.join("c"), out.join("bad"))?;
+        fs::write(out.join("c"), large_content("c"))
+    };
+    let write_again: Change = &|out| fs::write(out.join("bad"), "good");
+    let replace: Change = &|out| {
+        fs::write(out.join("temporary"), "good")?;
+        fs::rename(out.join("temporary"), out.join("bad"))
+    };
+    let delete: Change = &|out| fs::remove_file(out.join("bad"));
+    let (header, middle) = (3, 4);
+    for (case, (bad_block, change, is_successful, bad_content)) in [
+        (header, rename, false, None),
+        (middle, rename, true, None),
+        (header, rename_to_long, false, Some(large_content("bad"))),
+        (middle, rename_to_long, false, Some(large_content("bad"))),
+        (middle, swap, true, Some(large_content("c"))),
+        (header, swap, false, Some(large_content("c"))),
+        (header, write_again, false, Some(b"good".to_vec())),
+        (middle, write_again, true, Some(b"good".to_vec())),
+        (header, replace, true, Some(b"good".to_vec())),
+        (header, delete, false, None),
+        (middle, delete, true, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cli = disk.mount_archive(&archive, 0, |command| command)?;
+        let out = &cli.mount_paths[0];
+        fs::write(
+            cli.workspace.path().join("bad_block"),
+            bad_block.to_string(),
+        )?;
+
+        change(out)?;
+        fs::write(out.join("new"), "new")?;
+        fs::rename(out.join("a"), out.join("renamed"))?;
+        File::open(out.join("new"))?.sync_all()?;
+        cli.signal(libc::SIGINT)?;
+        let status = cli.child.wait()?;
+
+        assert_eq!(status.success(), is_successful, "case {case}");
+        assert_eq!(cli.read_from(ARCHIVE, "new")?, b"new");
+        assert_eq!(cli.read_from(ARCHIVE, "renamed")?, large_content("a"));
+        assert_eq!(cli.read_from(ARCHIVE, "c")?, large_content("c"));
+        if let Some(content) = bad_content {
+            // the last version is the one that counts
+            let versions = cli.read_from(ARCHIVE, "bad")?;
+            assert!(versions.ends_with(&content), "case {case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_hides_what_a_disk_can_only_erase_in_part() -> io::Result<()> {
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    let content = vec![b'x'; 2 * 1024 * 1024];
+    header.set_size(content.len() as u64);
+    archive.append_data(&mut header, "bad", &content[..])?;
+    header.set_size(4);
+    for name in ["next", "last"] {
+        archive.append_data(&mut header, name, name.as_bytes())?;
+    }
+    let mut cli = FailingDisk::new()?.mount_archive(&archive.into_inner()?, 0, |c| c)?;
+    let out = &cli.mount_paths[0];
+    // where erasing goes on after the first 1 MB
+    fs::write(cli.workspace.path().join("bad_block"), "256")?;
+
+    for name in ["bad", "next"] {
+        fs::remove_file(out.join(name))?;
+        File::open(out)?.sync_all()?;
+    }
+    cli.signal(libc::SIGINT)?;
+
+    assert!(cli.child.wait()?.success());
+    let extracted = cli.workspace.path().join("extracted");
+    fs::create_dir(&extracted)?;
+    let mut command = Command::new("tar");
+    let command = command.args(["--extract", "--file", "../files.tar"]);
+    assert!(command.current_dir(&extracted).status()?.success());
+    let names = fs::read_dir(&extracted)?.map(|entry| Ok(entry?.file_name()));
+    assert_eq!(names.collect::<io::Result<Vec<_>>>()?, ["last"]);
     Ok(())
 }
 

@@ -7,6 +7,7 @@ use super::tidying::CHEAP_TO_MOVE;
 use super::unsaved::{Unsaved, Written};
 use super::Changes;
 use crate::inode::Inode;
+use crate::tartarfs::disk;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::source::Staged;
 use fuser::Errno;
@@ -49,9 +50,9 @@ pub enum Urgency {
 struct Round {
     waiting: Vec<(Option<Inode>, Reply)>,
     is_last: bool,
-    size: u64,            // of what was written, in bytes
-    disk_space: u64,      // that saving takes
-    lost: HashSet<Inode>, // files to leave out, as the disk has lost some of their edits
+    size: u64,                // of what was written, in bytes
+    disk_space: u64,          // that saving takes
+    left_out: HashSet<Inode>, // as the disk has lost edits of them or can't read what they need
 }
 
 /// What the state had to save at one moment.
@@ -100,7 +101,7 @@ impl Changes {
             // nothing more can be written after an error, so nobody should wait for the rest
             let rest = error.map_or(0, |_| mem::take(&mut state.written));
             let has_postponed = state.has_postponed();
-            let not_saved = state.with_parents(&round.lost);
+            let not_saved = state.with_parents(&round.left_out);
             drop(state);
             self.backlog.start_saving(rest);
             self.backlog.finish_saving(round.size + rest);
@@ -134,13 +135,13 @@ impl Changes {
         archive.check_left_alone()?;
         self.save_round(archive, round)?;
         if round.is_last {
-            self.finish_archive(archive)?;
+            self.finish_archive(archive, round)?;
         }
         if archive.is_changed() {
             self.check_place(round.is_last)?;
         }
         match round.is_last {
-            true => self.check_for_lost(round),
+            true => self.check_complete(archive, round),
             false => Ok(()),
         }
     }
@@ -151,13 +152,20 @@ impl Changes {
     }
 
     /// Have the archive as it should stay.
-    fn finish_archive(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
-        if let Err(e) = self.shrink(archive) {
+    fn finish_archive(&self, archive: &mut ArchiveWriter, round: &Round) -> io::Result<()> {
+        // entries that couldn't be replaced or erased would hide newer ones that move before them
+        let can_move = round.left_out.is_empty() && !archive.has_leftovers();
+        if can_move && let Err(e) = self.shrink(archive) {
             // it has everything already
             warn!("Failed to make the archive smaller: {}", e);
             archive.recover()?;
         }
-        self.move_misplaced(archive)?;
+        match self.move_misplaced(archive) {
+            Err(e) if disk::failed_position(&e).is_some() => {
+                warn!("Failed to have a better order in the archive: {}", e);
+            }
+            result => result?,
+        }
         archive.remove_unfinished_entries()?;
         archive.release_claim()?;
         archive.finish_all_separators(
@@ -229,28 +237,40 @@ impl Changes {
         archive.release_claim()
     }
 
-    fn check_for_lost(&self, round: &Round) -> io::Result<()> {
-        match round.lost.is_empty() {
+    /// Fail if something couldn't be saved or erased.
+    fn check_complete(&self, archive: &ArchiveWriter, round: &Round) -> io::Result<()> {
+        let mut problems = self.state().describe_left_out(&round.left_out);
+        if archive.has_leftovers() {
+            let problem = "the disk can't erase some deleted files or older versions of files";
+            problems.push(problem.to_owned());
+        }
+        match problems.is_empty() {
             true => Ok(()),
-            false => Err(io::Error::other(self.state().describe_lost(&round.lost))),
+            false => Err(io::Error::other(problems.join(", and "))),
         }
     }
 
-    /// Save everything except the files that the disk has lost edits of. Reading them to save them
-    /// can be what tells.
+    /// Save everything except what can't be. Reading something to save it can be what tells.
     fn save_round(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
         loop {
-            round.lost = self.state().files_with_lost_edits();
+            round.left_out = self.state().items_to_leave_out();
             let Err(e) = self.try_save_round(archive, round) else {
                 return Ok(());
             };
             let mut state = self.state_mut();
-            let lost = state.files_with_lost_edits();
-            if lost.is_subset(&round.lost) {
+            let is_noted = state.note_bad_place(&e);
+            let left_out = state.items_to_leave_out();
+            if !is_noted && left_out.is_subset(&round.left_out) {
                 return Err(e);
             }
-            let lost = state.describe_lost(&lost);
-            error!("Failed to save some files: {}: {}", lost, e);
+            match &state.describe_left_out(&left_out)[..] {
+                [] => warn!("Failed to save something, trying again: {}", e),
+                problems => error!(
+                    "Failed to save something: {}: {}",
+                    problems.join(", and "),
+                    e
+                ),
+            }
             state.count_all_space();
         }
     }
@@ -264,7 +284,7 @@ impl Changes {
         debug!("Saving {} items", batch.items.len());
         // deleted entries come later than some that take over their path now, and would hide them
         self.discard_in_order(archive, [batch.uncovered, batch.deleted])?;
-        let mut taken = TakenPaths::new(&batch.moved, &self.archive_file)?;
+        let mut taken = TakenPaths::new(&batch.moved, archive.has_leftovers(), &self.archive_file)?;
         self.replace_headers(archive, &mut batch.items, &mut taken)?;
         let others = self.fill_gaps(archive, batch.items, &taken, round.is_urgent())?;
         self.append(archive, &others, round.is_urgent())
@@ -273,7 +293,8 @@ impl Changes {
     /// Save the original files that have something else over them, before it can be deleted.
     fn save_detached(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
         let mut state = self.state_mut();
-        let detached: Vec<_> = state.detached.iter().copied().collect();
+        let detached = state.detached.iter().copied();
+        let detached: Vec<_> = detached.filter(|i| !state.is_unreadable(*i)).collect();
         let batch: Vec<_> = detached
             .into_iter()
             .filter_map(|inode| state.unsaved_without_edits(inode))
@@ -493,9 +514,10 @@ impl Changes {
             uncovered.extend(state.take_postponed());
         }
         let deleted = mem::take(&mut state.deleted);
-        let unsaved: Vec<_> = state.unsaved.iter().copied().collect();
+        let unsaved = state.unsaved.iter().copied();
+        let unsaved: Vec<_> = unsaved.filter(|i| !state.is_unreadable(*i)).collect();
         let items = unsaved.into_iter().filter_map(|inode| {
-            let is_ready = !round.lost.contains(&inode)
+            let is_ready = !round.left_out.contains(&inode)
                 && (!state.is_open_for_writing(inode)
                     || round.includes_open_file(inode)
                     || state.is_growing_at_end(inode));
@@ -557,8 +579,62 @@ impl State {
         (items, lost)
     }
 
-    fn describe_lost(&self, files: &HashSet<Inode>) -> String {
-        format!("the disk lost the changes to {}", self.describe(files))
+    /// Whether an item needs something of the archive that the disk couldn't read. That can be over
+    /// once the item changes.
+    fn is_unreadable(&self, inode: Inode) -> bool {
+        let item = self.items.get(&inode);
+        self.unreadable
+            .get(&inode)
+            .is_some_and(|version| item.is_some_and(|item| item.version == *version))
+    }
+
+    fn items_to_leave_out(&self) -> HashSet<Inode> {
+        let mut items = self.files_with_lost_edits();
+        let unsaved = self.unsaved.iter().copied();
+        items.extend(unsaved.filter(|i| self.is_unreadable(*i)));
+        items
+    }
+
+    /// Note which item the disk failed for, so that the others can be saved. A new entry can be
+    /// enough for it, unless that needs the same place. Return whether anything is new.
+    fn note_bad_place(&mut self, error: &io::Error) -> bool {
+        let Some(position) = disk::failed_position(error) else {
+            return false;
+        };
+        let item = self.items.iter_mut().find(|(_, item)| {
+            let links = item.names.iter().filter_map(|name| name.link.as_ref());
+            let entries = item.entry.iter().chain(&item.replaced).chain(&item.hidden);
+            let mut entries = entries.chain(links);
+            entries.any(|entry| entry.range().contains(&position))
+        });
+        let Some((inode, item)) = item else {
+            return false;
+        };
+        if item.has_bad_place {
+            return self.unreadable.insert(*inode, item.version) != Some(item.version);
+        }
+        item.has_bad_place = true;
+        item.needs_new_entry = true;
+        true
+    }
+
+    /// Say why some items were left out.
+    fn describe_left_out(&self, items: &HashSet<Inode>) -> Vec<String> {
+        let (lost, unreadable) = items.iter().partition(|inode| self.has_lost_edits(**inode));
+        let reasons = [
+            ("the disk lost the changes to ", lost, ""),
+            (
+                "the disk can't read ",
+                unreadable,
+                ", so it stays as it was",
+            ),
+        ];
+        let reasons = reasons
+            .into_iter()
+            .filter(|(_, items, _): &(_, HashSet<Inode>, _)| !items.is_empty());
+        reasons
+            .map(|(before, items, after)| format!("{before}{}{after}", self.describe(&items)))
+            .collect()
     }
 
     fn describe(&self, files: &HashSet<Inode>) -> String {
@@ -644,6 +720,7 @@ impl State {
         }
         older.append(&mut item.replaced);
         item.needs_new_entry = false;
+        item.has_bad_place = false;
         self.moved.remove(&saved.inode);
         self.detached.remove(&saved.inode);
         if item.version == saved.version.number {

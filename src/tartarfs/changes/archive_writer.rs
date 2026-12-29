@@ -10,6 +10,7 @@ use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use super::postponed::{is_postponed, mark_postponed};
 use super::separators::{Search, Separator};
+use crate::tartarfs::disk;
 use crate::tartarfs::index::{Location, ERASED_LABEL};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -20,6 +21,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use tar::Header;
+use tracing::warn;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
 
@@ -46,6 +48,7 @@ pub struct ArchiveWriter {
     claim: Claim,
     has_unfinished_entries: bool, // after the end, when it was opened
     is_changed: bool,
+    has_leftovers: bool, // that the disk couldn't write over
 }
 
 impl ArchiveWriter {
@@ -90,6 +93,7 @@ impl ArchiveWriter {
             has_unsynced_changes: false,
             has_unfinished_entries,
             is_changed: false,
+            has_leftovers: false,
         };
         if is_new {
             archive.cut(end)?;
@@ -261,9 +265,7 @@ impl ArchiveWriter {
         write_rest: impl FnOnce(&mut EntryWriter) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut old_header = vec![0; header.len()];
-        self.archive_file
-            .as_file()
-            .read_exact_at(&mut old_header, entry.start)?;
+        disk::read_archive(self.archive_file.as_file(), &mut old_header, entry.start)?;
         let is_last = entry.end == self.end;
         let result = self.try_grow(entry, new_end, header, write_rest);
         if result.is_err() {
@@ -408,9 +410,11 @@ impl ArchiveWriter {
             return Ok(());
         }
         for position in self.separators_for(entry) {
-            let mut other = self.header_at(position)?;
-            update_other_version(&mut other, &header);
-            self.archive_file.replace(other.as_bytes(), position)?;
+            let updated = self.header_at(position).and_then(|mut other| {
+                update_other_version(&mut other, &header);
+                self.archive_file.replace(other.as_bytes(), position)
+            });
+            unless_failed_at_position(updated)?;
         }
         Ok(())
     }
@@ -426,9 +430,7 @@ impl ArchiveWriter {
 
     fn header_at(&self, position: u64) -> io::Result<Header> {
         let mut block = [0; BLOCK_SIZE];
-        self.archive_file
-            .as_file()
-            .read_exact_at(&mut block, position)?;
+        disk::read_archive(self.archive_file.as_file(), &mut block, position)?;
         Ok(header_from(&block))
     }
 
@@ -455,9 +457,7 @@ impl ArchiveWriter {
         blocks: &'a [u8],
     ) -> io::Result<Vec<(u64, &'a [u8])>> {
         let mut old_blocks = vec![0; blocks.len()];
-        self.archive_file
-            .as_file()
-            .read_exact_at(&mut old_blocks, start)?;
+        disk::read_archive(self.archive_file.as_file(), &mut old_blocks, start)?;
         let blocks = old_blocks.chunks(BLOCK_SIZE).zip(blocks.chunks(BLOCK_SIZE));
         let positions = (start..).step_by(BLOCK_SIZE);
         let changed = positions
@@ -510,10 +510,49 @@ impl ArchiveWriter {
             end = start;
         }
         self.shorten(end)?;
-        if !self.outdated.is_empty() {
-            self.erase_outdated()?;
+        while !self.outdated.is_empty()
+            && let Err(e) = self.erase_outdated()
+        {
+            self.leave_over(e)?;
         }
         self.finish_separators()
+    }
+
+    /// Leave entries as they are if the disk can't write over them, so that the rest can be erased.
+    fn leave_over(&mut self, error: io::Error) -> io::Result<()> {
+        let position = disk::failed_position(&error);
+        let range = position.and_then(|position| {
+            let (start, end) = self.outdated.range(..=position).next_back()?;
+            (position < *end).then_some(*start..*end)
+        });
+        let Some(range) = range else {
+            return Err(error);
+        };
+        warn!("Failed to erase an entry: {}", error);
+        self.outdated.remove(&range.start);
+        self.outdated_links
+            .retain(|start, _| !range.contains(start));
+        self.has_leftovers |= position == Some(range.start) || !self.hide(&range)?;
+        Ok(())
+    }
+
+    /// Have programs skip a range for good, without the name of a file that could be deleted later.
+    /// Return whether the disk can do that.
+    fn hide(&mut self, range: &Range<u64>) -> io::Result<bool> {
+        let label = encode_label(ERASED_LABEL, range.end - range.start)?;
+        match self.archive_file.write(&label, range.start) {
+            Err(e) if disk::failed_position(&e).is_some() => return Ok(false),
+            result => result?,
+        }
+        let hidden = Ranges::from([(range.start, range.end)]);
+        self.blanks.replace(&hidden, Blanks::default());
+        self.sync()?;
+        Ok(true)
+    }
+
+    /// Whether the archive still has something that should be erased.
+    pub fn has_leftovers(&self) -> bool {
+        self.has_leftovers
     }
 
     /// Remove everything after a position at once.
@@ -690,7 +729,7 @@ impl ArchiveWriter {
                     Some(separator) => &separator.header,
                     None => &encode_comment(BLOCK_SIZE as u64)?,
                 };
-                self.archive_file.replace(header, start)?;
+                unless_failed_at_position(self.archive_file.replace(header, start))?;
                 is_written = true;
             }
             add_block(&mut self.blanks, start, separator.as_ref());
@@ -786,6 +825,14 @@ impl ArchiveWriter {
         self.claim.cut(&self.archive_file, end)?;
         self.archive_file.set_len(end + END_MARKER.len() as u64)?;
         self.archive_file.sync()
+    }
+}
+
+/// Go on if the disk can't have better separators, as only some programs need them.
+fn unless_failed_at_position(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if disk::failed_position(&e).is_some() => Ok(()),
+        result => result,
     }
 }
 

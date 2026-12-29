@@ -25,11 +25,12 @@ pub struct State {
     pub last_listing: u64,
     pub unsaved: BTreeSet<Inode>,
     pub disk_space: Arc<DiskSpace>,
-    pub archive_end: Option<u64>,  // unless something is being saved
-    pub moved: HashSet<Inode>,     // the archive has them at a path that others can take
-    pub detached: HashSet<Inode>,  // the archive has something else over their older entries
-    pub deleted: Vec<Location>,    // entries that the archive still has
-    pub uncovered: Vec<Location>,  // older ones that would show without the deleted ones
+    pub archive_end: Option<u64>, // unless something is being saved
+    pub moved: HashSet<Inode>,    // the archive has them at a path that others can take
+    pub detached: HashSet<Inode>, // the archive has something else over their older entries
+    pub deleted: Vec<Location>,   // entries that the archive still has
+    pub uncovered: Vec<Location>, // older ones that would show without the deleted ones
+    pub unreadable: HashMap<Inode, u64>, // versions that need content which the disk can't read
     pub postponed: HashSet<Inode>, // files with older versions that only wait to be erased
     pub requested: Option<Urgency>,
     pub written: u64, // since saving was last started, in bytes
@@ -44,6 +45,7 @@ pub struct Item {
     pub before_edits: Option<Version>, // what the archive has while there's something staged
     pub entry: Option<Location>,       // the newest version in the archive
     pub needs_new_entry: bool,         // as changing that one wouldn't be enough
+    pub has_bad_place: bool,           // where the disk couldn't read or write an entry of it
     pub hidden: Vec<Location>, // older versions, which only the newest one keeps out of sight
     pub replaced: Vec<Location>, // deleted entries that the archive needs until it has this one
     pub version: u64,
@@ -427,6 +429,7 @@ impl Item {
             before_edits: None,
             entry: None,
             needs_new_entry: false,
+            has_bad_place: false,
             hidden: Vec::new(),
             replaced: Vec::new(),
             version: 0,

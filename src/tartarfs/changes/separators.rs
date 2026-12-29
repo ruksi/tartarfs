@@ -1,5 +1,6 @@
 use super::blanks::{is_inside, Blanks, Ranges};
 use super::entry::{encode_other_version, is_placeholder, repeat_directory, BLOCK_SIZE};
+use crate::tartarfs::disk;
 use crate::tartarfs::index::{path_inside_archive, Location, VOLUME_LABEL};
 use crate::tartarfs::item::link_target;
 use crate::tartarfs::pax_sparse::path_of;
@@ -132,7 +133,9 @@ impl Search<'_> {
         directories: impl IntoIterator<Item = Location>,
     ) -> io::Result<Option<Separator>> {
         for directory in directories {
-            if let Some(header) = repeat_directory(&directory, self.archive_file)? {
+            if let Some(header) =
+                unless_unreadable(repeat_directory(&directory, self.archive_file))?
+            {
                 return Ok(Some(Separator {
                     header,
                     header_of_later: directory.content - BLOCK_SIZE as u64,
@@ -144,8 +147,16 @@ impl Search<'_> {
     }
 
     /// Go through the next entries after a position that have something for programs, and where
-    /// their headers are, until one of them is right.
+    /// their headers are, until one of them is right or the disk can't read one.
     fn find_entry<T>(
+        &self,
+        position: u64,
+        check: impl FnMut(&mut Entry<SkippingReader>, u64) -> io::Result<ControlFlow<T>>,
+    ) -> io::Result<Option<T>> {
+        unless_unreadable(self.try_find_entry(position, check))
+    }
+
+    fn try_find_entry<T>(
         &self,
         position: u64,
         mut check: impl FnMut(&mut Entry<SkippingReader>, u64) -> io::Result<ControlFlow<T>>,
@@ -183,5 +194,12 @@ impl Search<'_> {
         entry_type.is_pax_global_extensions()
             || entry_type.as_byte() == VOLUME_LABEL
             || is_inside(self.changing, header) && is_placeholder(entry.header())
+    }
+}
+
+fn unless_unreadable<T>(found: io::Result<Option<T>>) -> io::Result<Option<T>> {
+    match found {
+        Err(e) if disk::failed_position(&e).is_some() => Ok(None),
+        found => found,
     }
 }

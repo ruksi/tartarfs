@@ -2,6 +2,8 @@ use crate::inode::Inode;
 use crate::tartarfs::THREADS;
 use fuser::Errno;
 use std::collections::VecDeque;
+use std::error::Error;
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::mem;
@@ -26,6 +28,38 @@ const LOCAL_FILESYSTEMS: [u32; 7] = [
     0x2fc1_2fc1, // ZFS, which isn't a part of Linux
 ];
 
+/// Where in a file the disk has failed, as other places can still be fine.
+#[derive(Debug)]
+struct BadPlace {
+    position: u64,
+    error: io::Error,
+}
+
+impl fmt::Display for BadPlace {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+
+impl Error for BadPlace {}
+
+/// Have an error tell where the disk has failed, if that's what it's about.
+pub fn at_position(error: io::Error, position: u64) -> io::Error {
+    match error.raw_os_error() {
+        Some(libc::EIO) => io::Error::other(BadPlace { position, error }),
+        _ => error,
+    }
+}
+
+/// Get where the disk has failed, also if that's only the cause of an error.
+pub fn failed_position(error: &io::Error) -> Option<u64> {
+    let inner = error.get_ref()?;
+    match inner.downcast_ref::<BadPlace>() {
+        Some(place) => Some(place.position),
+        None => failed_position(inner.source()?.downcast_ref()?),
+    }
+}
+
 /// How to fill a buffer from a position of a file.
 pub type ReadAt = fn(&File, &mut [u8], u64) -> io::Result<()>;
 
@@ -48,6 +82,12 @@ struct Waiting {
 
 pub fn read(file: &File, buffer: &mut [u8], position: u64) -> io::Result<()> {
     file.read_exact_at(buffer, position)
+}
+
+/// Read something that others in the archive can do without if the disk fails.
+pub fn read_archive(archive_file: &File, buffer: &mut [u8], position: u64) -> io::Result<()> {
+    let read = archive_file.read_exact_at(buffer, position);
+    read.map_err(|e| at_position(e, position))
 }
 
 /// Read only what the kernel has in memory, or fail with `WouldBlock`.

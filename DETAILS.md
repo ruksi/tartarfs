@@ -10,6 +10,8 @@ The [README](README.md) has what you need to know before using TartarFS. These a
   that's most of the file. If the process is killed during that, what wasn't synced can be a mix of the old and the new.
 - If the disk fails to write changes to a file of over 1 MB before they are saved, syncing the file or a folder that it's
   in fails until you empty or replace the file. The tar file keeps the version from before, and everything else is saved.
+- If the disk can't read a part of the tar file, everything else is saved. Files that need that part stay as they were,
+  and files next to it that you delete can stay in the tar file. The process says so when you unmount and exits with 1.
 - When a program syncs a small file with `fsync`, the version that it replaces is erased up to 5 seconds later, so that
   the program doesn't have to wait for that. If the process is killed before, the older versions of up to 100 files stay
   in the tar file until you mount it with `--write` again.

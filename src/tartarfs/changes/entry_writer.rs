@@ -1,10 +1,10 @@
 use super::archive_file::ArchiveFile;
 use super::claim::Claim;
 use super::entry::BLOCK_SIZE;
+use crate::tartarfs::disk;
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
 
@@ -52,14 +52,14 @@ impl EntryWriter<'_> {
         let missing = (BLOCK_SIZE - self.first_block.len()) as u64;
         let start = range.end.min(range.start + missing);
         let mut first = vec![0; (start - range.start) as usize];
-        file.read_exact_at(&mut first, range.start)?;
+        disk::read_archive(file, &mut first, range.start)?;
         self.write_all(&first)?;
 
         for start in (start..range.end).step_by(BUFFER_SIZE) {
             let count = (range.end - start).min(BUFFER_SIZE as u64);
             let filled = self.buffer.len();
             self.buffer.resize(filled + count as usize, 0);
-            file.read_exact_at(&mut self.buffer[filled..], start)?;
+            disk::read_archive(file, &mut self.buffer[filled..], start)?;
             self.position += count;
             self.flush_if_full()?;
         }

@@ -107,6 +107,7 @@ impl Changes {
                 detached: HashSet::new(),
                 deleted: index.half_erased().to_vec(),
                 uncovered: Vec::new(),
+                unreadable: HashMap::new(),
                 postponed: HashSet::new(),
                 requested: None,
                 written: 0,
