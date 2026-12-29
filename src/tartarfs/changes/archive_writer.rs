@@ -820,12 +820,28 @@ impl ArchiveWriter {
         self.archive_file.unlock();
     }
 
-    /// Leave only the end marker after a position.
+    /// Leave only the end marker after a position. The disk can get the new size of the file without
+    /// the empty blocks at its end, so it needs the first of them before that.
     fn cut(&mut self, end: u64) -> io::Result<()> {
+        let file = self.archive_file.as_file();
+        let is_shorter = end + BLOCK_SIZE as u64 <= file.metadata()?.len();
+        if is_shorter && !has_empty_block(file, end) {
+            // without it, more empty blocks would look like the end of one of several archives
+            if has_empty_block(file, end + BLOCK_SIZE as u64) {
+                self.claim.claim_rest(&self.archive_file, end)?;
+            }
+            unless_failed_at_position(self.archive_file.replace(&[0; BLOCK_SIZE], end))?;
+            self.archive_file.sync()?;
+        }
         self.claim.cut(&self.archive_file, end)?;
         self.archive_file.set_len(end + END_MARKER.len() as u64)?;
         self.archive_file.sync()
     }
+}
+
+fn has_empty_block(file: &File, position: u64) -> bool {
+    let mut block = [1; BLOCK_SIZE];
+    file.read_exact_at(&mut block, position).is_ok() && block == [0; BLOCK_SIZE]
 }
 
 /// Go on if the disk can't have better separators, as only some programs need them.

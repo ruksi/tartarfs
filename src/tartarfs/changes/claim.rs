@@ -45,6 +45,20 @@ impl Claim {
         Ok(())
     }
 
+    /// Claim everything between a new end of the archive and the end of the file, before it's cut.
+    pub fn claim_rest(&self, archive_file: &ArchiveFile, archive_end: u64) -> io::Result<()> {
+        let blocks = archive_file.as_file().metadata()?.len() / BLOCK_SIZE as u64;
+        let position = blocks.saturating_sub(1) * BLOCK_SIZE as u64;
+        if self.is_held() || position <= archive_end {
+            return Ok(());
+        }
+        match archive_file.write(&encode_claim(position)?, position) {
+            Ok(()) => archive_file.sync(),
+            // it only matters if the computer stops before the file is cut
+            Err(_) => Ok(()),
+        }
+    }
+
     fn has(&self, end: u64) -> bool {
         self.position.is_some_and(|position| end <= position)
     }

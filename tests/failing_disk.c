@@ -1,8 +1,12 @@
 // Stands in for a disk that fails once, when loaded with LD_PRELOAD. What a program writes to
 // files.tar gets to disk.tar when the program waits for that. The wait that FAILING_SYNC counts to
 // fails instead, and what it was for never gets there, although files.tar still has it. With
-// KEEPS_LAST_WRITE, only the last part does, as disks can write in any order. With LOSES_UNSAVED, it
+// KEEPS_LAST_WRITE, only the last part does, as disks can write in any order. With FAILS_TWICE, the
+// next wait fails too, without anything getting there. It gets new sizes of files.tar right away, as
+// filesystems have them in their journal, but not that the end of a block is empty after shortening
+// it. With KEEPS_SIZE, it only gets new sizes together with everything else. With LOSES_UNSAVED, it
 // loses what is written to files without a name, which only sync_file_range reports, and only once.
+//
 // Once there's a file called bad_block, it can't read the block of files.tar with that number, or
 // write only a part of it. Writing all of it helps.
 #define _GNU_SOURCE
@@ -24,6 +28,7 @@ struct write {
 
 static struct write *first, **last = &first;
 static int disk = -1, syncs, has_lost;
+static off64_t smallest = -1;  // size since the last sync
 
 static int is_archive(int file) {
   static struct stat archive;
@@ -73,6 +78,14 @@ ssize_t preadv2(int file, const struct iovec *data, int count, off_t start, int 
   return -1;
 }
 
+static void add_write(off64_t start, const void *data, size_t size) {
+  struct write *new = malloc(sizeof *new);
+  *new = (struct write){start, size, malloc(size), NULL};
+  memcpy(new->data, data, size);
+  *last = new;
+  last = &new->next;
+}
+
 ssize_t pwrite64(int file, const void *data, size_t size, off64_t start) {
   ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
   off64_t bad = bad_block(file) * BLOCK_SIZE, end = start + size;
@@ -90,24 +103,40 @@ ssize_t pwrite64(int file, const void *data, size_t size, off64_t start) {
     return written;
   }
   ssize_t written = real(file, data, size, start);
-  if (written > 0 && is_archive(file)) {
-    struct write *new = malloc(sizeof *new);
-    *new = (struct write){start, written, malloc(written), NULL};
-    memcpy(new->data, data, written);
-    *last = new;
-    last = &new->next;
-  }
+  if (written > 0 && is_archive(file)) add_write(start, data, written);
   return written;
 }
 
 int ftruncate64(int file, off64_t size) {
+  static char tail[BLOCK_SIZE], empty[BLOCK_SIZE];  // what the disk has after the end
+  static off64_t end = -1;
+  static ssize_t tail_size;
   int (*real)(int, off64_t) = dlsym(RTLD_NEXT, "ftruncate64");
   if (is_archive(file)) {
     for (struct write *w = first; w; w = w->next) {
       off64_t left = size > w->start ? size - w->start : 0;
       if (left < (off64_t)w->size) w->size = left;
     }
+    if (getenv("KEEPS_SIZE")) {
+      if (smallest < 0 || size < smallest) smallest = size;
+      return real(file, size);
+    }
+    struct stat now;
+    if (fstat(disk, &now)) return -1;
+    if (size < now.st_size) {
+      int readable = open("disk.tar", O_RDONLY | O_CLOEXEC);
+      ssize_t (*read_from)(int, void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pread64");
+      tail_size = read_from(readable, tail, BLOCK_SIZE - size % BLOCK_SIZE, size);
+      close(readable);
+      end = size;
+    }
     if (real(disk, size)) return -1;
+    if (size > now.st_size && end == now.st_size && tail_size > 0) {
+      ssize_t (*write_to)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
+      size_t shown = size - end < tail_size ? size - end : tail_size;
+      if (write_to(disk, tail, shown, end) < 0) return -1;
+      add_write(end, empty, shown);
+    }
   }
   return real(file, size);
 }
@@ -128,10 +157,17 @@ int sync_file_range(int file, off64_t start, off64_t size, unsigned int flags) {
 int fdatasync(int file) {
   ssize_t (*write_to)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
   if (!is_archive(file)) return 0;
-  int fails = ++syncs == atoi(getenv("FAILING_SYNC"));
+  int failing = atoi(getenv("FAILING_SYNC")), is_first = ++syncs == failing;
+  int fails = is_first || (getenv("FAILS_TWICE") && syncs == failing + 1);
+  if (!fails && smallest >= 0) {
+    int (*resize)(int, off64_t) = dlsym(RTLD_NEXT, "ftruncate64");
+    struct stat now;
+    if (resize(disk, smallest) || fstat(file, &now) || resize(disk, now.st_size)) return -1;
+    smallest = -1;
+  }
   for (struct write *w = first, *next; w; w = next) {
     next = w->next;
-    int is_kept = !fails || (!next && getenv("KEEPS_LAST_WRITE"));
+    int is_kept = !fails || (is_first && !next && getenv("KEEPS_LAST_WRITE"));
     if (is_kept && w->size && write_to(disk, w->data, w->size, w->start) < 0) return -1;
     free(w->data);
     free(w);

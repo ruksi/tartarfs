@@ -588,6 +588,49 @@ fn test_syncs_what_a_disk_failed_to_write_before() -> io::Result<()> {
 }
 
 #[test]
+fn test_archive_stays_writable_when_a_change_stops_halfway() -> io::Result<()> {
+    let mut builder = tar::Builder::new(archive_with_file(b"hello")?);
+    builder.get_mut().truncate(1024);
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(5_000);
+    let starts_empty = [[0; 2_500], [b'x'; 2_500]].concat();
+    builder.append_data(&mut header, "starts_empty", &starts_empty[..])?;
+    let archive = builder.into_inner()?;
+    let changes: [fn(&Path) -> io::Result<()>; 2] = [
+        |mount| fs::write(mount.join("new.txt"), [b'x'; 5_000]),
+        |mount| fs::remove_file(mount.join("starts_empty")),
+    ];
+    let disk = FailingDisk::new()?;
+    for (change, sizes) in changes
+        .iter()
+        .flat_map(|c| [(c, "FAILS_TWICE"), (c, "KEEPS_SIZE")])
+    {
+        for failing_sync in 1.. {
+            let mut cli = disk.mount_archive(&archive, failing_sync, |command| {
+                command.env("KEEPS_LAST_WRITE", "").env(sizes, "")
+            })?;
+            change(&cli.mount_paths[0])?;
+            let synced = File::open(&cli.mount_paths[0])?.sync_all();
+            cli.child.kill()?;
+            cli.child.wait()?;
+
+            let written = fs::read(cli.workspace.path().join("disk.tar"))?;
+            assert_eq!(cli.read_from("disk.tar", "greeting.txt")?, b"hello");
+            let again = Cli::start_with(&["--write"], MOUNT, Some(&written))?;
+            assert!(
+                again.wait_for_mount()?,
+                "refused after {failing_sync}, {sizes}"
+            );
+            if synced.is_ok() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_power_cuts_show_no_older_versions() -> io::Result<()> {
     let disk = FailingDisk::new()?;
     for failing_sync in 1.. {
