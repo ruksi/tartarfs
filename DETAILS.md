@@ -15,6 +15,9 @@ The [README](README.md) has what you need to know before using TartarFS. These a
   in the tar file until you mount it with `--write` again.
 - Unmount before you copy or upload the tar file. A copy can be incomplete if changes are being saved meanwhile, which
   can start up to 5 seconds after the last change.
+- You can move or rename the tar file while it's mounted with `--write`. If another program deletes it or puts another
+  file in its place, like some sync tools do, you can't change anything from then on. `files-unsaved.tar` next to it
+  then gets everything when you unmount, and the process says so and exits with 1.
 - If the process is killed, the tar file can have unused space after its end until the next time you change something.
 
 ## Disk Space

@@ -35,7 +35,7 @@ impl Changes {
                 break;
             };
             drop(state);
-            let copy = source.stage_everything(&self.archive_file, &self.staging_directory);
+            let copy = source.stage_everything(&self.archive_file, self.place.directory());
             state = lock_state(self)?;
             let is_same = state
                 .only_in_archive(parent, name)
@@ -175,7 +175,7 @@ impl Changes {
             let newly_staged = match &shared {
                 Some(staged) => staged.clone().write(&edit).map(|()| None),
                 None => source
-                    .stage(&self.archive_file, &self.staging_directory, new_size)
+                    .stage(&self.archive_file, self.place.directory(), new_size)
                     .and_then(|mut staged| staged.write(&edit).map(|()| Some(staged))),
             };
             let mut state = self.changeable_state()?;

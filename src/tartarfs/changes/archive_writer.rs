@@ -160,6 +160,11 @@ impl ArchiveWriter {
         self.end
     }
 
+    /// Whether anything has been saved to it.
+    pub fn is_changed(&self) -> bool {
+        self.is_changed
+    }
+
     pub fn gaps(&self) -> Gaps {
         Gaps::new(self.gaps_in_order().into_iter())
     }

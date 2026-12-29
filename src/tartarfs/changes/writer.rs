@@ -1,5 +1,6 @@
 use super::archive_writer::ArchiveWriter;
 use super::moves::{Moved, TakenPaths};
+use super::place;
 use super::postponed::Outdated;
 use super::state::State;
 use super::tidying::CHEAP_TO_MOVE;
@@ -82,6 +83,11 @@ impl Changes {
             let mut result = self.save_round(&mut archive, &mut round);
             if round.is_last && result.is_ok() {
                 result = self.finish_archive(&mut archive);
+            }
+            if archive.is_changed() {
+                result = result.and_then(|()| self.check_place(round.is_last));
+            }
+            if round.is_last {
                 result = result.and_then(|()| self.check_for_lost(&round));
             }
             let error = result.as_ref().err().map(error_number);
@@ -143,6 +149,26 @@ impl Changes {
             |path| self.state().directory_entry(path),
             || self.state().directory_entries(),
         )
+    }
+
+    /// Fail if what has been saved isn't where it should be. In the end, keep it somewhere else.
+    fn check_place(&self, is_last: bool) -> io::Result<()> {
+        let Err(e) = self.place.check_not_deleted(&self.archive_file) else {
+            return match is_last {
+                true => self.place.check_not_replaced(&self.archive_file),
+                false => Ok(()),
+            };
+        };
+        if !is_last {
+            return Err(e);
+        }
+        let copied = self
+            .place
+            .write_beside(|file| place::copy(&self.archive_file, file));
+        Err(io::Error::other(match copied {
+            Ok(name) => format!("{e}, so everything is in {} instead", name.display()),
+            Err(copy_error) => format!("{e}, and saving everything beside it failed: {copy_error}"),
+        }))
     }
 
     fn check_for_lost(&self, round: &Round) -> io::Result<()> {

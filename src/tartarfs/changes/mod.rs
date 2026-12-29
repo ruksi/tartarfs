@@ -13,6 +13,7 @@ mod gaps;
 mod listing;
 mod moves;
 mod original;
+mod place;
 mod postponed;
 mod records;
 mod separators;
@@ -34,6 +35,7 @@ use entry::BLOCK_SIZE;
 pub use entry::{encode_other_version, is_placeholder, repeat_directory};
 use fuser::{Errno, FileAttr};
 use original::Original;
+pub use place::Place;
 pub use postponed::is_postponed;
 use state::{Item, State};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -57,7 +59,7 @@ const NOT_POISONED: &str = "nothing panics while holding it";
 /// to the archive by a thread of its own.
 pub struct Changes {
     archive_file: Arc<File>,
-    staging_directory: File,
+    place: Place,
     state: RwLock<State>,
     backlog: Arc<Backlog>,
     disk_space: Arc<DiskSpace>,
@@ -67,11 +69,11 @@ pub struct Changes {
 }
 
 impl Changes {
-    /// Large files are staged in the directory, which should be on the disk of the archive.
+    /// Large files are staged in the directory of the archive, as they end up on the same disk.
     pub fn new(
         archive_file: Arc<File>,
         index: Arc<Index>,
-        staging_directory: File,
+        place: Place,
         backlog: Arc<Backlog>,
     ) -> io::Result<Arc<Self>> {
         let comments = index.comments().iter().cloned();
@@ -87,7 +89,7 @@ impl Changes {
         let (requests, received) = mpsc::channel();
         let changes = Arc::new(Changes {
             archive_file,
-            staging_directory,
+            place,
             state: RwLock::new(State {
                 original: Original::new(Arc::clone(&index)),
                 is_original_ready: false,

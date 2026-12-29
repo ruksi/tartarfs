@@ -13,7 +13,7 @@ mod source;
 
 use crate::inode::Inode;
 pub use changes::Backlog;
-use changes::{Changes, NewAttributes};
+use changes::{Changes, NewAttributes, Place};
 use disk::WaitingAnswerers;
 use fuser::{
     AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, InitFlags,
@@ -25,7 +25,6 @@ use index::{Index, ROOT};
 use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -63,17 +62,12 @@ impl TartarFS {
             .truncate(false)
             .open(&archive_path)?;
         lock(archive_file.try_lock())?;
-        let archive_path = archive_path.as_ref().canonicalize()?;
-        // open it now, as it can be mounted over
-        let directory = File::options()
-            .read(true)
-            .custom_flags(libc::O_PATH)
-            .open(archive_path.parent().unwrap_or(Path::new("/")))?;
+        let place = Place::new(archive_path.as_ref())?;
         let mut filesystem = Self::from_file(archive_file)?;
         filesystem.changes = Some(Changes::new(
             Arc::clone(&filesystem.archive_file),
             Arc::clone(&filesystem.index),
-            directory,
+            place,
             backlog,
         )?);
         Ok(filesystem)

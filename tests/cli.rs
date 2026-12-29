@@ -671,6 +671,66 @@ fn test_keeps_the_last_version_of_what_a_disk_lost() -> io::Result<()> {
     Ok(())
 }
 
+/// What another program does in the directory of a mounted archive.
+type Interference<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+
+/// Mount an archive with a file, save another one to it, and let another program do something to it.
+/// Then add a third file, and exit. Return whether syncing that file and exiting succeeded.
+fn change_after(interfere: Interference) -> io::Result<(Cli, bool, bool)> {
+    let archive = archive_with_file(b"hello")?;
+    let mut cli = Cli::start_with(&["--write"], MOUNT, Some(&archive))?;
+    assert!(cli.wait_for_mount()?);
+    let add = |name: &str| {
+        let mut file = File::create(cli.mount_paths[0].join(name))?;
+        file.write_all(name.as_bytes())?;
+        file.sync_all()
+    };
+    add("before.txt")?;
+    interfere(cli.workspace.path())?;
+    let is_synced = add("after.txt").is_ok();
+    cli.signal(libc::SIGINT)?;
+    let is_successful = cli.child.wait()?.success();
+    Ok((cli, is_synced, is_successful))
+}
+
+#[test]
+fn test_keeps_changes_when_the_archive_is_replaced() -> io::Result<()> {
+    let other = archive_with_file(b"other")?;
+    let delete = |directory: &Path| fs::remove_file(directory.join(ARCHIVE));
+    let replace = |directory: &Path| {
+        fs::write(directory.join("other.tar"), &other)?;
+        fs::rename(directory.join("other.tar"), directory.join(ARCHIVE))
+    };
+    let interferences: [Interference; 2] = [&delete, &replace];
+    for interfere in interferences {
+        let (cli, is_synced, is_successful) = change_after(interfere)?;
+
+        assert!(!is_synced && !is_successful, "the changes seem saved");
+        for (name, content) in [
+            ("greeting.txt", "hello"),
+            ("before.txt", "before.txt"),
+            ("after.txt", "after.txt"),
+        ] {
+            let found = cli.read_from("files-unsaved.tar", name)?;
+            assert_eq!(found, content.as_bytes(), "{name}");
+        }
+        let archive = fs::read(cli.workspace.path().join(ARCHIVE));
+        assert!(archive.map_or(true, |content| content == other));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_saves_to_a_moved_archive() -> io::Result<()> {
+    let (cli, is_synced, is_successful) = change_after(&|directory| {
+        fs::rename(directory.join(ARCHIVE), directory.join("moved.tar"))
+    })?;
+
+    assert!(is_synced && is_successful);
+    assert_eq!(cli.read_from("moved.tar", "after.txt")?, b"after.txt");
+    Ok(())
+}
+
 #[test]
 fn test_creates_a_missing_archive() -> io::Result<()> {
     for names in [&["new.txt"][..], &[]] {
