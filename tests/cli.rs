@@ -792,6 +792,31 @@ fn test_hides_what_a_disk_can_only_erase_in_part() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_saves_to_another_archive_if_a_disk_cannot_write() -> io::Result<()> {
+    let archive = archive_with_files(&["a", "b"], b"content")?;
+    let mut cli = FailingDisk::new()?.mount_archive(&archive, 0, |command| command)?;
+    let out = &cli.mount_paths[0];
+    let content = vec![b'x'; 2 * 1024 * 1024];
+    fs::write(out.join("large"), &content)?;
+    File::open(out.join("large"))?.sync_all()?;
+    let end = fs::metadata(cli.workspace.path().join(ARCHIVE))?.len() - 1024;
+    fs::write(
+        cli.workspace.path().join("bad_block"),
+        (end / 4096).to_string(),
+    )?;
+
+    fs::write(out.join("new"), "new")?;
+    let synced = File::open(out.join("new"))?.sync_all();
+    cli.signal(libc::SIGINT)?;
+
+    assert_eq!(synced.unwrap_err().raw_os_error(), Some(libc::EIO));
+    assert!(!cli.child.wait()?.success(), "the failure was not noted");
+    assert_eq!(cli.read_from(ARCHIVE, "a")?, b"content");
+    assert_eq!(cli.read_from("files-unsaved.tar", "new")?, b"new");
+    Ok(())
+}
+
 /// What another program does in the directory of a mounted archive.
 type Interference<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
 

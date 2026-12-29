@@ -84,13 +84,8 @@ impl Changes {
                     archive.leave();
                 },
             );
-            let mut result = self.save(&mut archive, &mut round);
+            let result = self.save(&mut archive, &mut round);
             archive.leave();
-            if round.is_last
-                && let Err(e) = archive.check_left_alone()
-            {
-                result = self.save_changes_beside(e);
-            }
             let error = result.as_ref().err().map(error_number);
             let mut state = self.state_mut();
             state.save_error = error;
@@ -132,8 +127,23 @@ impl Changes {
     }
 
     fn save(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
-        archive.check_left_alone()?;
-        self.save_round(archive, round)?;
+        if let Err(e) = archive.check_left_alone() {
+            let state = self.state();
+            let has_changes = !state.unsaved.is_empty() || !state.deleted.is_empty();
+            drop(state);
+            return match round.is_last {
+                true if has_changes => Err(self.save_changes_beside(&e, false)),
+                true => Ok(()),
+                false => Err(e),
+            };
+        }
+        if let Err(e) = self.save_round(archive, round) {
+            let is_intact = archive.check_left_alone().is_ok();
+            return Err(match round.is_last {
+                true => self.save_changes_beside(&e, is_intact),
+                false => e,
+            });
+        }
         if round.is_last {
             self.finish_archive(archive, round)?;
         }
@@ -194,15 +204,11 @@ impl Changes {
         }))
     }
 
-    /// Save what the archive doesn't have to another one, as it can't be written to anymore.
-    fn save_changes_beside(&self, reason: io::Error) -> io::Result<()> {
-        let state = self.state();
-        if state.unsaved.is_empty() && state.deleted.is_empty() {
-            return Ok(());
-        }
-        drop(state);
+    /// Save what the archive doesn't have to another one, as it can't be written to anymore. Parts
+    /// of files can still come from it if it's intact. Return what to tell about that.
+    fn save_changes_beside(&self, reason: &io::Error, mut is_intact: bool) -> io::Error {
         loop {
-            let (items, lost) = self.state_mut().items_for_other_archive();
+            let (items, lost) = self.state_mut().items_for_other_archive(is_intact);
             let mut message = match items.is_empty() {
                 true => format!("{reason}, so the last changes are lost"),
                 false => match self.place.write_beside(|file| self.write_new(file, &items)) {
@@ -212,6 +218,10 @@ impl Changes {
                     ),
                     // reading an edited file can be what tells that the disk has lost it
                     Err(_) if !self.state().files_with_lost_edits().is_subset(&lost) => continue,
+                    Err(_) if is_intact => {
+                        is_intact = false;
+                        continue;
+                    }
                     Err(e) => {
                         format!("{reason}, and saving new and edited files beside it failed: {e}")
                     }
@@ -220,7 +230,7 @@ impl Changes {
             if !lost.is_empty() {
                 message += &format!(", except for {}", self.state().describe(&lost));
             }
-            return Err(io::Error::other(message));
+            return io::Error::other(message);
         }
     }
 
@@ -560,7 +570,7 @@ impl State {
     }
 
     /// Get what another archive can have, and the edited files that it can't.
-    fn items_for_other_archive(&mut self) -> (Vec<Unsaved>, HashSet<Inode>) {
+    fn items_for_other_archive(&mut self, is_intact: bool) -> (Vec<Unsaved>, HashSet<Inode>) {
         let mut lost = self.files_with_lost_edits();
         let mut items = Vec::new();
         for inode in self.unsaved.clone() {
@@ -568,7 +578,7 @@ impl State {
                 continue;
             };
             let is_edited = unsaved.staged.is_some();
-            match unsaved.for_other_archive() {
+            match unsaved.for_other_archive(is_intact && !self.is_unreadable(inode)) {
                 Some(item) => items.push(item),
                 None if is_edited => {
                     lost.insert(inode);
