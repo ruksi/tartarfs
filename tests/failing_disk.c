@@ -1,7 +1,8 @@
 // Stands in for a disk that fails once, when loaded with LD_PRELOAD. What a program writes to
 // files.tar gets to disk.tar when the program waits for that. The wait that FAILING_SYNC counts to
 // fails instead, and what it was for never gets there, although files.tar still has it. With
-// KEEPS_LAST_WRITE, only the last part does, as disks can write in any order.
+// KEEPS_LAST_WRITE, only the last part does, as disks can write in any order. With LOSES_UNSAVED, it
+// loses what is written to files without a name, which only sync_file_range reports, and only once.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -19,7 +20,7 @@ struct write {
 };
 
 static struct write *first, **last = &first;
-static int disk = -1, syncs;
+static int disk = -1, syncs, has_lost;
 
 static int is_archive(int file) {
   static struct stat archive;
@@ -31,8 +32,20 @@ static int is_archive(int file) {
   return !fstat(file, &other) && other.st_ino == archive.st_ino && other.st_dev == archive.st_dev;
 }
 
+static int loses(int file) {
+  struct stat other;
+  return getenv("LOSES_UNSAVED") && !fstat(file, &other) && !other.st_nlink;
+}
+
 ssize_t pwrite64(int file, const void *data, size_t size, off64_t start) {
   ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
+  if (loses(file)) {
+    has_lost = 1;
+    char *empty = calloc(1, size);
+    ssize_t written = real(file, empty, size, start);
+    free(empty);
+    return written;
+  }
   ssize_t written = real(file, data, size, start);
   if (written > 0 && is_archive(file)) {
     struct write *new = malloc(sizeof *new);
@@ -60,6 +73,13 @@ int ftruncate64(int file, off64_t size) {
 int fallocate64(int file, int mode, off64_t start, off64_t size) {
   errno = EOPNOTSUPP;
   return -1;
+}
+
+int sync_file_range(int file, off64_t start, off64_t size, unsigned int flags) {
+  int fails = has_lost && loses(file);
+  if (fails) has_lost = 0;
+  errno = EIO;
+  return fails ? -1 : 0;
 }
 
 int fdatasync(int file) {

@@ -45,11 +45,12 @@ pub struct Written {
 }
 
 impl State {
-    /// Get an item to save, but only its new names if somebody is editing it.
+    /// Get an item to save, but only its new names if somebody is editing it, or if edits are lost.
     pub fn unsaved_without_edits(&mut self, inode: Inode) -> Option<Unsaved> {
         let unsaved = self.unsaved(inode)?;
         let before_edits = self.items.get(&inode)?.before_edits.clone();
-        match before_edits.filter(|_| self.is_open_for_writing(inode)) {
+        let can_save_edits = !self.is_open_for_writing(inode) && !self.has_lost_edits(inode);
+        match before_edits.filter(|_| !can_save_edits) {
             Some(version) => Some(Unsaved {
                 version,
                 staged: None,

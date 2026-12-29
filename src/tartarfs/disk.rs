@@ -56,6 +56,18 @@ pub fn read_cached(file: &File, buffer: &mut [u8], position: u64) -> io::Result<
     }
 }
 
+/// Fail if the disk couldn't write some of a file since the last call. The kernel tells that only
+/// once, and reading the file can give something else from then on.
+pub fn check_written(file: &File) -> io::Result<()> {
+    // it's told for any range, but only one after the end has nothing to wait for
+    let (start, size) = (libc::off64_t::MAX - 1, 1);
+    let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE;
+    match unsafe { libc::sync_file_range(file.as_raw_fd(), start, size, flags) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// Get how large the filesystem of a file is, and how much of it is free.
 pub fn statistics(file: &File) -> io::Result<libc::statvfs> {
     let mut stats = unsafe { mem::zeroed() };

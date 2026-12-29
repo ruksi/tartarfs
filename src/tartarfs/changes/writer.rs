@@ -7,9 +7,11 @@ use super::unsaved::{Unsaved, Written};
 use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::index::Location;
+use crate::tartarfs::source::Staged;
 use fuser::Errno;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::iter;
 use std::mem;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -44,8 +46,9 @@ pub enum Urgency {
 struct Round {
     waiting: Vec<(Option<Inode>, Reply)>,
     is_last: bool,
-    size: u64,       // of what was written, in bytes
-    disk_space: u64, // that saving takes
+    size: u64,            // of what was written, in bytes
+    disk_space: u64,      // that saving takes
+    lost: HashSet<Inode>, // files to leave out, as the disk has lost some of their edits
 }
 
 /// What the state had to save at one moment.
@@ -54,6 +57,7 @@ struct Batch {
     moved: Vec<Moved>,
     uncovered: Vec<Location>, // to erase before the deleted ones
     deleted: Vec<Location>,
+    size: u64, // of what was written since the last one, in bytes
 }
 
 impl Changes {
@@ -78,6 +82,7 @@ impl Changes {
             let mut result = self.save_round(&mut archive, &mut round);
             if round.is_last && result.is_ok() {
                 result = self.finish_archive(&mut archive);
+                result = result.and_then(|()| self.check_for_lost(&round));
             }
             let error = result.as_ref().err().map(error_number);
             let mut state = self.state_mut();
@@ -89,6 +94,7 @@ impl Changes {
             // nothing more can be written after an error, so nobody should wait for the rest
             let rest = error.map_or(0, |_| mem::take(&mut state.written));
             let has_postponed = state.has_postponed();
+            let not_saved = state.with_parents(&round.lost);
             drop(state);
             self.backlog.start_saving(rest);
             self.backlog.finish_saving(round.size + rest);
@@ -98,7 +104,9 @@ impl Changes {
                 self.disk_space
                     .note_largest_gap(archive.largest_gap_on_disk());
             }
-            for (_, reply) in round.waiting {
+            for (inode, reply) in round.waiting {
+                let is_lost = inode.is_some_and(|inode| not_saved.contains(&inode));
+                let error = error.or(is_lost.then_some(Errno::EIO));
                 reply(error.map_or(Ok(()), Err));
             }
             if let Err(e) = &result {
@@ -137,11 +145,38 @@ impl Changes {
         )
     }
 
+    fn check_for_lost(&self, round: &Round) -> io::Result<()> {
+        match round.lost.is_empty() {
+            true => Ok(()),
+            false => Err(io::Error::other(self.state().describe_lost(&round.lost))),
+        }
+    }
+
+    /// Save everything except the files that the disk has lost edits of. Reading them to save them
+    /// can be what tells.
     fn save_round(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
+        loop {
+            round.lost = self.state().files_with_lost_edits();
+            let Err(e) = self.try_save_round(archive, round) else {
+                return Ok(());
+            };
+            let mut state = self.state_mut();
+            let lost = state.files_with_lost_edits();
+            if lost.is_subset(&round.lost) {
+                return Err(e);
+            }
+            let lost = state.describe_lost(&lost);
+            error!("Failed to save some files: {}: {}", lost, e);
+            state.count_all_space();
+        }
+    }
+
+    fn try_save_round(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
         archive.recover()?;
         self.save_detached(archive, round)?;
         let mut batch = self.take_batch(round);
-        self.backlog.start_saving(round.size);
+        self.backlog.start_saving(batch.size);
+        round.size += batch.size;
         debug!("Saving {} items", batch.items.len());
         // deleted entries come later than some that take over their path now, and would hide them
         self.discard_in_order(archive, [batch.uncovered, batch.deleted])?;
@@ -368,7 +403,7 @@ impl Changes {
             state.forget_deleted();
         }
         state.requested = None;
-        round.size = mem::take(&mut state.written);
+        let size = mem::take(&mut state.written);
         let mut uncovered = mem::take(&mut state.uncovered);
         if !round.is_urgent() {
             uncovered.extend(state.take_postponed());
@@ -376,9 +411,10 @@ impl Changes {
         let deleted = mem::take(&mut state.deleted);
         let unsaved: Vec<_> = state.unsaved.iter().copied().collect();
         let items = unsaved.into_iter().filter_map(|inode| {
-            let is_ready = !state.is_open_for_writing(inode)
-                || round.includes_open_file(inode)
-                || state.is_growing_at_end(inode);
+            let is_ready = !round.lost.contains(&inode)
+                && (!state.is_open_for_writing(inode)
+                    || round.includes_open_file(inode)
+                    || state.is_growing_at_end(inode));
             match is_ready {
                 true => state.unsaved(inode),
                 false if state.can_be_hidden(inode) => state.unsaved_without_edits(inode),
@@ -393,6 +429,7 @@ impl Changes {
             moved: state.moved_items(),
             uncovered,
             deleted,
+            size,
         }
     }
 }
@@ -403,6 +440,30 @@ impl State {
             true => Urgency::Soon,
             false => Urgency::Now,
         }
+    }
+
+    pub fn has_lost_edits(&self, inode: Inode) -> bool {
+        let item = self.items.get(&inode).filter(|item| !item.is_deleted());
+        let staged = item.and_then(|item| item.staged.as_ref());
+        staged.is_some_and(Staged::has_lost_edits)
+    }
+
+    fn files_with_lost_edits(&self) -> HashSet<Inode> {
+        let unsaved = self.unsaved.iter().copied();
+        unsaved.filter(|i| self.has_lost_edits(*i)).collect()
+    }
+
+    fn describe_lost(&self, files: &HashSet<Inode>) -> String {
+        let paths = files.iter().filter_map(|inode| self.path(*inode));
+        let mut paths: Vec<_> = paths.map(|path| path.display().to_string()).collect();
+        paths.sort_unstable();
+        format!("the disk lost the changes to {}", paths.join(", "))
+    }
+
+    /// Get items with all the directories that they are in.
+    fn with_parents(&self, items: &HashSet<Inode>) -> HashSet<Inode> {
+        let parents = |inode: &Inode| iter::successors(Some(*inode), |i| self.parent(*i));
+        items.iter().flat_map(parents).collect()
     }
 
     /// Whether the archive has an item at a path that others can take, and would then lose it.

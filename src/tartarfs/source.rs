@@ -7,12 +7,14 @@ use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Files larger than this don't stay in memory.
 pub const MEMORY_LIMIT: u64 = 1024 * 1024;
 
 const COPY_SIZE: usize = 1024 * 1024;
+
+const NOT_POISONED: &str = "nothing panics while holding it";
 
 /// The content of a file that has been edited, as long as the archive doesn't have it.
 #[derive(Clone)]
@@ -26,7 +28,13 @@ pub struct Staged {
 #[derive(Clone)]
 enum Store {
     InMemory(Arc<Vec<u8>>),
-    OnDisk(Arc<File>), // has only what has been edited
+    OnDisk(Arc<StagingFile>), // has only what has been edited
+}
+
+/// A file without a name, so that it goes away with the program.
+struct StagingFile {
+    file: File,
+    has_lost: Mutex<bool>, // some of what was written to it
 }
 
 /// Where the content of a file was when somebody looked.
@@ -81,11 +89,11 @@ impl Source {
             Store::InMemory(content) => {
                 Ok(content[range.start as usize..range.end as usize].to_vec())
             }
-            Store::OnDisk(file) => {
+            Store::OnDisk(staging) => {
                 let mut data = Vec::with_capacity((range.end - range.start) as usize);
                 for (part, is_edited) in staged.edited.split(range) {
                     data.extend(match is_edited {
-                        true => read_with_zeros(file, part, read_at)?,
+                        true => read_with_zeros(&staging.file, part, read_at)?,
                         false => self.archived.read(archive_file, part, read_at)?,
                     });
                 }
@@ -149,6 +157,11 @@ impl Source {
             true => Store::InMemory(Arc::new(self.read(archive_file, 0..size, disk::read)?)),
             false => Store::OnDisk(self.copy(&edited, archive_file, directory)?),
         };
+        if let Some(Store::OnDisk(copied)) = self.staged.as_ref().map(|staged| &staged.store)
+            && edited.size() > 0
+        {
+            copied.check()?;
+        }
         Ok(Staged {
             store,
             edited: Arc::new(edited),
@@ -174,9 +187,13 @@ impl Source {
         })
     }
 
-    /// Copy parts to the same places in a file without a name, so that it goes away with the
-    /// program.
-    fn copy(&self, parts: &Ranges, archive_file: &File, directory: &File) -> io::Result<Arc<File>> {
+    /// Copy parts to the same places in a new file.
+    fn copy(
+        &self,
+        parts: &Ranges,
+        archive_file: &File,
+        directory: &File,
+    ) -> io::Result<Arc<StagingFile>> {
         let directory = format!("/proc/self/fd/{}", directory.as_raw_fd());
         let file = tempfile::tempfile_in(directory).or_else(|_| tempfile::tempfile())?;
         for part in parts.iter() {
@@ -186,7 +203,10 @@ impl Source {
                 file.write_all_at(&content, start)?;
             }
         }
-        Ok(Arc::new(file))
+        Ok(Arc::new(StagingFile {
+            file,
+            has_lost: Mutex::default(),
+        }))
     }
 
     /// Whether nothing has happened to the file between two looks at it.
@@ -219,9 +239,31 @@ impl Archived {
     }
 }
 
+impl StagingFile {
+    /// Fail if what was read before this can be something else than what was written.
+    fn check(&self) -> io::Result<()> {
+        // others wait for what the kernel says, as it doesn't say it again
+        let mut has_lost = self.has_lost.lock().expect(NOT_POISONED);
+        let checked = match *has_lost {
+            true => Err(io::Error::from_raw_os_error(libc::EIO)),
+            false => disk::check_written(&self.file),
+        };
+        *has_lost = checked.is_err();
+        checked
+    }
+}
+
 impl Staged {
     pub fn is_in_memory(&self) -> bool {
         matches!(self.store, Store::InMemory(_))
+    }
+
+    /// Whether the disk is known to have lost some of the content.
+    pub fn has_lost_edits(&self) -> bool {
+        match &self.store {
+            Store::InMemory(_) => false,
+            Store::OnDisk(staging) => *staging.has_lost.lock().expect(NOT_POISONED),
+        }
     }
 
     /// Get a copy that only knows of the edits in a range.
@@ -250,7 +292,9 @@ impl Staged {
                 Arc::make_mut(content).resize(*size as usize, 0);
                 Ok(())
             }
-            (Store::OnDisk(file), Edit::Write { offset, data }) => file.write_all_at(data, *offset),
+            (Store::OnDisk(staging), Edit::Write { offset, data }) => {
+                staging.file.write_all_at(data, *offset)
+            }
             (Store::OnDisk(_), Edit::Resize { .. }) => Ok(()), // reading past the end gives zeros
         }
     }
@@ -278,7 +322,7 @@ impl Staged {
         &self.edited
     }
 
-    /// Go through a range that has been edited.
+    /// Go through a range that has been edited, unless the disk has lost something.
     pub fn read_edited(
         &self,
         range: Range<u64>,
@@ -289,9 +333,11 @@ impl Staged {
                 &content[range.start as usize..range.end as usize],
                 range.start,
             ),
-            Store::OnDisk(file) => range.clone().step_by(COPY_SIZE).try_for_each(|start| {
+            Store::OnDisk(staging) => range.clone().step_by(COPY_SIZE).try_for_each(|start| {
                 let end = range.end.min(start + COPY_SIZE as u64);
-                write(&read_with_zeros(file, start..end, disk::read)?, start)
+                let content = read_with_zeros(&staging.file, start..end, disk::read)?;
+                staging.check()?;
+                write(&content, start)
             }),
         }
     }

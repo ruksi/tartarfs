@@ -624,6 +624,54 @@ fn test_power_cuts_show_no_older_versions() -> io::Result<()> {
 }
 
 #[test]
+fn test_keeps_the_last_version_of_what_a_disk_lost() -> io::Result<()> {
+    let disk = FailingDisk::new()?;
+    let mut cli = disk.mount(0, |command| command.env("LOSES_UNSAVED", ""))?;
+    let path = |name: &str| cli.mount_paths[0].join(name);
+    let edit = |name, content: &[u8]| {
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        let file = options.open(path(name))?;
+        file.write_all_at(content, 0)?;
+        Ok::<_, io::Error>(file)
+    };
+
+    let too_large_for_memory = vec![b'x'; 2 * 1024 * 1024];
+    for name in ["new.bin", "rewritten.bin"] {
+        let file = edit(name, &too_large_for_memory)?;
+        for _ in 0..2 {
+            let synced = file.sync_all();
+            assert_eq!(synced.unwrap_err().raw_os_error(), Some(libc::EIO));
+        }
+    }
+    fs::rename(path("new.bin"), path("other.txt"))?;
+    let shortened = edit("rewritten.bin", b"")?.set_len(5);
+    File::create(path("rewritten.bin"))?;
+    edit("rewritten.bin", b"small")?.sync_all()?;
+    let synced = File::open(&cli.mount_paths[0])?.sync_all();
+    edit("greeting.txt", &too_large_for_memory)?;
+    edit("unrelated.txt", b"new")?;
+    cli.signal(libc::SIGINT)?;
+
+    for result in [shortened, synced] {
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
+    }
+    assert!(
+        !cli.child.wait()?.success(),
+        "the lost files were not noted"
+    );
+    for (name, content) in [
+        ("greeting.txt", "hello"),
+        ("other.txt", "other"),
+        ("rewritten.bin", "small"),
+        ("unrelated.txt", "new"),
+    ] {
+        assert_eq!(cli.read_from(ARCHIVE, name)?, content.as_bytes(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_creates_a_missing_archive() -> io::Result<()> {
     for names in [&["new.txt"][..], &[]] {
         let mut cli = Cli::start_with(&["--write"], MOUNT, None)?;
