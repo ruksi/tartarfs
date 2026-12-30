@@ -7,13 +7,13 @@
 // it. With KEEPS_SIZE, it only gets new sizes together with everything else. With LOSES_UNSAVED, it
 // loses what is written to files without a name, which only sync_file_range reports, and only once.
 //
-//
 // Once there's a file called bad_block, it can't read the block of files.tar with that number, or
 // write only a part of it. Writing all of it helps.
 //
 // With IS_SMB, files.tar is on a network drive. Once there's a file called is_gone, another computer
 // has deleted it, so that nothing can tell its size anymore. If is_gone has "writing" in it, writing
-// fails too, and if it has "resizing", only setting the size does.
+// fails too, and if it has "resizing", only setting the size does. If it has "network", the network
+// is gone instead, and failed_writes gets a byte for everything that couldn't be written.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -73,6 +73,11 @@ static int is_gone(int file, const char *how) {
 
 int statx(int file, const char *path, int flags, unsigned int mask, struct statx *found) {
   int (*real)(int, const char *, int, unsigned int, struct statx *) = dlsym(RTLD_NEXT, "statx");
+  // the kernel remembers the rest
+  if (!*path && (flags & AT_STATX_FORCE_SYNC) && is_gone(file, "network")) {
+    errno = EIO;
+    return -1;
+  }
   if (!*path && (is_gone(file, "") || is_gone(file, "writing"))) {
     errno = ENOENT;
     return -1;
@@ -119,6 +124,13 @@ static void add_write(off64_t start, const void *data, size_t size) {
 
 ssize_t pwrite64(int file, const void *data, size_t size, off64_t start) {
   ssize_t (*real)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
+  if (is_gone(file, "network")) {
+    int failed = open("failed_writes", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    real(failed, "x", 1, 0);
+    close(failed);
+    errno = EIO;
+    return -1;
+  }
   if (is_gone(file, "writing")) {
     errno = ENOENT;
     return -1;

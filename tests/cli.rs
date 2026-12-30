@@ -938,6 +938,28 @@ fn test_keeps_changes_when_a_network_drive_lost_the_archive() -> io::Result<()> 
 }
 
 #[test]
+fn test_does_not_try_every_file_without_a_network() -> io::Result<()> {
+    let names: Vec<_> = (0..50).map(|number| format!("{number}.txt")).collect();
+    let paths: Vec<_> = names.iter().map(String::as_str).collect();
+    let archive = archive_with_files(&paths, b"content")?;
+    let disk = FailingDisk::new()?;
+    let mut cli = disk.mount_archive(&archive, 0, |command| command.env("IS_SMB", ""))?;
+    fs::write(cli.workspace.path().join("is_gone"), "network")?;
+    for path in paths {
+        fs::set_permissions(
+            cli.mount_paths[0].join(path),
+            fs::Permissions::from_mode(0o600),
+        )?;
+    }
+    cli.signal(libc::SIGINT)?;
+
+    assert!(!cli.child.wait()?.success(), "the failure was not noted");
+    let failed_writes = fs::metadata(cli.workspace.path().join("failed_writes"))?.len();
+    assert!(failed_writes < 10, "tried {failed_writes} times");
+    Ok(())
+}
+
+#[test]
 fn test_keeps_what_another_program_writes_to_the_archive() -> io::Result<()> {
     let other = archive_with_file(b"other")?;
     let overwrite = |directory: &Path| fs::write(directory.join(ARCHIVE), &other);

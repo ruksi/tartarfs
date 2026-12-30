@@ -46,10 +46,13 @@ impl fmt::Display for BadPlace {
 
 impl Error for BadPlace {}
 
-/// Have an error tell where the disk has failed, if that's what it's about.
-pub fn at_position(error: io::Error, position: u64) -> io::Error {
+/// Have an error tell where the disk has failed, if that's what it's about. Without the network, all
+/// of a network drive fails.
+pub fn at_position(file: &File, error: io::Error, position: u64) -> io::Error {
     match error.raw_os_error() {
-        Some(libc::EIO) => io::Error::other(BadPlace { position, error }),
+        Some(libc::EIO) if count_links(file).is_ok() => {
+            io::Error::other(BadPlace { position, error })
+        }
         _ => error,
     }
 }
@@ -90,7 +93,7 @@ pub fn read(file: &File, buffer: &mut [u8], position: u64) -> io::Result<()> {
 /// Read something that others in the archive can do without if the disk fails.
 pub fn read_archive(archive_file: &File, buffer: &mut [u8], position: u64) -> io::Result<()> {
     let read = archive_file.read_exact_at(buffer, position);
-    read.map_err(|e| at_position(e, position))
+    read.map_err(|e| at_position(archive_file, e, position))
 }
 
 /// Read only what the kernel has in memory, or fail with `WouldBlock`.

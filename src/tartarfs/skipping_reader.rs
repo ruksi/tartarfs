@@ -64,7 +64,7 @@ impl Read for PositionedReader<'_> {
             read_ahead::load(self.file, ahead.advance(range));
         }
         let read = self.file.read_at(buffer, self.position);
-        let count = read.map_err(|e| disk::at_position(e, self.position))?;
+        let count = read.map_err(|e| disk::at_position(self.file, e, self.position))?;
         self.position += count as u64;
         Ok(count)
     }
