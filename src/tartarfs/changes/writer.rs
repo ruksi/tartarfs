@@ -143,8 +143,9 @@ impl Changes {
                 false => Err(e),
             };
         }
-        if let Err(e) = self.save_round(archive, round) {
-            if !round.is_last {
+        let is_last = round.is_last;
+        if let Err(e) = self.again_if_last(is_last, || self.save_round(archive, round)) {
+            if !is_last {
                 return Err(e);
             }
             let is_intact = archive.check_left_alone().is_ok();
@@ -154,7 +155,10 @@ impl Changes {
             });
         }
         if round.is_last {
-            self.finish_archive(archive, round)?;
+            self.again_if_last(true, || {
+                archive.recover()?;
+                self.finish_archive(archive, round)
+            })?;
         }
         if archive.is_changed() {
             self.check_place(round.is_last)?;
@@ -162,6 +166,22 @@ impl Changes {
         match round.is_last {
             true => self.check_complete(archive, round),
             false => Ok(()),
+        }
+    }
+
+    /// Try twice when no later round could, unless the archive can't be reached at all. Linux can
+    /// tell about an outage of a network drive only once it's over.
+    fn again_if_last(
+        &self,
+        is_last: bool,
+        mut save: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        match save() {
+            Err(e) if is_last && self.place.check_not_deleted(&self.archive_file).is_ok() => {
+                warn!("Failed to save the last changes, trying again: {}", e);
+                save()
+            }
+            result => result,
         }
     }
 

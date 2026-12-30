@@ -588,6 +588,23 @@ fn test_syncs_what_a_disk_failed_to_write_before() -> io::Result<()> {
 }
 
 #[test]
+fn test_saves_again_if_a_disk_only_failed_once_when_exiting() -> io::Result<()> {
+    let disk = FailingDisk::new()?;
+    for failing_sync in 1..10 {
+        let mut cli = disk.mount(failing_sync, |command| command)?;
+        fs::write(cli.mount_paths[0].join("new.txt"), "new")?;
+        fs::remove_file(cli.mount_paths[0].join("link.1"))?;
+        cli.signal(libc::SIGINT)?;
+
+        assert!(cli.child.wait()?.success(), "failure {failing_sync}");
+        let read = |name| fs::read(cli.workspace.path().join(name));
+        assert!(read(ARCHIVE)? == read("disk.tar")?, "{failing_sync}");
+        assert_eq!(cli.read_from(ARCHIVE, "new.txt")?, b"new");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_archive_stays_writable_when_a_change_stops_halfway() -> io::Result<()> {
     let mut builder = tar::Builder::new(archive_with_file(b"hello")?);
     builder.get_mut().truncate(1024);
