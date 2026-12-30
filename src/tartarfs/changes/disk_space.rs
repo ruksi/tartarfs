@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io;
 use std::mem;
 use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 /// How much of the disk is left alone, for what isn't counted, like what the filesystem itself needs
 /// and what makes an archive smaller when unmounting.
@@ -44,6 +45,7 @@ struct Known {
     free: u64,        // when it was last measured, in bytes
     needed: u64,      // to save what the archives don't have yet
     largest_gap: u64, // that is on the disk, in the archive that was last saved for lack of space
+    measured_at: Option<Instant>,
 }
 
 /// The space that a change takes.
@@ -63,7 +65,14 @@ impl DiskSpace {
     pub fn measure(&self, measure: MeasureFreeSpace, archive_file: &File) {
         // if there's no telling, only saving finds out that the disk is full
         let free = measure(archive_file).unwrap_or(u64::MAX);
-        self.known.lock().expect(NOT_POISONED).free = free.saturating_sub(LEFT_FREE);
+        let mut known = self.known.lock().expect(NOT_POISONED);
+        known.free = free.saturating_sub(LEFT_FREE);
+        known.measured_at = Some(Instant::now());
+    }
+
+    pub fn was_measured_within(&self, time: Duration) -> bool {
+        let measured_at = self.known.lock().expect(NOT_POISONED).measured_at;
+        measured_at.is_some_and(|measured_at| measured_at.elapsed() < time)
     }
 
     pub fn note_largest_gap(&self, size: u64) {

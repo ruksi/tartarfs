@@ -11,17 +11,32 @@ use std::path::{Path, PathBuf};
 pub struct Place {
     path: PathBuf,
     directory: File,
+    is_local: bool, // asked only once, as a network drive takes a while to answer
+    is_on_smb: bool,
 }
 
 impl Place {
-    pub fn new(archive_path: &Path) -> io::Result<Self> {
+    pub fn new(archive_path: &Path, archive_file: &File) -> io::Result<Self> {
         let path = archive_path.canonicalize()?;
         // open it now, as it can be mounted over
         let directory = File::options()
             .read(true)
             .custom_flags(libc::O_PATH)
             .open(path.parent().unwrap_or(Path::new("/")))?;
-        Ok(Self { path, directory })
+        Ok(Self {
+            path,
+            directory,
+            is_local: disk::is_local(archive_file)?,
+            is_on_smb: disk::is_on_smb(archive_file)?,
+        })
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.is_local
+    }
+
+    pub fn is_on_smb(&self) -> bool {
+        self.is_on_smb
     }
 
     pub fn directory(&self) -> &File {
@@ -31,7 +46,7 @@ impl Place {
     /// Fail if no known path leads to the archive anymore, which can mean that it goes away with
     /// the program.
     pub fn check_not_deleted(&self, archive_file: &File) -> io::Result<()> {
-        let has_no_links = disk::has_no_links(archive_file)?;
+        let has_no_links = disk::has_no_links(archive_file, self.is_on_smb)?;
         if !has_no_links && self.has(archive_file) {
             return Ok(());
         }

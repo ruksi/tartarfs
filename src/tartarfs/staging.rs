@@ -42,10 +42,10 @@ pub struct StagingFile {
 impl StagingArea {
     /// Files are next to the archive, as they end up on the same disk. An SMB server deletes the ones
     /// without a name when the network is gone, so they are on this computer then if they can.
-    pub fn new(archive_file: &File, directory: &File) -> io::Result<Self> {
-        let local_disk = match disk::is_on_smb(archive_file) {
-            Ok(true) => LocalDisk::find().ok(),
-            _ => None,
+    pub fn new(directory: &File, is_on_smb: bool) -> io::Result<Self> {
+        let local_disk = match is_on_smb {
+            true => LocalDisk::find().ok(),
+            false => None,
         };
         Ok(StagingArea {
             directory: directory.try_clone()?,

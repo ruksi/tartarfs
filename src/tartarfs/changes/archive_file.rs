@@ -16,6 +16,7 @@ const MOST_REPLACED: usize = 16 * 1024;
 /// The file of an archive, which everything that is saved goes through.
 pub struct ArchiveFile {
     file: Arc<File>,
+    is_local: bool,
     can_have_holes: Cell<bool>, // so that large gaps take hardly any space on the disk
     replaced: RefCell<BTreeMap<u64, Vec<u8>>>, // by position, since the last sync
     has_failed: Cell<bool>,     // so that the disk can lack anything since the last sync
@@ -32,8 +33,10 @@ struct Stamp {
 
 impl ArchiveFile {
     pub fn new(file: Arc<File>) -> io::Result<Self> {
+        let is_local = disk::is_local(&file)?;
         Ok(ArchiveFile {
-            left_as: Cell::new(Stamp::of(&file)?),
+            is_local,
+            left_as: Cell::new(Stamp::of(&file, is_local)?),
             is_left: Cell::new(true),
             file,
             can_have_holes: Cell::new(true),
@@ -45,7 +48,7 @@ impl ArchiveFile {
     /// Note that nothing is written for now, so that others can be told apart until the next write.
     pub fn leave(&self) {
         if !self.is_left.get()
-            && let Ok(stamp) = Stamp::of(&self.file)
+            && let Ok(stamp) = Stamp::of(&self.file, self.is_local)
         {
             self.left_as.set(stamp);
             self.is_left.set(true);
@@ -57,7 +60,7 @@ impl ArchiveFile {
         if !self.is_left.get() {
             return Ok(());
         }
-        match Stamp::of(&self.file) {
+        match Stamp::of(&self.file, self.is_local) {
             Ok(stamp) if stamp != self.left_as.get() => Err(io::Error::other(
                 "another program changed it while it was mounted",
             )),
@@ -174,12 +177,12 @@ impl ArchiveFile {
 }
 
 impl Stamp {
-    fn of(file: &File) -> io::Result<Self> {
+    fn of(file: &File, is_local: bool) -> io::Result<Self> {
         let metadata = file.metadata()?;
         let modified = (metadata.mtime(), metadata.mtime_nsec());
         Ok(Stamp {
             size: metadata.len(),
-            modified: disk::is_local(file)?.then_some(modified),
+            modified: is_local.then_some(modified),
         })
     }
 }

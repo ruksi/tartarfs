@@ -88,7 +88,7 @@ impl Changes {
         let archive_end = Some(index.end());
         let disk_space = backlog.disk_space_of(&archive_file)?;
         disk_space.measure(backlog.measure_free_space, &archive_file);
-        let staging_area = StagingArea::new(&archive_file, place.directory())?;
+        let staging_area = StagingArea::new(place.directory(), place.is_on_smb())?;
         let (requests, received) = mpsc::channel();
         let changes = Arc::new(Changes {
             archive_file,

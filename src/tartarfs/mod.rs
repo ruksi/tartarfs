@@ -63,7 +63,7 @@ impl TartarFS {
             .truncate(false)
             .open(&archive_path)?;
         lock(archive_file.try_lock())?;
-        let place = Place::new(archive_path.as_ref())?;
+        let place = Place::new(archive_path.as_ref(), &archive_file)?;
         let mut filesystem = Self::from_file(archive_file)?;
         filesystem.changes = Some(Changes::new(
             Arc::clone(&filesystem.archive_file),

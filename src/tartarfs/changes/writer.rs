@@ -75,7 +75,11 @@ impl Changes {
             let mut round = wait_for_round(
                 &requests,
                 save_at,
-                || self.measure_disk_space(),
+                || {
+                    if !self.has_recent_disk_space() {
+                        self.measure_disk_space();
+                    }
+                },
                 || {
                     let synced = archive.sync_changes();
                     if let Err(e) = synced.and_then(|()| archive.release_claim()) {
@@ -101,7 +105,10 @@ impl Changes {
             drop(state);
             self.backlog.start_saving(rest);
             self.backlog.finish_saving(round.size + rest);
-            self.measure_disk_space();
+            match result.is_ok() && round.is_urgent() && self.has_recent_disk_space() {
+                true => self.disk_space.use_up(round.disk_space),
+                false => self.measure_disk_space(),
+            }
             self.disk_space.count(round.disk_space, 0);
             if round.includes_everything() {
                 self.disk_space
@@ -185,6 +192,12 @@ impl Changes {
             }
             result => result,
         }
+    }
+
+    /// Whether it's better to go on with the last free space, which a network drive takes a while to
+    /// tell. It's only too low then, unless another program has filled the disk since.
+    fn has_recent_disk_space(&self) -> bool {
+        !self.place.is_local() && self.disk_space.was_measured_within(SAVE_DELAY)
     }
 
     fn measure_disk_space(&self) {

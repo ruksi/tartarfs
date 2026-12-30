@@ -160,9 +160,9 @@ fn filesystem(file: &File) -> io::Result<u32> {
 }
 
 /// Whether an open file has been deleted, also by another computer if it's on a network drive.
-pub fn has_no_links(file: &File) -> io::Result<bool> {
+pub fn has_no_links(file: &File, is_on_smb: bool) -> io::Result<bool> {
     let has_links = count_links(file).and_then(|count| {
-        if count > 0 && is_on_smb(file)? {
+        if count > 0 && is_on_smb {
             // the server doesn't tell about files that it has deleted, but can't resize them
             file.set_len(file.metadata()?.len())?;
         }
