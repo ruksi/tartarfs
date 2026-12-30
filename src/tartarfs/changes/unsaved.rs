@@ -258,15 +258,17 @@ impl Unsaved {
         Ok(is_replaced)
     }
 
-    /// Get what goes to another archive, unless that's nothing new, or a part of the content is
+    /// Get what goes to another archive, unless that's nothing worth it, or a part of the content is
     /// only in this one and can't be read.
-    pub fn for_other_archive(self, is_readable: bool) -> Option<Self> {
+    pub fn for_other_archive(self, is_readable: bool, is_moved: bool) -> Option<Self> {
+        let has_new_path = is_moved || self.links.iter().any(|link| link.entry.is_none());
         let (staged, entry) = match &self.staged {
             Some(staged) => match staged.whole(self.size()) {
                 Some(whole) => (Some(whole), None),
                 None if is_readable => (self.staged, self.entry),
                 None => return None,
             },
+            None if self.entry.is_some() && has_new_path && is_readable => (None, self.entry),
             None if self.entry.is_some() => return None,
             None => (None, None),
         };

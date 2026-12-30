@@ -16,7 +16,9 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - If the disk can't read a part of the tar file, everything else is saved. Files that need that part stay as they were,
   and files next to it that you delete can stay in the tar file. The process says so when you unmount and exits with 1.
 - If nothing can be added to the tar file anymore when you unmount, `files-unsaved.tar` next to it gets the files that
-  you added or edited but that couldn't be saved. What you moved or deleted meanwhile stays as it was.
+  you added, edited or moved but that couldn't be saved. The process says which paths the tar file still has although
+  you moved or deleted them. To get everything, extract the tar file, delete those paths and extract
+  `files-unsaved.tar` over the rest. New permissions and times of files that you didn't change otherwise are lost.
 - When a program syncs a small file with `fsync`, the version that it replaces is erased up to 5 seconds later, so that
   the program doesn't have to wait for that. If the process is killed before, the older versions of up to 100 files stay
   in the tar file until you mount it with `--write` again.
@@ -27,8 +29,9 @@ The [README](README.md) has what you need to know before using TartarFS. These a
   then gets everything when you unmount, and the process says so and exits with 1.
 - If another program writes to the tar file while it's mounted, like `cp` or `tar -r`, the directory can show damaged
   files, and you can't change anything from then on. TartarFS leaves the tar file as it is. When you unmount,
-  `files-unsaved.tar` gets the files that you added or edited since then, but nothing that you moved or deleted. A new
-  modification time counts as a change too, like from `touch`. On network drives, only a new size does.
+  `files-unsaved.tar` gets what you have changed since then, as above, but only what you added or edited if the other
+  program has written over what the tar file had. A new modification time counts as a change too, like from `touch`.
+  On network drives, only a new size does.
 - If the process is killed, the tar file can have unused space after its end until the next time you change something.
 
 ## Disk Space

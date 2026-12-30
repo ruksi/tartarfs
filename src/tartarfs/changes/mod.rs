@@ -4,6 +4,7 @@ mod attributes;
 mod backlog;
 mod blanks;
 mod claim;
+mod comparison;
 mod directories;
 mod disk_space;
 mod entry;

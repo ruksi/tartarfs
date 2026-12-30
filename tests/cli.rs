@@ -1003,6 +1003,56 @@ fn test_keeps_what_another_program_writes_to_the_archive() -> io::Result<()> {
 }
 
 #[test]
+fn test_keeps_moved_files_when_another_program_writes_to_the_archive() -> io::Result<()> {
+    let archive = archive_with_files(&["folder/a", "folder/b", "c", "d", "e"], b"content")?;
+    let run = |directory: &Path, command: &str| {
+        let mut shell = Command::new("sh");
+        let shell = shell.args(["-c", command]).current_dir(directory);
+        assert!(shell.status()?.success());
+        io::Result::Ok(())
+    };
+    let overwrite = r"tar xf files.tar && printf changed > d && tar cf - d folder c e > files.tar";
+    for (command, is_kept) in [
+        ("touch files.tar", true),
+        ("echo new > c && tar rf files.tar c", true),
+        (overwrite, false),
+    ] {
+        let mut cli = Cli::start_command(
+            &["--write", ARCHIVE, MOUNT],
+            &[MOUNT],
+            &[(ARCHIVE, &archive)],
+            |command| command.stderr(Stdio::piped()),
+        )?;
+        assert!(cli.wait_for_mount()?);
+        let out = &cli.mount_paths[0];
+        run(cli.workspace.path(), command)?;
+        fs::rename(out.join("folder"), out.join("moved"))?;
+        fs::remove_file(out.join("d"))?;
+        fs::hard_link(out.join("c"), out.join("link"))?;
+        fs::write(out.join("e"), "edited")?;
+        cli.signal(libc::SIGINT)?;
+
+        assert!(!cli.child.wait()?.success(), "{command}");
+        let mut message = String::new();
+        let mut stderr = cli.child.stderr.take().expect("stderr is piped");
+        stderr.read_to_string(&mut message)?;
+        assert_eq!(cli.read_from("files-unsaved.tar", "e")?, b"edited");
+        assert_eq!(
+            message.contains("still has: d, folder\n"),
+            is_kept,
+            "{message}"
+        );
+        if is_kept {
+            for path in ["moved/a", "moved/b", "c"] {
+                assert_eq!(cli.read_from("files-unsaved.tar", path)?, b"content");
+            }
+            cli.read_from("files-unsaved.tar", "link")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_saves_to_a_moved_archive() -> io::Result<()> {
     let (cli, is_synced, is_successful) = change_after(&|directory| {
         fs::rename(directory.join(ARCHIVE), directory.join("moved.tar"))

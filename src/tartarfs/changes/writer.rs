@@ -136,9 +136,11 @@ impl Changes {
         if let Err(e) = archive.check_left_alone() {
             let state = self.state();
             let has_changes = !state.unsaved.is_empty() || !state.deleted.is_empty();
+            let has_every_entry = || state.has_every_entry(&self.archive_file).unwrap_or(false);
+            let is_intact = round.is_last && has_changes && has_every_entry();
             drop(state);
             return match round.is_last {
-                true if has_changes => Err(self.save_changes_beside(&e, false, None)),
+                true if has_changes => Err(self.save_changes_beside(archive, &e, is_intact, false)),
                 true => Ok(()),
                 false => Err(e),
             };
@@ -150,8 +152,8 @@ impl Changes {
             }
             let is_intact = archive.check_left_alone().is_ok();
             return Err(match self.place.check_not_deleted(&self.archive_file) {
-                Err(e) if is_intact => self.save_changes_beside(&e, true, Some(archive.end())),
-                _ => self.save_changes_beside(&e, is_intact, None),
+                Err(e) if is_intact => self.save_changes_beside(archive, &e, true, true),
+                _ => self.save_changes_beside(archive, &e, is_intact, false),
             });
         }
         if round.is_last {
@@ -233,32 +235,45 @@ impl Changes {
         }))
     }
 
-    /// Save what the archive doesn't have to another one, as it can't be written to anymore. Parts
-    /// of files can still come from it if it's intact. If it's about to go away, save what it has up
-    /// to its end too. Return what to tell about that.
+    /// Save what the archive doesn't have to another one, as it can't be written to anymore. Moved
+    /// files and parts of edited ones can still come from it if it's intact. If it's about to go
+    /// away, save what it has up to its end too. Return what to tell about that.
     fn save_changes_beside(
         &self,
+        archive: &ArchiveWriter,
         reason: &io::Error,
         mut is_intact: bool,
-        mut archive_end: Option<u64>,
+        mut is_going_away: bool,
     ) -> io::Error {
+        let mut has_moved = is_intact && !self.state().moved.is_empty();
         loop {
-            let (items, lost) = self.state_mut().items_for_other_archive(is_intact);
-            let write = |file| self.write_new(file, archive_end.unwrap_or(0), &items);
-            let mut message = match items.is_empty() && archive_end.is_none() {
+            let (items, lost) = self
+                .state_mut()
+                .items_for_other_archive(is_intact, has_moved);
+            let end = if is_going_away { archive.end() } else { 0 };
+            let write = |file| self.write_new(file, end, &items);
+            let mut message = match items.is_empty() && !is_going_away {
                 true => format!("{reason}, so the last changes are lost"),
                 false => match self.place.write_beside(write) {
                     Ok(name) => {
-                        let saved = match archive_end {
-                            Some(_) => "everything from the last save, and new and edited files,",
-                            None => "new and edited files",
+                        let changed = match has_moved {
+                            true => "new, edited and moved files",
+                            false => "new and edited files",
+                        };
+                        let saved = match is_going_away {
+                            true => format!("everything from the last save, and {changed},"),
+                            false => changed.to_owned(),
                         };
                         format!("{reason}, so {saved} are in {} instead", name.display())
                     }
                     // reading an edited file can be what tells that the disk has lost it
                     Err(_) if !self.state().files_with_lost_edits().is_subset(&lost) => continue,
-                    Err(_) if archive_end.is_some() => {
-                        archive_end = None;
+                    Err(_) if is_going_away => {
+                        is_going_away = false;
+                        continue;
+                    }
+                    Err(_) if has_moved => {
+                        has_moved = false;
                         continue;
                     }
                     Err(_) if is_intact => {
@@ -273,8 +288,25 @@ impl Changes {
             if !lost.is_empty() {
                 message += &format!(", except for {}", self.state().describe(&lost));
             }
+            if is_intact && let Some(paths) = self.describe_outdated(archive) {
+                let place = match is_going_away {
+                    true => "it",
+                    false => "the tar file",
+                };
+                message += &format!(". Moved or deleted, but {place} still has: {paths}");
+            }
             return io::Error::other(message);
         }
+    }
+
+    fn describe_outdated(&self, archive: &ArchiveWriter) -> Option<String> {
+        let paths = self
+            .state()
+            .describe_outdated(&self.archive_file, archive.end());
+        paths.unwrap_or_else(|e| {
+            warn!("Failed to read the archive again: {}", e);
+            None
+        })
     }
 
     /// Write a new archive with what this one has up to a position, and some items.
@@ -626,7 +658,11 @@ impl State {
     }
 
     /// Get what another archive can have, and the edited files that it can't.
-    fn items_for_other_archive(&mut self, is_intact: bool) -> (Vec<Unsaved>, HashSet<Inode>) {
+    fn items_for_other_archive(
+        &mut self,
+        is_intact: bool,
+        has_moved: bool,
+    ) -> (Vec<Unsaved>, HashSet<Inode>) {
         let mut lost = self.files_with_lost_edits();
         let mut items = Vec::new();
         for inode in self.unsaved.clone() {
@@ -634,7 +670,9 @@ impl State {
                 continue;
             };
             let is_edited = unsaved.staged.is_some();
-            match unsaved.for_other_archive(is_intact && !self.is_unreadable(inode)) {
+            let is_readable = is_intact && !self.is_unreadable(inode);
+            let is_moved = has_moved && self.moved.contains(&inode);
+            match unsaved.for_other_archive(is_readable, is_moved) {
                 Some(item) => items.push(item),
                 None if is_edited => {
                     lost.insert(inode);
