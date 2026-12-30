@@ -263,9 +263,10 @@ impl Changes {
         state: &mut State,
         parent: Inode,
         name: &OsStr,
-        attributes: ArchiveItem,
+        mut attributes: ArchiveItem,
     ) -> Result<Inode, Errno> {
         check_new_name(state, parent, name)?;
+        attributes.inherit_group(state.attributes(parent).ok_or(Errno::ENOENT)?);
         let inode = Inode(state.last_inode.0 + 1);
         state.last_inode = inode;
         state.items.insert(inode, Item::new(attributes));

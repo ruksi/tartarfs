@@ -157,6 +157,32 @@ fn test_add_directories() -> io::Result<()> {
 }
 
 #[test]
+fn test_add_to_directories_with_a_group() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_mode(0o2775);
+    header.set_gid(12345);
+    header.set_entry_type(EntryType::Directory);
+    header.set_size(0);
+    builder.append_data(&mut header, "shared/", io::empty())?;
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    let shared = mounted.mount_path.join("shared");
+
+    fs::create_dir(shared.join("new"))?;
+    fs::write(shared.join("new/note.txt"), "hello")?;
+    symlink("note.txt", shared.join("new/link"))?;
+
+    let mounted = mounted.remount()?;
+    let shared = mounted.mount_path.join("shared");
+    for (path, setgid) in [("new", 0o2000), ("new/note.txt", 0), ("new/link", 0)] {
+        let metadata = fs::symlink_metadata(shared.join(path))?;
+        let found = (metadata.gid(), metadata.mode() & 0o2000);
+        assert_eq!(found, (12345, setgid), "{path}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_add_files() -> io::Result<()> {
     let long_name = "long".repeat(50);
     let files = [

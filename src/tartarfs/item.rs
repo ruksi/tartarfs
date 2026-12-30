@@ -31,6 +31,8 @@ pub struct Piece {
     pub offset: u64, // in the archive
 }
 
+const SETGID: u16 = libc::S_ISGID as u16;
+
 #[derive(Clone)]
 pub struct ArchiveItem {
     pub content: Content,
@@ -71,6 +73,17 @@ impl ArchiveItem {
             atime: now,
             mtime: now,
             ctime: now,
+        }
+    }
+
+    /// Take over the group of the directory that this is added to, if that wants it.
+    pub fn inherit_group(&mut self, directory: &ArchiveItem) {
+        let setgid = directory.mode & SETGID;
+        if setgid != 0 {
+            self.gid = directory.gid;
+            if matches!(self.content, Content::Directory(_)) {
+                self.mode |= setgid;
+            }
         }
     }
 
