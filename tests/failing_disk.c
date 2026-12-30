@@ -7,6 +7,10 @@
 // it. With KEEPS_SIZE, it only gets new sizes together with everything else. With LOSES_UNSAVED, it
 // loses what is written to files without a name, which only sync_file_range reports, and only once.
 //
+// With IS_EXT4, there can be holes, and a block that was one when writing to it failed stays empty on
+// the disk until there's a hole again or the file is cut. Writing the same block again helps only on
+// other filesystems, although ext4 (seen on Linux 6.8) reports no error for it.
+//
 // Once there's a file called bad_block, it can't read the block of files.tar with that number, or
 // write only a part of it. Writing all of it helps.
 //
@@ -34,13 +38,18 @@
 struct write {
   off64_t start;
   size_t size;
-  char *data;
+  char *data;  // or none for a hole
   struct write *next;
 };
 
 static struct write *first, **last = &first;
 static int disk = -1, syncs, has_lost;
 static off64_t smallest = -1;  // size since the last sync
+
+#define BLOCK_SIZE 4096
+#define PUNCH_HOLE (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)
+
+static char is_lost[16 * 1024];  // by block
 
 static int is_archive(int file) {
   static struct stat archive;
@@ -56,8 +65,6 @@ static int loses(int file) {
   struct stat other;
   return getenv("LOSES_UNSAVED") && !fstat(file, &other) && !other.st_nlink;
 }
-
-#define BLOCK_SIZE 4096
 
 static off64_t bad_block(int file) {
   char number[16] = "";
@@ -158,10 +165,38 @@ ssize_t preadv2(int file, const struct iovec *data, int count, off_t start, int 
 
 static void add_write(off64_t start, const void *data, size_t size) {
   struct write *new = malloc(sizeof *new);
-  *new = (struct write){start, size, malloc(size), NULL};
-  memcpy(new->data, data, size);
+  *new = (struct write){start, size, data ? malloc(size) : NULL, NULL};
+  if (data) memcpy(new->data, data, size);
   *last = new;
   last = &new->next;
+}
+
+// Have whole blocks be new again.
+static void renew(off64_t start, off64_t end) {
+  off64_t block = (start + BLOCK_SIZE - 1) / BLOCK_SIZE;
+  for (; (block + 1) * BLOCK_SIZE <= end; block++) is_lost[block] = 0;
+}
+
+static int write_to_disk(struct write *w) {
+  ssize_t (*write_to)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
+  int (*allocate)(int, int, off64_t, off64_t) = dlsym(RTLD_NEXT, "fallocate64");
+  if (!w->data) return allocate(disk, PUNCH_HOLE, w->start, w->size);
+  for (off64_t start = w->start, end = start + w->size, next; start < end; start = next) {
+    next = (start / BLOCK_SIZE + 1) * BLOCK_SIZE;
+    if (next > end) next = end;
+    if (is_lost[start / BLOCK_SIZE]) continue;
+    if (write_to(disk, w->data + (start - w->start), next - start, start) < 0) return -1;
+  }
+  return 0;
+}
+
+static void lose(struct write *w) {
+  if (!getenv("IS_EXT4") || !w->data) return;
+  off64_t block = w->start / BLOCK_SIZE, end = w->start + w->size;
+  for (; block * BLOCK_SIZE < end; block++) {
+    off64_t data = lseek64(disk, block * BLOCK_SIZE, SEEK_DATA);
+    if (data < 0 || data >= (block + 1) * BLOCK_SIZE) is_lost[block] = 1;
+  }
 }
 
 ssize_t pwrite64(int file, const void *data, size_t size, off64_t start) {
@@ -211,6 +246,7 @@ int ftruncate64(int file, off64_t size) {
     return -1;
   }
   if (is_archive(file)) {
+    renew(size, sizeof is_lost * BLOCK_SIZE);
     for (struct write *w = first; w; w = w->next) {
       off64_t left = size > w->start ? size - w->start : 0;
       if (left < (off64_t)w->size) w->size = left;
@@ -239,10 +275,17 @@ int ftruncate64(int file, off64_t size) {
   return real(file, size);
 }
 
-// so that everything is erased by writing over it
 int fallocate64(int file, int mode, off64_t start, off64_t size) {
-  errno = EOPNOTSUPP;
-  return -1;
+  int (*real)(int, int, off64_t, off64_t) = dlsym(RTLD_NEXT, "fallocate64");
+  // so that everything else is erased by writing over it
+  if (!getenv("IS_EXT4") || !is_archive(file) || mode != PUNCH_HOLE) {
+    errno = EOPNOTSUPP;
+    return -1;
+  }
+  if (real(file, mode, start, size)) return -1;
+  renew(start, start + size);
+  add_write(start, NULL, size);
+  return 0;
 }
 
 int sync_file_range(int file, off64_t start, off64_t size, unsigned int flags) {
@@ -253,7 +296,6 @@ int sync_file_range(int file, off64_t start, off64_t size, unsigned int flags) {
 }
 
 int fdatasync(int file) {
-  ssize_t (*write_to)(int, const void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pwrite64");
   if (!is_archive(file)) return 0;
   int failing = atoi(getenv("FAILING_SYNC")), is_first = ++syncs == failing;
   int fails = is_first || (getenv("FAILS_TWICE") && syncs == failing + 1);
@@ -266,7 +308,8 @@ int fdatasync(int file) {
   for (struct write *w = first, *next; w; w = next) {
     next = w->next;
     int is_kept = !fails || (is_first && !next && getenv("KEEPS_LAST_WRITE"));
-    if (is_kept && w->size && write_to(disk, w->data, w->size, w->start) < 0) return -1;
+    if (is_kept && w->size && write_to_disk(w)) return -1;
+    if (!is_kept) lose(w);
     free(w->data);
     free(w);
   }

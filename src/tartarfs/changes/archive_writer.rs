@@ -1,6 +1,7 @@
 use super::archive_file::ArchiveFile;
 use super::blanks::{
     divide, has_room_for_comment, is_inside, join_adjacent, start_of_last, Blanks, Later, Ranges,
+    MIN_COMMENT_SIZE,
 };
 use super::claim::{is_claimed, Claim};
 use super::entry::{
@@ -25,8 +26,8 @@ use tracing::warn;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
 
-/// How much is written over at the end instead of cutting it off, as the disk takes longer for the
-/// new size than for this.
+/// How much is written over instead of giving the space back right away, as the disk takes longer for
+/// that than for this.
 const CHEAP_TO_EMPTY: u64 = 256 * 1024;
 
 /// The smallest hole that most filesystems can have.
@@ -47,6 +48,7 @@ pub struct ArchiveWriter {
     outdated_links: Ranges, // that nothing hides yet
     comments: Ranges,       // that others have written
     blanks: Blanks,
+    emptied: Ranges,          // in the blanks, that still take space on the disk
     grown: HashMap<u64, u64>, // where entries end now by where they start
     has_unsynced_changes: bool,
     claim: Claim,
@@ -95,6 +97,7 @@ impl ArchiveWriter {
             outdated_links: Ranges::new(),
             comments: others,
             blanks,
+            emptied: Ranges::new(),
             grown: HashMap::new(),
             has_unsynced_changes: false,
             has_unfinished_entries,
@@ -164,8 +167,22 @@ impl ArchiveWriter {
     /// Have nothing after the end marker until something is added again.
     pub fn release_claim(&mut self) -> io::Result<()> {
         self.sync_changes()?;
+        self.free_emptied()?;
         self.claim
             .release(&self.archive_file, self.end + END_MARKER.len() as u64)
+    }
+
+    /// Give back the space of what was written over in the gaps.
+    fn free_emptied(&mut self) -> io::Result<()> {
+        for (start, end) in mem::take(&mut self.emptied) {
+            for (part_start, part_end) in self.blanks.parts_in(start..end) {
+                let empty = start.max(part_start + MIN_COMMENT_SIZE)..end.min(part_end - 1);
+                if self.archive_file.can_have_holes() && has_whole_page(&empty) {
+                    unless_failed_at_position(self.archive_file.erase(empty))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn end(&self) -> u64 {
@@ -626,11 +643,25 @@ impl ArchiveWriter {
         self.replace_separators(separators.collect(), &outdated)?;
         self.write_labels(&self.outdated_links.clone())?;
 
+        let used = self.used_parts(&gaps);
         self.open_gaps(&gaps)?;
-        let blanks = self.write_blanks(&gaps)?;
+        let blanks = self.write_blanks(&gaps, &used)?;
         self.blanks.replace(&gaps, blanks);
         self.outdated.clear();
         Ok(())
+    }
+
+    /// Everything in some ranges that isn't empty already.
+    fn used_parts(&self, ranges: &Ranges) -> Ranges {
+        let mut used = Ranges::new();
+        for (start, end) in ranges {
+            used.extend(self.outdated.range(start..end));
+            for (start, end) in self.blanks.parts().range(start..end) {
+                insert_longer(&mut used, *start..(*end).min(start + MIN_COMMENT_SIZE));
+                insert_longer(&mut used, end - 1..*end);
+            }
+        }
+        join_adjacent(&used)
     }
 
     /// Have programs skip gaps while they are written to, as every comment has to be valid text.
@@ -778,11 +809,22 @@ impl ArchiveWriter {
 
     /// Write over ranges that have labels so that the archive is valid at every step, and none of
     /// the entries that were there can be seen half erased.
-    fn write_blanks(&mut self, ranges: &Ranges) -> io::Result<Blanks> {
+    fn write_blanks(&mut self, ranges: &Ranges, used: &Ranges) -> io::Result<Blanks> {
+        let can_write_over = self.can_write_over(used.iter().map(|(start, end)| end - start).sum());
         let mut blanks = Blanks::default();
         let mut first_blocks = Vec::with_capacity(ranges.len());
         for (start, end) in ranges {
-            self.archive_file.erase(start + BLOCK_SIZE as u64..*end)?;
+            let content_start = start + BLOCK_SIZE as u64;
+            if can_write_over {
+                for (start, end) in used.range(start..end) {
+                    let start = content_start.max(*start);
+                    let zeros = vec![0; end.saturating_sub(start) as usize];
+                    self.archive_file.write(&zeros, start)?;
+                    insert_longer(&mut self.emptied, start..*end);
+                }
+            } else {
+                self.archive_file.erase(content_start..*end)?;
+            }
             let is_after_comment = self.blanks.has_comment_until(*start)
                 || start_of_last(&self.comments, *start).is_some();
             let is_before_comment =
@@ -898,6 +940,12 @@ fn add_block(blanks: &mut Blanks, start: u64, separator: Option<&Separator>) {
         }
         None => blanks.add_comment(start..start + BLOCK_SIZE as u64),
     }
+}
+
+/// Add a range, unless a longer one with the same start is there already.
+fn insert_longer(ranges: &mut Ranges, range: Range<u64>) {
+    let end = ranges.entry(range.start).or_default();
+    *end = range.end.max(*end);
 }
 
 fn has_whole_page(range: &Range<u64>) -> bool {

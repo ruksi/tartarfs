@@ -588,6 +588,34 @@ fn test_syncs_what_a_disk_failed_to_write_before() -> io::Result<()> {
 }
 
 #[test]
+fn test_new_files_are_on_the_disk_after_a_failure_in_a_gap() -> io::Result<()> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    // both together are too large to write over them, so they leave holes, but one isn't
+    for (large, small) in [("large.1", "small.1"), ("large.2", "small.2")] {
+        header.set_size(200_000);
+        builder.append_data(&mut header, large, &[b'x'; 200_000][..])?;
+        header.set_size(5);
+        builder.append_data(&mut header, small, &b"hello"[..])?;
+    }
+    let archive = builder.into_inner()?;
+    let disk = FailingDisk::new()?;
+    for failing_sync in 1..20 {
+        let mut cli = disk.mount_archive(&archive, failing_sync, |c| c.env("IS_EXT4", ""))?;
+        fs::remove_file(cli.mount_paths[0].join("large.1"))?;
+        fs::remove_file(cli.mount_paths[0].join("large.2"))?;
+        fs::write(cli.mount_paths[0].join("new.bin"), [b'n'; 20_000])?;
+        cli.signal(libc::SIGINT)?;
+
+        assert!(cli.child.wait()?.success(), "failure {failing_sync}");
+        let new = cli.read_from("disk.tar", "new.bin")?;
+        assert!(new == [b'n'; 20_000], "failure {failing_sync}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_saves_again_if_a_disk_only_failed_once_when_exiting() -> io::Result<()> {
     let disk = FailingDisk::new()?;
     for failing_sync in 1..10 {

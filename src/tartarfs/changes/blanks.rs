@@ -78,6 +78,13 @@ impl Blanks {
         &self.parts
     }
 
+    /// The parts that have something of a range.
+    pub fn parts_in(&self, range: Range<u64>) -> impl Iterator<Item = (u64, u64)> {
+        let parts = self.parts.range(..range.end).rev();
+        let parts = parts.take_while(move |(_, end)| **end > range.start);
+        parts.map(|(start, end)| (*start, *end))
+    }
+
     /// The parts that follow each other as one.
     pub fn gaps(&self) -> Ranges {
         join_adjacent(&self.parts)

@@ -1791,6 +1791,23 @@ fn test_erasing_that_was_interrupted() -> io::Result<()> {
 }
 
 #[test]
+fn test_deleted_files_free_their_space() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    write_synced(path("deleted"), &"deleted".repeat(20_000))?;
+    // too large to move into the gap when unmounting
+    write_synced(path("last"), &"last".repeat(1_500_000))?;
+    fs::remove_file(path("deleted"))?;
+    fs::File::open(&mounted.mount_path)?.sync_all()?;
+    let mounted = mounted.remount()?;
+
+    let archive = fs::metadata(&mounted.archive_path)?;
+    assert!(archive.len() > 6_100_000, "the gap is gone");
+    assert!(archive.blocks() * 512 < 6_050_000, "it still takes space");
+    Ok(())
+}
+
+#[test]
 fn test_reuse_the_space_of_older_versions() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = |name: &str| mounted.mount_path.join(name);

@@ -40,8 +40,9 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - When only about 4 MB are left on the disk, programs get an error, as in any other directory on a full disk. What they
   wrote before that is saved. Changes can take longer when it's nearly full.
 - Erasing something leaves a gap in the tar file, which later changes fill. Small files that a program syncs with
-  `fsync` only do that when there are over 4 MB of gaps, as adding them to the end is faster. Gaps take no disk space on
-  most filesystems, but copying or uploading the tar file can fill them with zeros.
+  `fsync` only do that when there are over 4 MB of gaps, as adding them to the end is faster. On most filesystems,
+  gaps take no disk space once nothing has been saved for a moment, but copying or uploading the tar file can fill them
+  with zeros.
 - Unmounting fills gaps by moving up to 4 MB of the last files in the tar file, which is quick. If at least a quarter
   of the tar file is gaps, it moves more, which can take a while.
 - A deleted file of over 64 MB stays in the tar file until every program has closed it.
