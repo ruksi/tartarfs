@@ -1,20 +1,17 @@
 use super::disk::{self, ReadAt};
 use super::item::{ArchiveItem, Content, Piece};
 use super::ranges::Ranges;
+use super::staging::StagingFile;
 use fuser::Errno;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Files larger than this don't stay in memory.
 pub const MEMORY_LIMIT: u64 = 1024 * 1024;
 
 const COPY_SIZE: usize = 1024 * 1024;
-
-const NOT_POISONED: &str = "nothing panics while holding it";
 
 /// The content of a file that has been edited, as long as the archive doesn't have it.
 #[derive(Clone)]
@@ -29,12 +26,6 @@ pub struct Staged {
 enum Store {
     InMemory(Arc<Vec<u8>>),
     OnDisk(Arc<StagingFile>), // has only what has been edited
-}
-
-/// A file without a name, so that it goes away with the program.
-struct StagingFile {
-    file: File,
-    has_lost: Mutex<bool>, // some of what was written to it
 }
 
 /// Where the content of a file was when somebody looked.
@@ -194,19 +185,15 @@ impl Source {
         archive_file: &File,
         directory: &File,
     ) -> io::Result<Arc<StagingFile>> {
-        let directory = format!("/proc/self/fd/{}", directory.as_raw_fd());
-        let file = tempfile::tempfile_in(directory).or_else(|_| tempfile::tempfile())?;
+        let staging = StagingFile::new(directory)?;
         for part in parts.iter() {
             for start in part.clone().step_by(COPY_SIZE) {
                 let end = part.end.min(start + COPY_SIZE as u64);
                 let content = self.read(archive_file, start..end, disk::read)?;
-                file.write_all_at(&content, start)?;
+                staging.write(&content, start)?;
             }
         }
-        Ok(Arc::new(StagingFile {
-            file,
-            has_lost: Mutex::default(),
-        }))
+        Ok(Arc::new(staging))
     }
 
     /// Whether nothing has happened to the file between two looks at it.
@@ -239,28 +226,6 @@ impl Archived {
     }
 }
 
-impl StagingFile {
-    fn read(&self, range: Range<u64>, read_at: ReadAt) -> io::Result<Vec<u8>> {
-        read_with_zeros(&self.file, range, read_at).inspect_err(|e| {
-            if disk::has_lost_unnamed(&self.file, e) {
-                *self.has_lost.lock().expect(NOT_POISONED) = true;
-            }
-        })
-    }
-
-    /// Fail if what was read before this can be something else than what was written.
-    fn check(&self) -> io::Result<()> {
-        // others wait for what the kernel says, as it doesn't say it again
-        let mut has_lost = self.has_lost.lock().expect(NOT_POISONED);
-        let checked = match *has_lost {
-            true => Err(io::Error::from_raw_os_error(libc::EIO)),
-            false => disk::check_written(&self.file),
-        };
-        *has_lost = checked.is_err();
-        checked
-    }
-}
-
 impl Staged {
     pub fn is_in_memory(&self) -> bool {
         matches!(self.store, Store::InMemory(_))
@@ -270,7 +235,7 @@ impl Staged {
     pub fn has_lost_edits(&self) -> bool {
         match &self.store {
             Store::InMemory(_) => false,
-            Store::OnDisk(staging) => *staging.has_lost.lock().expect(NOT_POISONED),
+            Store::OnDisk(staging) => staging.has_lost(),
         }
     }
 
@@ -310,9 +275,7 @@ impl Staged {
                 Arc::make_mut(content).resize(*size as usize, 0);
                 Ok(())
             }
-            (Store::OnDisk(staging), Edit::Write { offset, data }) => {
-                staging.file.write_all_at(data, *offset)
-            }
+            (Store::OnDisk(staging), Edit::Write { offset, data }) => staging.write(data, *offset),
             (Store::OnDisk(_), Edit::Resize { .. }) => Ok(()), // reading past the end gives zeros
         }
     }
@@ -381,15 +344,6 @@ impl Edit<'_> {
             Edit::Resize { size } => old_size.min(*size)..*size,
         }
     }
-}
-
-/// Read a range of a file as if it went on with zeros after its end.
-fn read_with_zeros(file: &File, range: Range<u64>, read_at: ReadAt) -> io::Result<Vec<u8>> {
-    let mut data = vec![0; (range.end - range.start) as usize];
-    let end = file.metadata()?.len().clamp(range.start, range.end);
-    let available = (end - range.start) as usize;
-    read_at(file, &mut data[..available], range.start)?;
-    Ok(data)
 }
 
 /// Read a range of a file, with zeros where it has no pieces.

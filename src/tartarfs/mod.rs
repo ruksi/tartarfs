@@ -10,6 +10,7 @@ mod ranges;
 mod read_ahead;
 mod skipping_reader;
 mod source;
+mod staging;
 
 use crate::inode::Inode;
 pub use changes::Backlog;
