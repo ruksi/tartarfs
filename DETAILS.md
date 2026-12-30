@@ -41,6 +41,8 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - Unmounting fills gaps by moving up to 4 MB of the last files in the tar file, which is quick. If at least a quarter
   of the tar file is gaps, it moves more, which can take a while.
 - A deleted file of over 64 MB stays in the tar file until every program has closed it.
+- Sparse files that you add or edit take up their full size in the tar file, including the empty parts. The ones that it
+  already had stay as small as they were if you only move them or change their permissions.
 
 ## Permissions, Times and Special Files
 
