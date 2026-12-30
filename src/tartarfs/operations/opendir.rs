@@ -11,7 +11,9 @@ impl TartarFS {
         }
         let changes = self.changes.as_ref();
         let listing = changes.map_or(0, |changes| changes.open_directory());
-        reply.opened(FileHandle(listing), FopenFlags::empty());
+        // the kernel forgets a listing by itself when something in the directory changes
+        let flags = FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE;
+        reply.opened(FileHandle(listing), flags);
     }
 
     pub fn releasedir_impl(
