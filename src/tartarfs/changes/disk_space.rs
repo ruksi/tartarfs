@@ -243,7 +243,7 @@ impl State {
         };
         match end_with_content(entry, size).cmp(&entry.end) {
             Ordering::Equal => 0,
-            Ordering::Greater if self.can_grow(entry, size) => edited,
+            Ordering::Greater if self.can_grow(entry) => edited,
             _ => size,
         }
     }
@@ -254,13 +254,11 @@ impl State {
         let attributes = self.attributes(inode);
         let size = attributes.map_or(0, |attributes| content_size(&attributes.content));
         let entry = self.entry_to_change(inode);
-        entry.is_some_and(|entry| {
-            end_with_content(entry, size) > entry.end && self.can_grow(entry, size)
-        })
+        entry.is_some_and(|entry| end_with_content(entry, size) > entry.end && self.can_grow(entry))
     }
 
-    fn can_grow(&self, entry: &Location, size: u64) -> bool {
-        size > MEMORY_LIMIT && self.archive_end == Some(entry.end)
+    fn can_grow(&self, entry: &Location) -> bool {
+        self.archive_end == Some(entry.end)
     }
 
     fn entry_to_change(&self, inode: Inode) -> Option<&Location> {

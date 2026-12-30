@@ -108,11 +108,11 @@ impl Unsaved {
             }
     }
 
-    /// Whether the entry of a large file can be longer, as most of the content is there already and
+    /// Whether the entry of a file can be longer, as most of the content is there already and
     /// there's space after it.
     fn can_grow(&self, entry: &Location, archive: &ArchiveWriter) -> bool {
         let new_end = entry.content + self.size().next_multiple_of(BLOCK_SIZE as u64);
-        let is_growing = self.size() > MEMORY_LIMIT && new_end > entry.end;
+        let is_growing = new_end > entry.end;
         let staged = self.staged.as_ref();
         !self.needs_new_entry
             && is_growing

@@ -509,6 +509,19 @@ fn test_grow_in_place() -> io::Result<()> {
         assert_eq!(end, end_before + growth, "after {name}");
     }
 
+    write_synced(path("small.log"), &"small".repeat(1_000))?;
+    let end_before = end_of_entries(&mounted.archive_path)?;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(path("small.log"))?;
+    for _ in 0..20 {
+        file.write_all(&[b'x'; 1024])?;
+        file.sync_all()?;
+    }
+    drop(file);
+    let end = end_of_entries(&mounted.archive_path)?;
+    assert_eq!(end, end_before + 20 * 1024, "after small.log");
+
     write_synced(path("mostly new"), "")?;
     let start_of_new = || -> io::Result<Option<u64>> {
         let mut start = None;

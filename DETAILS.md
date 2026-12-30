@@ -6,8 +6,9 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 
 - If the disk can't keep up, up to 512 MB of changes take up memory until they are saved, and are lost if the process is
   killed. Several tar files that are mounted together share those 512 MB.
-- Files of up to 1 MB are saved whole when you edit them. Of larger files, only the parts that change are saved, unless
-  that's most of the file. If the process is killed during that, what wasn't synced can be a mix of the old and the new.
+- Only the parts of a file that change are saved, unless that's most of the file or it doesn't have space to grow where
+  it is in the tar file. If the process is killed during that, what wasn't synced can be a mix of the old and the new,
+  with zeros where the file got longer.
 - While a file stays open, its changes are saved about every 30 seconds. That takes longer for files of over 64 MB if
   they have to be copied to another place in the tar file: until as much has changed as hasn't, or 30 seconds for every
   64 MB, like 8 minutes for 1 GB.
