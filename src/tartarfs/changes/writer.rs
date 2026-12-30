@@ -435,10 +435,10 @@ impl Changes {
         taken: &TakenPaths,
         is_urgent: bool,
     ) -> io::Result<Vec<Unsaved>> {
-        let mut gaps = archive.gaps();
-        if gaps.is_empty() {
+        if !archive.has_gaps() || !batch.iter().any(Unsaved::needs_new_entries) {
             return Ok(batch);
         }
+        let mut gaps = archive.gaps();
         // writing to a gap takes longer than to the end, and unmounting fills this much quickly
         let can_leave_gaps = is_urgent
             && gaps.size() < CHEAP_TO_MOVE

@@ -31,8 +31,8 @@ impl Changes {
     /// part of it is gaps. If those are too large, copying them to the end first leaves one gap that
     /// has room for all, which also gets rid of the last small gaps.
     pub(super) fn shrink(&self, archive: &mut ArchiveWriter) -> io::Result<()> {
-        if self.state().items.is_empty() {
-            return Ok(()); // since nothing has changed
+        if self.state().items.is_empty() || !archive.has_gaps() {
+            return Ok(()); // since nothing has changed, or there's nothing to fill
         }
         let mut most = CHEAP_TO_MOVE;
         if has_large_gaps(archive) {

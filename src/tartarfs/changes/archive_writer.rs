@@ -178,6 +178,10 @@ impl ArchiveWriter {
         self.is_changed
     }
 
+    pub fn has_gaps(&self) -> bool {
+        !self.blanks.parts().is_empty()
+    }
+
     pub fn gaps(&self) -> Gaps {
         Gaps::new(self.gaps_in_order().into_iter())
     }

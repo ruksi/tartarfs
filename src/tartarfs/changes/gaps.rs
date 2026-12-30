@@ -16,10 +16,6 @@ impl Gaps {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.by_size.is_empty()
-    }
-
     pub fn size(&self) -> u64 {
         self.by_size.iter().map(|(size, _)| size).sum()
     }
