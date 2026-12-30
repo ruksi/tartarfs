@@ -83,8 +83,14 @@ impl Changes {
             let header = later?.content - BLOCK_SIZE as u64;
             Some((separator.start, header))
         });
-        let archive =
-            ArchiveWriter::new(Arc::clone(&archive_file), index.end(), comments, separators)?;
+        let has_half_erased = !index.half_erased().is_empty();
+        let archive = ArchiveWriter::new(
+            Arc::clone(&archive_file),
+            index.end(),
+            comments,
+            separators,
+            has_half_erased,
+        )?;
         let archive_end = Some(index.end());
         let disk_space = backlog.disk_space_of(&archive_file)?;
         disk_space.measure(backlog.measure_free_space, &archive_file);

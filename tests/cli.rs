@@ -614,9 +614,17 @@ fn test_archive_stays_writable_when_a_change_stops_halfway() -> io::Result<()> {
     let starts_empty = [[0; 2_500], [b'x'; 2_500]].concat();
     builder.append_data(&mut header, "starts_empty", &starts_empty[..])?;
     let archive = builder.into_inner()?;
-    let changes: [fn(&Path) -> io::Result<()>; 2] = [
+    let changes: [fn(&Path) -> io::Result<()>; 3] = [
         |mount| fs::write(mount.join("new.txt"), [b'x'; 5_000]),
         |mount| fs::remove_file(mount.join("starts_empty")),
+        |mount| {
+            let mut last = File::create(mount.join("last.txt"))?;
+            last.write_all(&[b'x'; 5_000])?;
+            last.sync_all()?;
+            fs::remove_file(mount.join("last.txt"))?;
+            File::open(mount)?.sync_all()?;
+            fs::write(mount.join("smaller.txt"), [b'y'; 2_000])
+        },
     ];
     let disk = FailingDisk::new()?;
     for (change, sizes) in changes
@@ -627,8 +635,9 @@ fn test_archive_stays_writable_when_a_change_stops_halfway() -> io::Result<()> {
             let mut cli = disk.mount_archive(&archive, failing_sync, |command| {
                 command.env("KEEPS_LAST_WRITE", "").env(sizes, "")
             })?;
-            change(&cli.mount_paths[0])?;
-            let synced = File::open(&cli.mount_paths[0])?.sync_all();
+            let mount = File::open(&cli.mount_paths[0])?;
+            let synced = change(&cli.mount_paths[0]).and_then(|()| mount.sync_all());
+            drop(mount);
             cli.child.kill()?;
             cli.child.wait()?;
 

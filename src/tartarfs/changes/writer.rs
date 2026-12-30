@@ -81,8 +81,7 @@ impl Changes {
                     }
                 },
                 || {
-                    let synced = archive.sync_changes();
-                    if let Err(e) = synced.and_then(|()| archive.release_claim()) {
+                    if let Err(e) = archive.release_claim() {
                         debug!("Failed to tidy up the archive: {}", e);
                     }
                     archive.leave();
@@ -335,7 +334,8 @@ impl Changes {
         source.rewind()?;
         io::copy(&mut source.take(end), &mut file)?;
         let (no_comments, no_separators) = (iter::empty(), iter::empty());
-        let mut archive = ArchiveWriter::new(Arc::new(file), end, no_comments, no_separators)?;
+        let mut archive =
+            ArchiveWriter::new(Arc::new(file), end, no_comments, no_separators, false)?;
         archive.append(|writer| {
             for item in items {
                 item.write_to(writer, &self.archive_file)?;

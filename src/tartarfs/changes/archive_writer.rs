@@ -25,6 +25,10 @@ use tracing::warn;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
 
+/// How much is written over at the end instead of cutting it off, as the disk takes longer for the
+/// new size than for this.
+const CHEAP_TO_EMPTY: u64 = 256 * 1024;
+
 /// The smallest hole that most filesystems can have.
 const PAGE_SIZE: u64 = 4096;
 
@@ -47,6 +51,7 @@ pub struct ArchiveWriter {
     has_unsynced_changes: bool,
     claim: Claim,
     has_unfinished_entries: bool, // after the end, when it was opened
+    has_half_erased: bool,        // entries, when it was opened
     is_changed: bool,
     has_leftovers: bool, // that the disk couldn't write over
 }
@@ -57,6 +62,7 @@ impl ArchiveWriter {
         end: u64,
         comments: impl Iterator<Item = Range<u64>>,
         separators: impl Iterator<Item = (u64, u64)>,
+        has_half_erased: bool,
     ) -> io::Result<Self> {
         let has_unfinished_entries = has_unfinished_entries(&archive_file, end)?;
         let mut blanks = Blanks::default();
@@ -92,6 +98,7 @@ impl ArchiveWriter {
             grown: HashMap::new(),
             has_unsynced_changes: false,
             has_unfinished_entries,
+            has_half_erased,
             is_changed: false,
             has_leftovers: false,
         };
@@ -156,6 +163,7 @@ impl ArchiveWriter {
 
     /// Have nothing after the end marker until something is added again.
     pub fn release_claim(&mut self) -> io::Result<()> {
+        self.sync_changes()?;
         self.claim
             .release(&self.archive_file, self.end + END_MARKER.len() as u64)
     }
@@ -570,13 +578,36 @@ impl ArchiveWriter {
         let separators = separators.filter(|start| *start < end).collect();
         self.replace_separators(separators, &join_adjacent(&changing))?;
 
-        self.end = end;
+        let old_end = mem::replace(&mut self.end, end);
         self.is_changed = true;
         self.outdated.split_off(&end);
         self.outdated_links.split_off(&end);
         self.comments.split_off(&end);
         self.blanks.cut(end);
-        self.cut(end)
+        let can_stay = self.claim.is_held() && self.can_write_over(old_end - end);
+        match can_stay && self.empty(end..old_end).is_ok() {
+            true => Ok(()),
+            false => self.cut(end),
+        }
+    }
+
+    /// Whether zeros are a good way to erase something. If writing to new blocks fails, ext4 (seen on
+    /// Linux 6.8) loses whatever is written to them later without an error, until they are given back.
+    /// Entries can be half erased because of such a failure.
+    fn can_write_over(&self, size: u64) -> bool {
+        size <= CHEAP_TO_EMPTY && !self.has_half_erased && !self.archive_file.has_ever_failed()
+    }
+
+    /// Have nothing in the last entries, and keep their space for the next ones. Until that's done,
+    /// it looks like adding them had stopped halfway.
+    fn empty(&mut self, range: Range<u64>) -> io::Result<()> {
+        self.archive_file.replace(&[0; BLOCK_SIZE], range.start)?;
+        self.archive_file.sync()?;
+        let second_block = range.start + BLOCK_SIZE as u64;
+        let others = vec![0; (range.end - second_block) as usize];
+        self.archive_file.write(&others, second_block)?;
+        self.has_unsynced_changes = true;
+        Ok(())
     }
 
     fn erase_outdated(&mut self) -> io::Result<()> {

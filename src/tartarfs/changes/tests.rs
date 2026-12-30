@@ -2483,8 +2483,13 @@ fn test_unfinished_entries_are_removed() -> io::Result<()> {
         .read(true)
         .write(true)
         .open(&archive_path)?;
-    let mut archive =
-        ArchiveWriter::new(Arc::new(archive_file), 1536, iter::empty(), iter::empty())?;
+    let mut archive = ArchiveWriter::new(
+        Arc::new(archive_file),
+        1536,
+        iter::empty(),
+        iter::empty(),
+        false,
+    )?;
     let mut without_start = Vec::new();
     archive.append(|writer| {
         writer.write_all(&[b'x'; 512])?;

@@ -20,6 +20,7 @@ pub struct ArchiveFile {
     can_have_holes: Cell<bool>, // so that large gaps take hardly any space on the disk
     replaced: RefCell<BTreeMap<u64, Vec<u8>>>, // by position, since the last sync
     has_failed: Cell<bool>,     // so that the disk can lack anything since the last sync
+    has_ever_failed: Cell<bool>,
     left_as: Cell<Stamp>,
     is_left: Cell<bool>, // so that nothing has been written since then
 }
@@ -42,6 +43,7 @@ impl ArchiveFile {
             can_have_holes: Cell::new(true),
             replaced: RefCell::default(),
             has_failed: Cell::new(false),
+            has_ever_failed: Cell::new(false),
         })
     }
 
@@ -141,9 +143,14 @@ impl ArchiveFile {
         self.forget_replaced(size..u64::MAX);
         let result = self.file.set_len(size);
         if result.is_err() {
-            self.has_failed.set(true);
+            self.note_failure();
         }
         result
+    }
+
+    fn note_failure(&self) {
+        self.has_failed.set(true);
+        self.has_ever_failed.set(true);
     }
 
     /// Have everything on the disk that was written.
@@ -158,15 +165,23 @@ impl ArchiveFile {
             }
         }
         let result = self.file.sync_data();
-        self.has_failed.set(result.is_err());
-        if result.is_ok() {
-            self.replaced.borrow_mut().clear();
+        match &result {
+            Ok(()) => {
+                self.has_failed.set(false);
+                self.replaced.borrow_mut().clear();
+            }
+            Err(_) => self.note_failure(),
         }
         result
     }
 
     pub fn has_failed(&self) -> bool {
         self.has_failed.get()
+    }
+
+    /// Whether a sync has failed since the file was opened, even if a later one worked.
+    pub fn has_ever_failed(&self) -> bool {
+        self.has_ever_failed.get()
     }
 
     /// Let others write to the archive, which would otherwise wait for every copy of the file to
