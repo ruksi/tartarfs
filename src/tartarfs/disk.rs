@@ -182,6 +182,14 @@ pub fn is_gone(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESTALE))
 }
 
+/// Whether an error about an open file without a name means that an SMB server doesn't have it
+/// anymore. It only keeps such files until the network has been gone for a while.
+pub fn has_lost_unnamed(file: &File, error: &io::Error) -> bool {
+    let is_refused = matches!(error.raw_os_error(), Some(libc::EBADF | libc::EINVAL));
+    // Linux can't always tell anymore where such a file was
+    is_gone(error) || is_refused && is_on_smb(file).unwrap_or(true)
+}
+
 /// Get what to reply, or `EAGAIN` if only the disk has the content.
 pub fn read_error(inode: Inode, error: io::Error) -> Errno {
     if error.kind() == io::ErrorKind::WouldBlock {

@@ -93,7 +93,7 @@ impl Source {
                 let mut data = Vec::with_capacity((range.end - range.start) as usize);
                 for (part, is_edited) in staged.edited.split(range) {
                     data.extend(match is_edited {
-                        true => read_with_zeros(&staging.file, part, read_at)?,
+                        true => staging.read(part, read_at)?,
                         false => self.archived.read(archive_file, part, read_at)?,
                     });
                 }
@@ -240,6 +240,14 @@ impl Archived {
 }
 
 impl StagingFile {
+    fn read(&self, range: Range<u64>, read_at: ReadAt) -> io::Result<Vec<u8>> {
+        read_with_zeros(&self.file, range, read_at).inspect_err(|e| {
+            if disk::has_lost_unnamed(&self.file, e) {
+                *self.has_lost.lock().expect(NOT_POISONED) = true;
+            }
+        })
+    }
+
     /// Fail if what was read before this can be something else than what was written.
     fn check(&self) -> io::Result<()> {
         // others wait for what the kernel says, as it doesn't say it again
@@ -345,7 +353,7 @@ impl Staged {
             ),
             Store::OnDisk(staging) => range.clone().step_by(COPY_SIZE).try_for_each(|start| {
                 let end = range.end.min(start + COPY_SIZE as u64);
-                let content = read_with_zeros(&staging.file, start..end, disk::read)?;
+                let content = staging.read(start..end, disk::read)?;
                 staging.check()?;
                 write(&content, start)
             }),

@@ -955,6 +955,29 @@ fn test_keeps_changes_when_a_network_drive_lost_the_archive() -> io::Result<()> 
 }
 
 #[test]
+fn test_saves_the_rest_if_a_network_drive_lost_unsaved_edits() -> io::Result<()> {
+    let disk = FailingDisk::new()?;
+    for is_gone in ["unreadable", "unknown"] {
+        let mut cli = disk.mount(0, |command| command.env("IS_SMB", ""))?;
+        let path = |name: &str| cli.mount_paths[0].join(name);
+        fs::write(cli.workspace.path().join("is_gone"), is_gone)?;
+        let too_large_for_memory = vec![b'x'; 2 * 1024 * 1024];
+        let mut large = File::options().write(true).open(path("other.txt"))?;
+        large.write_all(&too_large_for_memory)?;
+        let lost = large.sync_all();
+        fs::write(path("small.txt"), "small")?;
+        File::open(path("small.txt"))?.sync_all()?;
+        cli.signal(libc::SIGINT)?;
+
+        assert_eq!(lost.unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert!(!cli.child.wait()?.success(), "the lost file was not noted");
+        assert_eq!(cli.read_from(ARCHIVE, "small.txt")?, b"small");
+        assert_eq!(cli.read_from(ARCHIVE, "other.txt")?, b"other");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_does_not_try_every_file_without_a_network() -> io::Result<()> {
     let names: Vec<_> = (0..50).map(|number| format!("{number}.txt")).collect();
     let paths: Vec<_> = names.iter().map(String::as_str).collect();

@@ -13,7 +13,9 @@
 // With IS_SMB, files.tar is on a network drive. Once there's a file called is_gone, another computer
 // has deleted it, so that nothing can tell its size anymore. If is_gone has "writing" in it, writing
 // fails too, and if it has "resizing", only setting the size does. If it has "network", the network
-// is gone instead, and failed_writes gets a byte for everything that couldn't be written.
+// is gone instead, and failed_writes gets a byte for everything that couldn't be written. If it has
+// "unreadable", the network was gone for a while, so the server doesn't have files without a name
+// anymore, and with "unknown", Linux has noticed that.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -62,14 +64,21 @@ static off64_t bad_block(int file) {
   return size > 0 && is_archive(file) ? atoi(number) : -1;
 }
 
-static int is_gone(int file, const char *how) {
+static int is_noted(const char *how) {
   char noted[16] = "";
   int gone = open("is_gone", O_RDONLY | O_CLOEXEC);
   if (gone < 0) return 0;
   ssize_t size = read(gone, noted, sizeof noted - 1);
   close(gone);
-  return size >= 0 && !strcmp(noted, how) && is_archive(file);
+  return size >= 0 && !strcmp(noted, how);
 }
+
+static int is_unnamed(int file) {
+  struct stat found;
+  return !fstat(file, &found) && !found.st_nlink;
+}
+
+static int is_gone(int file, const char *how) { return is_noted(how) && is_archive(file); }
 
 int statx(int file, const char *path, int flags, unsigned int mask, struct statx *found) {
   int (*real)(int, const char *, int, unsigned int, struct statx *) = dlsym(RTLD_NEXT, "statx");
@@ -82,18 +91,30 @@ int statx(int file, const char *path, int flags, unsigned int mask, struct statx
     errno = ENOENT;
     return -1;
   }
+  if (!*path && is_noted("unknown") && is_unnamed(file)) {
+    errno = ENOENT;
+    return -1;
+  }
   return real(file, path, flags, mask, found);
 }
 
 int fstatfs(int file, struct statfs *found) {
   int (*real)(int, struct statfs *) = dlsym(RTLD_NEXT, "fstatfs");
+  if (is_noted("unknown") && is_unnamed(file)) {
+    errno = ENOENT;
+    return -1;
+  }
   int result = real(file, found);
-  if (getenv("IS_SMB") && is_archive(file)) found->f_type = 0xfe534d42;
+  if (getenv("IS_SMB")) found->f_type = 0xfe534d42;
   return result;
 }
 
 ssize_t pread64(int file, void *data, size_t size, off64_t start) {
   ssize_t (*real)(int, void *, size_t, off64_t) = dlsym(RTLD_NEXT, "pread64");
+  if (is_noted("unreadable") && is_unnamed(file)) {
+    errno = EINVAL;
+    return -1;
+  }
   off64_t bad = bad_block(file) * BLOCK_SIZE;
   if (bad >= 0 && start < bad + BLOCK_SIZE && start + (off64_t)size > bad) {
     errno = EIO;
