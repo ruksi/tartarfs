@@ -27,6 +27,7 @@ mod writer;
 
 use super::index::Index;
 use super::item::{ArchiveItem, Content};
+use super::staging::StagingArea;
 use crate::inode::Inode;
 use archive_writer::ArchiveWriter;
 pub use attributes::NewAttributes;
@@ -61,6 +62,7 @@ const NOT_POISONED: &str = "nothing panics while holding it";
 pub struct Changes {
     archive_file: Arc<File>,
     place: Place,
+    staging_area: StagingArea,
     state: RwLock<State>,
     backlog: Arc<Backlog>,
     disk_space: Arc<DiskSpace>,
@@ -70,7 +72,6 @@ pub struct Changes {
 }
 
 impl Changes {
-    /// Large files are staged in the directory of the archive, as they end up on the same disk.
     pub fn new(
         archive_file: Arc<File>,
         index: Arc<Index>,
@@ -87,10 +88,12 @@ impl Changes {
         let archive_end = Some(index.end());
         let disk_space = backlog.disk_space_of(&archive_file)?;
         disk_space.measure(backlog.measure_free_space, &archive_file);
+        let staging_area = StagingArea::new(&archive_file, place.directory())?;
         let (requests, received) = mpsc::channel();
         let changes = Arc::new(Changes {
             archive_file,
             place,
+            staging_area,
             state: RwLock::new(State {
                 original: Original::new(Arc::clone(&index)),
                 is_original_ready: false,

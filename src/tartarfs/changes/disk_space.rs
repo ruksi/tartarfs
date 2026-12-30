@@ -163,7 +163,7 @@ impl Changes {
     }
 
     /// Wait until the archive has everything, also what is open for writing.
-    fn save_everything(&self) -> Result<(), Errno> {
+    pub fn save_everything(&self) -> Result<(), Errno> {
         let (sender, result) = mpsc::channel();
         let reply = move |saved| {
             let _ = sender.send(saved);
@@ -329,6 +329,5 @@ fn content_size(content: &Content) -> u64 {
 }
 
 pub fn measure_free_space(archive_file: &File) -> io::Result<u64> {
-    let stats = disk::statistics(archive_file)?;
-    Ok(stats.f_bavail * stats.f_frsize)
+    disk::free_space(archive_file)
 }

@@ -64,9 +64,11 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - Move or rename the tar file only on the computer where it's mounted. If another one does that, it can seem deleted, and
   `files-unsaved.tar` gets everything too.
 - Gaps take disk space on NFS versions before 4.2.
-- If an SMB server can't be reached for a while, it throws away changes to files of over 1 MB that aren't in the tar file
-  yet. Everything else is saved once it's back. When you unmount, the process names the files that lost changes and
-  exits with 1.
+- If the tar file is on SMB, changes to files of over 1 MB are in `/var/tmp` on your computer until they are saved. That
+  can take as much space as the changes, but leaves 1 GB free. If there's less than 2 GB to start with, or `/var/tmp` is
+  in memory, they are next to the tar file instead. The server then throws them away if it can't be reached for a while.
+  Everything else is saved once it's back. When you unmount, the process names the files that lost changes and exits
+  with 1.
 - NFS is the safer choice. If an SMB server doesn't answer for 3 minutes, programs that are saving something can hang
   for good, which is a bug of Linux (seen with version 6.8).
 

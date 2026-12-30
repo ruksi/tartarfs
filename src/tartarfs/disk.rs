@@ -133,13 +133,22 @@ pub fn statistics(file: &File) -> io::Result<libc::statvfs> {
     }
 }
 
+pub fn free_space(file: &File) -> io::Result<u64> {
+    let stats = statistics(file)?;
+    Ok(stats.f_bavail * stats.f_frsize)
+}
+
 /// Whether a file is on a common filesystem of this computer, which always tells its exact times.
 pub fn is_local(file: &File) -> io::Result<bool> {
     Ok(LOCAL_FILESYSTEMS.contains(&filesystem(file)?))
 }
 
-fn is_on_smb(file: &File) -> io::Result<bool> {
+pub fn is_on_smb(file: &File) -> io::Result<bool> {
     Ok(SMB_FILESYSTEMS.contains(&filesystem(file)?))
+}
+
+pub fn is_in_memory(file: &File) -> io::Result<bool> {
+    Ok(filesystem(file)? == libc::TMPFS_MAGIC as u32)
 }
 
 fn filesystem(file: &File) -> io::Result<u32> {

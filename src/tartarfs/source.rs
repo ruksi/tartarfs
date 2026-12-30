@@ -1,7 +1,7 @@
 use super::disk::{self, ReadAt};
 use super::item::{ArchiveItem, Content, Piece};
 use super::ranges::Ranges;
-use super::staging::StagingFile;
+use super::staging::{StagingArea, StagingFile};
 use fuser::Errno;
 use std::fs::File;
 use std::io;
@@ -98,7 +98,7 @@ impl Source {
         let new_size = edit.new_size(self.size);
         match self.staged.as_ref().map(|staged| &staged.store) {
             Some(Store::InMemory(_)) => new_size <= MEMORY_LIMIT,
-            Some(Store::OnDisk(_)) => new_size >= self.size,
+            Some(Store::OnDisk(staging)) => new_size >= self.size && !staging.is_full(),
             None => false,
         }
     }
@@ -128,13 +128,15 @@ impl Source {
         }
     }
 
-    /// Copy what is needed of the content to where it can be edited, as far as the new size goes.
+    /// Copy what an edit leaves of the content to where it can be edited, and put the data of the edit
+    /// in its place. It isn't a part of the content before it's recorded.
     pub fn stage(
         &self,
         archive_file: &File,
-        directory: &File,
-        new_size: u64,
+        area: &StagingArea,
+        edit: &Edit,
     ) -> io::Result<Staged> {
+        let new_size = edit.new_size(self.size);
         let size = self.size.min(new_size);
         let (mut edited, mut recent) = match (&self.staged, &self.archived) {
             (Some(staged), _) => (Ranges::clone(&staged.edited), Ranges::clone(&staged.recent)),
@@ -146,22 +148,26 @@ impl Source {
         recent.cut(size);
         let store = match new_size <= MEMORY_LIMIT {
             true => Store::InMemory(Arc::new(self.read(archive_file, 0..size, disk::read)?)),
-            false => Store::OnDisk(self.copy(&edited, archive_file, directory)?),
+            false => Store::OnDisk(self.copy(&edited, archive_file, area, Some(edit))?),
         };
         if let Some(Store::OnDisk(copied)) = self.staged.as_ref().map(|staged| &staged.store)
             && edited.size() > 0
         {
             copied.check()?;
         }
-        Ok(Staged {
+        let mut staged = Staged {
             store,
             edited: Arc::new(edited),
             recent: Arc::new(recent),
-        })
+        };
+        if staged.is_in_memory() {
+            staged.write(edit)?;
+        }
+        Ok(staged)
     }
 
     /// Copy everything to where it can be edited, so that nothing needs the archive to have it.
-    pub fn stage_everything(&self, archive_file: &File, directory: &File) -> io::Result<Staged> {
+    pub fn stage_everything(&self, archive_file: &File, area: &StagingArea) -> io::Result<Staged> {
         let everything = Arc::new(Ranges::from(0..self.size));
         let store = match self.size <= MEMORY_LIMIT {
             true => Store::InMemory(Arc::new(self.read(
@@ -169,7 +175,7 @@ impl Source {
                 0..self.size,
                 disk::read,
             )?)),
-            false => Store::OnDisk(self.copy(&everything, archive_file, directory)?),
+            false => Store::OnDisk(self.copy(&everything, archive_file, area, None)?),
         };
         Ok(Staged {
             store,
@@ -178,21 +184,27 @@ impl Source {
         })
     }
 
-    /// Copy parts to the same places in a new file.
+    /// Copy parts to the same places in a new file, and add the data of an edit.
     fn copy(
         &self,
         parts: &Ranges,
         archive_file: &File,
-        directory: &File,
+        area: &StagingArea,
+        edit: Option<&Edit>,
     ) -> io::Result<Arc<StagingFile>> {
-        let staging = StagingFile::new(directory)?;
-        for part in parts.iter() {
-            for start in part.clone().step_by(COPY_SIZE) {
-                let end = part.end.min(start + COPY_SIZE as u64);
-                let content = self.read(archive_file, start..end, disk::read)?;
-                staging.write(&content, start)?;
+        let staging = area.create(|staging| {
+            for part in parts.iter() {
+                for start in part.clone().step_by(COPY_SIZE) {
+                    let end = part.end.min(start + COPY_SIZE as u64);
+                    let content = self.read(archive_file, start..end, disk::read)?;
+                    staging.write(&content, start)?;
+                }
             }
-        }
+            match edit {
+                Some(Edit::Write { offset, data }) => staging.write(data, *offset),
+                _ => Ok(()),
+            }
+        })?;
         Ok(Arc::new(staging))
     }
 
@@ -229,6 +241,16 @@ impl Archived {
 impl Staged {
     pub fn is_in_memory(&self) -> bool {
         matches!(self.store, Store::InMemory(_))
+    }
+
+    /// Whether edits have to be staged somewhere else from now on.
+    pub fn is_full(&self) -> bool {
+        matches!(&self.store, Store::OnDisk(staging) if staging.is_full())
+    }
+
+    /// Whether it takes space on the disk of the archive.
+    pub fn is_next_to_archive(&self) -> bool {
+        matches!(&self.store, Store::OnDisk(staging) if staging.is_next_to_archive())
     }
 
     /// Whether the disk is known to have lost some of the content.

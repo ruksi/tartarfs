@@ -15,15 +15,19 @@
 // fails too, and if it has "resizing", only setting the size does. If it has "network", the network
 // is gone instead, and failed_writes gets a byte for everything that couldn't be written. If it has
 // "unreadable", the network was gone for a while, so the server doesn't have files without a name
-// anymore, and with "unknown", Linux has noticed that.
+// anymore, and with "unknown", Linux has noticed that. What is in /var/tmp stays on this computer,
+// where there's enough space until there's a file called local_is_full. If that has "quota" in it,
+// only writing tells about it.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -64,18 +68,26 @@ static off64_t bad_block(int file) {
   return size > 0 && is_archive(file) ? atoi(number) : -1;
 }
 
-static int is_noted(const char *how) {
+static int has_note(const char *name, const char *how) {
   char noted[16] = "";
-  int gone = open("is_gone", O_RDONLY | O_CLOEXEC);
-  if (gone < 0) return 0;
-  ssize_t size = read(gone, noted, sizeof noted - 1);
-  close(gone);
+  int note = open(name, O_RDONLY | O_CLOEXEC);
+  if (note < 0) return 0;
+  ssize_t size = read(note, noted, sizeof noted - 1);
+  close(note);
   return size >= 0 && !strcmp(noted, how);
+}
+
+static int is_noted(const char *how) { return has_note("is_gone", how); }
+
+static int is_local(int file) {
+  char link[64], path[4096] = "";
+  snprintf(link, sizeof link, "/proc/self/fd/%d", file);
+  return readlink(link, path, sizeof path - 1) > 0 && !strncmp(path, "/var/tmp", 8);
 }
 
 static int is_unnamed(int file) {
   struct stat found;
-  return !fstat(file, &found) && !found.st_nlink;
+  return !fstat(file, &found) && !found.st_nlink && !is_local(file);
 }
 
 static int is_gone(int file, const char *how) { return is_noted(how) && is_archive(file); }
@@ -105,7 +117,16 @@ int fstatfs(int file, struct statfs *found) {
     return -1;
   }
   int result = real(file, found);
-  if (getenv("IS_SMB")) found->f_type = 0xfe534d42;
+  if (getenv("IS_SMB")) found->f_type = is_local(file) ? 0xef53 : 0xfe534d42;
+  return result;
+}
+
+int fstatvfs(int file, struct statvfs *found) {
+  int (*real)(int, struct statvfs *) = dlsym(RTLD_NEXT, "fstatvfs");
+  int result = real(file, found);
+  if (getenv("IS_SMB") && is_local(file)) {
+    found->f_bavail = has_note("local_is_full", "") ? 0 : (1ULL << 40) / found->f_frsize;
+  }
   return result;
 }
 
@@ -154,6 +175,11 @@ ssize_t pwrite64(int file, const void *data, size_t size, off64_t start) {
   }
   if (is_gone(file, "writing")) {
     errno = ENOENT;
+    return -1;
+  }
+  int is_full = has_note("local_is_full", "") || has_note("local_is_full", "quota");
+  if (is_full && is_local(file)) {
+    errno = ENOSPC;
     return -1;
   }
   off64_t bad = bad_block(file) * BLOCK_SIZE, end = start + size;

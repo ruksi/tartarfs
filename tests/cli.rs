@@ -960,6 +960,7 @@ fn test_saves_the_rest_if_a_network_drive_lost_unsaved_edits() -> io::Result<()>
     for is_gone in ["unreadable", "unknown"] {
         let mut cli = disk.mount(0, |command| command.env("IS_SMB", ""))?;
         let path = |name: &str| cli.mount_paths[0].join(name);
+        fs::write(cli.workspace.path().join("local_is_full"), "")?;
         fs::write(cli.workspace.path().join("is_gone"), is_gone)?;
         let too_large_for_memory = vec![b'x'; 2 * 1024 * 1024];
         let mut large = File::options().write(true).open(path("other.txt"))?;
@@ -973,6 +974,34 @@ fn test_saves_the_rest_if_a_network_drive_lost_unsaved_edits() -> io::Result<()>
         assert!(!cli.child.wait()?.success(), "the lost file was not noted");
         assert_eq!(cli.read_from(ARCHIVE, "small.txt")?, b"small");
         assert_eq!(cli.read_from(ARCHIVE, "other.txt")?, b"other");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_keeps_large_edits_on_this_computer_if_the_archive_is_on_a_network_drive() -> io::Result<()>
+{
+    let disk = FailingDisk::new()?;
+    // the local disk can also get full halfway, but then the network drive has to stay
+    for (note, content) in [
+        ("is_gone", "unreadable"),
+        ("local_is_full", ""),
+        ("local_is_full", "quota"),
+    ] {
+        let mut cli = disk.mount(0, |command| command.env("IS_SMB", ""))?;
+        let parts = [b'x', b'y'].map(|byte| vec![byte; 2 * 1024 * 1024]);
+        let mut large = File::options()
+            .write(true)
+            .open(cli.mount_paths[0].join("other.txt"))?;
+        large.write_all(&parts[0])?;
+        fs::write(cli.workspace.path().join(note), content)?;
+        large.write_all(&parts[1])?;
+        let synced = large.sync_all();
+        cli.signal(libc::SIGINT)?;
+
+        synced?;
+        assert!(cli.child.wait()?.success());
+        assert!(cli.read_from(ARCHIVE, "other.txt")? == parts.concat());
     }
     Ok(())
 }

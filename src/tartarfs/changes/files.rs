@@ -43,14 +43,14 @@ impl Changes {
                 break;
             };
             drop(state);
-            let copy = source.stage_everything(&self.archive_file, self.place.directory());
+            let copy = source.stage_everything(&self.archive_file, &self.staging_area);
             state = lock_state(self)?;
             let is_same = state
                 .only_in_archive(parent, name)
                 .is_some_and(|(other, current)| other == inode && current.is_same_as(&source));
             match copy {
                 Ok(copy) if is_same => {
-                    if !copy.is_in_memory() {
+                    if copy.is_next_to_archive() {
                         self.disk_space.use_up(source.size);
                     }
                     return Ok((state, Some(copy)));
@@ -155,41 +155,57 @@ impl Changes {
     }
 
     fn edit(&self, inode: Inode, edit: Edit) -> Result<(), Errno> {
-        let reserved = self.reserve(|state| state.space_for_edit(inode, &edit))?;
-        self.edit_with_space(inode, edit)?;
-        self.use_reserved(reserved)
+        loop {
+            let reserved = self.reserve(|state| state.space_for_edit(inode, &edit))?;
+            if self.edit_with_space(inode, &edit)? {
+                return self.use_reserved(reserved);
+            }
+            drop(reserved);
+            // only what this can't save has to be copied then
+            let _ = self.save_everything();
+        }
     }
 
-    fn edit_with_space(&self, inode: Inode, edit: Edit) -> Result<(), Errno> {
+    /// Edit a file, unless the local disk has no space for that anymore. Return whether it had.
+    fn edit_with_space(&self, inode: Inode, edit: &Edit) -> Result<bool, Errno> {
         loop {
             let mut state = self.changeable_state()?;
             let mut source = state.source(inode)?;
-            let is_shared = source.can_share(&edit);
+            let is_shared = source.can_share(edit);
             if is_shared && source.staged.as_ref().is_some_and(Staged::is_in_memory) {
                 drop(source); // otherwise the content would be copied
                 let item = state.items.get_mut(&inode).ok_or(Errno::ENOENT)?;
                 if let Some(staged) = &mut item.staged {
-                    staged.write(&edit)?;
+                    staged.write(edit)?;
                 }
-                self.record_edit(&mut state, inode, &edit);
-                return Ok(());
+                self.record_edit(&mut state, inode, edit);
+                return Ok(true);
             }
             drop(state);
 
             // others can go on during the slow part, so check afterwards what they did
-            self.disk_space.use_up(source.size_to_stage(&edit));
-            let new_size = edit.new_size(source.size);
+            let size_to_stage = source.size_to_stage(edit);
             let shared = source.staged.take_if(|_| is_shared);
             let newly_staged = match &shared {
-                Some(staged) => staged.clone().write(&edit).map(|()| None),
+                Some(staged) => staged.clone().write(edit).map(|()| None),
                 None => source
-                    .stage(&self.archive_file, self.place.directory(), new_size)
-                    .and_then(|mut staged| staged.write(&edit).map(|()| Some(staged))),
+                    .stage(&self.archive_file, &self.staging_area, edit)
+                    .map(Some),
             };
+            let written_to = match &newly_staged {
+                Ok(newly_staged) => newly_staged.as_ref().or(shared.as_ref()),
+                Err(_) => shared.as_ref(),
+            };
+            if written_to.is_none_or(Staged::is_next_to_archive) {
+                self.disk_space.use_up(size_to_stage);
+            }
+            if newly_staged.is_err() && shared.as_ref().is_some_and(Staged::is_full) {
+                return Ok(false);
+            }
             let mut state = self.changeable_state()?;
             let current = state.source(inode)?;
             let is_same = match &shared {
-                Some(shared) => current.can_share(&edit) && current.has_file_of(shared),
+                Some(shared) => current.can_share(edit) && current.has_file_of(shared),
                 None => current.is_same_as(&source),
             };
             drop(current);
@@ -203,8 +219,8 @@ impl Changes {
                 if newly_staged.is_some() {
                     item.staged = newly_staged;
                 }
-                self.record_edit(&mut state, inode, &edit);
-                return Ok(());
+                self.record_edit(&mut state, inode, edit);
+                return Ok(true);
             }
         }
     }
