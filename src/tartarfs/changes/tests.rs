@@ -4,11 +4,12 @@ use crate::tartarfs::index::ERASED_LABEL;
 use crate::test_utils::{write_sparse_file, TestSetup};
 use crate::{Backlog, TartarFS};
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::iter;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{
     chown, symlink, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
@@ -2251,6 +2252,37 @@ fn test_save_while_writing() -> io::Result<()> {
         let content = fs::read(mounted.mount_path.join(format!("{number}.bin")))?;
         assert!(content == vec![number; 1024 * 1024], "{number} differs");
     }
+    Ok(())
+}
+
+#[test]
+fn test_small_changes_wait_for_the_memory_that_whole_files_take() -> io::Result<()> {
+    const SIZE: usize = 1024 * 1024;
+    let names: Vec<_> = (0..8).map(|number| format!("{number}.bin")).collect();
+    let mut builder = Builder::new(Vec::new());
+    let mut header = Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(SIZE as u64);
+    for name in &names {
+        builder.append_data(&mut header, name, &vec![b'.'; SIZE][..])?;
+    }
+    let backlog = Backlog::new(SIZE as u64);
+    let mounted = TestSetup::writable_with(&builder.into_inner()?, backlog)?;
+
+    for name in &names {
+        let path = CString::new(mounted.mount_path.join(name).as_os_str().as_bytes())?;
+        // unlike `File::set_len`, this never has the file open, which would put off saving it
+        let result = unsafe { libc::truncate(path.as_ptr(), SIZE as i64 - 512) };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    }
+
+    // there's no room for all of them, so the archive has to have the first ones
+    let archive = fs::File::open(&mounted.archive_path)?;
+    let sizes: Vec<_> = Archive::new(archive)
+        .entries()?
+        .map(|entry| Ok(entry?.size()))
+        .collect::<io::Result<_>>()?;
+    assert!(sizes.contains(&(SIZE as u64 - 512)), "found {sizes:?}");
     Ok(())
 }
 

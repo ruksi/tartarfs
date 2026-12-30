@@ -94,7 +94,7 @@ impl Changes {
                 state.count_all_space();
             }
             // nothing more can be written after an error, so nobody should wait for the rest
-            let rest = error.map_or(0, |_| mem::take(&mut state.written));
+            let rest = error.map_or(0, |_| state.take_unsaved_size());
             let has_postponed = state.has_postponed();
             let open_file_due = state.next_open_file_due(self.backlog.open_file_delay);
             let not_saved = state.with_parents(&round.left_out);
@@ -611,7 +611,7 @@ impl Changes {
             state.forget_deleted();
         }
         state.requested = None;
-        let size = mem::take(&mut state.written);
+        let size = state.take_unsaved_size();
         let mut uncovered = mem::take(&mut state.uncovered);
         if !round.is_urgent() {
             uncovered.extend(state.take_postponed());
@@ -646,6 +646,11 @@ impl Changes {
 }
 
 impl State {
+    /// How much memory the changes since the last time can take, in bytes.
+    fn take_unsaved_size(&mut self) -> u64 {
+        mem::take(&mut self.written) + mem::take(&mut self.loaded)
+    }
+
     pub fn urgency(&self) -> Urgency {
         match self.written < WORTH_SAVING {
             true => Urgency::Soon,

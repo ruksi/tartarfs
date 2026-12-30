@@ -37,7 +37,7 @@ struct Unsaved {
 }
 
 impl Backlog {
-    fn new(most_waiting: u64) -> Self {
+    pub(super) fn new(most_waiting: u64) -> Self {
         Backlog {
             most_waiting,
             unsaved: Mutex::default(),

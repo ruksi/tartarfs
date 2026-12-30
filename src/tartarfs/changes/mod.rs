@@ -115,6 +115,7 @@ impl Changes {
                 postponed: HashSet::new(),
                 requested: None,
                 written: 0,
+                loaded: 0,
                 save_error: None,
                 is_finished: false,
             }),
@@ -283,6 +284,11 @@ impl Changes {
 
     fn count_written(&self, state: &mut State, size: u64) {
         state.written += size;
+        self.backlog.add(size);
+    }
+
+    fn count_loaded(&self, state: &mut State, size: u64) {
+        state.loaded += size;
         self.backlog.add(size);
     }
 

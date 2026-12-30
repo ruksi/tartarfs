@@ -31,9 +31,13 @@ impl TartarFS {
             changes.change(inode, &new)?;
             self.attributes(inode).ok_or(Errno::ENOENT)
         });
-        match changed {
+        let reply = move |changed| match changed {
             Ok(attributes) => reply.attr(&TIME_TO_LIVE, &attributes),
             Err(e) => reply.error(e),
+        };
+        match self.changes() {
+            Ok(changes) if size.is_some() => changes.reply_when_there_is_room(changed, reply),
+            _ => reply(changed),
         }
     }
 }

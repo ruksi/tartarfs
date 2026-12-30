@@ -134,14 +134,22 @@ impl Changes {
         data: &[u8],
         reply: impl FnOnce(Result<(), Errno>) + Send + 'static,
     ) {
-        let written = self.write(inode, offset, data);
-        if written.is_err() || self.backlog.has_room() {
-            return reply(written);
+        self.reply_when_there_is_room(self.write(inode, offset, data), reply);
+    }
+
+    /// Reply to a program that has changed the content of a file, once there's room for more.
+    pub fn reply_when_there_is_room<T: Send + 'static>(
+        self: &Arc<Self>,
+        changed: Result<T, Errno>,
+        reply: impl FnOnce(Result<T, Errno>) + Send + 'static,
+    ) {
+        if changed.is_err() || self.backlog.has_room() {
+            return reply(changed);
         }
         let changes = Arc::clone(self);
         self.backlog.call_when_there_is_room(move || {
             let error = changes.state().save_error;
-            reply(error.map_or(Ok(()), Err));
+            reply(error.map_or(changed, Err));
         });
         let _ = self.requests.send(Request::Save(Urgency::Now));
     }
@@ -211,6 +219,9 @@ impl Changes {
             drop(current);
             if is_same {
                 let newly_staged = newly_staged?;
+                if newly_staged.as_ref().is_some_and(Staged::is_in_memory) {
+                    self.count_loaded(&mut state, source.size.min(edit.new_size(source.size)));
+                }
                 drop((source, shared)); // otherwise the list of all edits would be copied
                 let item = state.item_mut(inode).ok_or(Errno::ENOENT)?;
                 if item.staged.is_none() {

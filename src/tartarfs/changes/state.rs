@@ -35,6 +35,7 @@ pub struct State {
     pub postponed: HashSet<Inode>, // files with older versions that only wait to be erased
     pub requested: Option<Urgency>,
     pub written: u64, // since saving was last started, in bytes
+    pub loaded: u64,  // since then to edit parts of files in memory, which isn't worth saving early
     pub save_error: Option<Errno>,
     pub is_finished: bool,
 }
