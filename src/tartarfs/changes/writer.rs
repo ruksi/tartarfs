@@ -281,12 +281,19 @@ impl Changes {
                         continue;
                     }
                     Err(e) => {
-                        format!("{reason}, and saving new and edited files beside it failed: {e}")
+                        return io::Error::other(format!(
+                            "{reason}, and saving new and edited files beside it failed: {e}"
+                        ));
                     }
                 },
             };
             if !lost.is_empty() {
-                message += &format!(", except for {}", self.state().describe(&lost));
+                let preposition = match items.is_empty() && !is_going_away {
+                    true => "including",
+                    false => "except for",
+                };
+                let paths = self.state().describe(&lost);
+                message += &format!(", {preposition} {paths}");
             }
             if is_intact && let Some(paths) = self.describe_outdated(archive) {
                 let place = match is_going_away {
