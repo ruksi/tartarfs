@@ -1,6 +1,8 @@
+use super::piped::STDIN;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
 use std::ffi::OsString;
+use std::fs;
 use std::iter;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +15,7 @@ pub struct Args {
     /// The tar file to mount and the directory to mount it at, or only tar files with --into
     ///
     /// To mount only a folder that's in a tar file, continue the path into it, like alpha.tar/docs.
+    /// Use - to read a tar file from a pipe, which copies it to the disk first.
     #[arg(value_name = "PATH", required = true)]
     paths: Vec<String>,
 
@@ -67,7 +70,7 @@ impl Args {
             (None, [text, target]) => {
                 let (archive, folder) = split_archive(text, &['/']).unwrap_or((text, ""));
                 Ok(vec![Mount {
-                    archive: archive.into(),
+                    archive: archive_path(archive),
                     places: vec![Place::new(folder, target.into())],
                 }])
             }
@@ -88,7 +91,7 @@ impl Mount {
         let (archive, rest) = split_archive(text, &['/', '='])
             .or_else(|| Some(text.split_at(text.rfind('=')?))) // it doesn't exist
             .unwrap_or((text, ""));
-        let archive = PathBuf::from(archive);
+        let archive = archive_path(archive);
         let places: Vec<_> = match rest.strip_prefix('=') {
             Some(name) => vec![("", name)],
             None => {
@@ -128,6 +131,10 @@ impl Place {
     }
 }
 
+fn archive_path(text: &str) -> PathBuf {
+    PathBuf::from(if text == "-" { STDIN } else { text })
+}
+
 fn default_name<'a>(archive: &'a Path, folder: &'a str) -> &'a str {
     if let Some((_, name)) = folder.rsplit_once('/') {
         return name;
@@ -145,6 +152,7 @@ fn default_name<'a>(archive: &'a Path, folder: &'a str) -> &'a str {
 fn split_archive<'a>(text: &'a str, separators: &[char]) -> Option<(&'a str, &'a str)> {
     let ends = text.rmatch_indices(separators).map(|(end, _)| end);
     let mut ends = iter::once(text.len()).chain(ends);
-    let end = ends.find(|end| Path::new(&text[..*end]).is_file())?;
+    let is_archive = |path: &str| fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir());
+    let end = ends.find(|end| is_archive(&text[..*end]))?;
     Some(text.split_at(end))
 }

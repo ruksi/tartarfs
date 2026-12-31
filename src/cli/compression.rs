@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::Path;
 
 /// Get the command that unpacks a file, if it's compressed.
-pub fn unpack_command(path: &Path) -> Option<String> {
+pub fn unpack_command(path: &Path, is_piped: bool) -> Option<String> {
     let mut start = [0; 6];
     File::open(path).ok()?.read_exact(&mut start).ok()?;
     let program = match start {
@@ -14,5 +14,8 @@ pub fn unpack_command(path: &Path) -> Option<String> {
         [0x28, 0xb5, 0x2f, 0xfd, ..] => "unzstd",
         _ => return None,
     };
-    Some(format!("{program} --keep {}", quote(path)))
+    Some(match is_piped {
+        true => format!("{program} | tartarfs -"),
+        false => format!("{program} --keep {}", quote(path)),
+    })
 }

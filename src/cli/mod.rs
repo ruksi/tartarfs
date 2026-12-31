@@ -1,6 +1,7 @@
 mod args;
 mod command;
 mod compression;
+mod piped;
 mod shell;
 mod signals;
 
@@ -14,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZero;
+use std::os::fd::AsRawFd;
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -344,13 +346,11 @@ fn open_all<'a>(
 fn open(mount: &Mount, backlog: Option<Arc<Backlog>>) -> io::Result<(&Place, TartarFS)> {
     let Mount { archive, places } = mount;
     let (opened, action) = match backlog {
-        Some(backlog) => (TartarFS::writable(archive, backlog), "write to"),
-        None => (TartarFS::new(archive), "read"),
+        Some(backlog) => (open_to_write(archive, backlog), "write to"),
+        None => (open_to_read(archive), "read"),
     };
-    let mut filesystem = opened.map_err(|e| {
-        let action = format!("cannot {action} {}", archive.display());
-        describe(readable(e, archive), action)
-    })?;
+    let mut filesystem =
+        opened.map_err(|e| describe(e, format!("cannot {action} {}", archive.display())))?;
     let mut places = places.iter();
     let place = places.find(|place| filesystem.show_directory(&place.folder));
     let place = place.ok_or_else(|| {
@@ -361,13 +361,37 @@ fn open(mount: &Mount, backlog: Option<Arc<Backlog>>) -> io::Result<(&Place, Tar
     Ok((place, filesystem))
 }
 
+fn open_to_write(archive: &Path, backlog: Arc<Backlog>) -> io::Result<TartarFS> {
+    let is_file = |path: &Path| path.metadata().map_or(true, |metadata| metadata.is_file());
+    if archive == Path::new(piped::STDIN) || !is_file(archive) {
+        let message = "--write needs a tar file that changes can be saved to";
+        return Err(io::Error::other(message));
+    }
+    TartarFS::writable(archive, backlog).map_err(|e| readable(e, archive, false))
+}
+
+fn open_to_read(archive: &Path) -> io::Result<TartarFS> {
+    let Some(copy) = piped::copy(archive)? else {
+        let is_redirected = archive == Path::new(piped::STDIN);
+        return TartarFS::new(archive).map_err(|e| readable(e, archive, is_redirected));
+    };
+    let path = PathBuf::from(format!("/proc/self/fd/{}", copy.as_raw_fd()));
+    let filesystem = TartarFS::new(&path).map_err(|e| readable(e, &path, true))?;
+    match filesystem.has_end_marker()? {
+        true => Ok(filesystem),
+        false => Err(io::Error::other(
+            "it ends too early, so a part of it is missing",
+        )),
+    }
+}
+
 /// Errors on the content of an archive quote its bytes, which can be anything.
-fn readable(error: io::Error, archive: &Path) -> io::Error {
+fn readable(error: io::Error, archive: &Path, is_piped: bool) -> io::Error {
     if error.raw_os_error().is_some() || error.kind() == io::ErrorKind::Unsupported {
         return error;
     }
     debug!("Invalid archive: {:?}", error);
-    let message = match compression::unpack_command(archive) {
+    let message = match compression::unpack_command(archive, is_piped) {
         Some(command) => format!("it's compressed, unpack it first with: {command}"),
         None => "the file is damaged or not a tar archive".to_owned(),
     };

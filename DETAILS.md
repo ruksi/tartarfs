@@ -10,6 +10,14 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - If the program leaves something running in the background, what that writes later isn't saved to the tar file. It ends
   up in the directory that the tar file was mounted at, and is hidden while something is mounted there.
 
+## Tar Files from a Pipe
+
+- Programs only start once the whole tar file has arrived, as it's copied to a temporary file first. That's in `/var/tmp`,
+  or in `$TMPDIR` if you set it, and goes away with the process.
+- If a download stops early, the tar file is refused, also if the part that arrived would be a valid one.
+- To mount only a folder from it or give it another name, write `/dev/stdin` instead of `-`, like `/dev/stdin/docs` or
+  `/dev/stdin=alpha`.
+
 ## Docker and Other Users
 
 - Without `--allow-other`, only you can open the files, not even root can. Docker containers often run programs as root or

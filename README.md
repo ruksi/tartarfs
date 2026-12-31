@@ -43,7 +43,10 @@ tartarfs --allow-other files.tar out -- docker run --rm -v "$PWD/out:/data" my-i
 One tar file transfers faster than many small files. Compress it only for the transfer:
 
 ```bash
-# unpacks it while it downloads, and only mounts it if that worked
+# unpacks it while it downloads, for programs that only read files
+curl -fL https://example.com/files.tar.zst | unzstd | tartarfs - out -- python train.py
+
+# keeps it to save changes to, and only mounts it if the download worked
 curl -fL https://example.com/files.tar.zst | unzstd > files.tar &&
   tartarfs --write files.tar out -- python train.py
 

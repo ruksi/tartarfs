@@ -55,8 +55,7 @@ impl TartarFS {
             "it's mounted with --write, which allows no other mount",
         )?;
         if archive_file.metadata()?.len() == 0 {
-            let message = "the file is empty";
-            return Err(io::Error::new(io::ErrorKind::Unsupported, message));
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "it's empty"));
         }
         Self::from_file(archive_file)
     }
@@ -137,6 +136,11 @@ impl TartarFS {
             INodeNo::ROOT => self.root,
             _ => Inode(number.0),
         }
+    }
+
+    /// Whether the archive goes on after its last entry, which it doesn't if it was cut off there.
+    pub fn has_end_marker(&self) -> io::Result<bool> {
+        Ok(self.archive_file.metadata()?.len() > self.index.end())
     }
 
     /// Get how to mount it, with the name that programs like `df` show.

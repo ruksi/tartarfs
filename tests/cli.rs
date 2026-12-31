@@ -390,6 +390,40 @@ fn test_folder_in_an_archive() -> io::Result<()> {
 }
 
 #[test]
+fn test_archives_from_a_pipe() -> io::Result<()> {
+    let archive = archive_with_files(&["greeting.txt", "other.txt"], b"hello")?;
+    let first_entry = 1024;
+    let workspace = TempDir::new()?;
+    for (options, content, is_mounted) in [
+        (&["-", MOUNT][..], &archive[..], true),
+        (&["--into", ".", "/dev/stdin=out"], &archive, true),
+        (&["-", MOUNT], &archive[..first_entry + 700], false),
+        (&["-", MOUNT], &archive[..first_entry], false),
+        (&["-", MOUNT], &[], false),
+        (&["-", MOUNT, "--write"], &archive, false),
+        (&["/dev/stdin", MOUNT, "--write"], &archive, false),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tartarfs"));
+        command
+            .args(options)
+            .args(["--", "cat", "out/greeting.txt"]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.current_dir(&workspace).spawn()?;
+        let mut input = child.stdin.take().expect("stdin is piped");
+        let _ = input.write_all(content); // some are refused before they are read
+        drop(input);
+
+        let output = child.wait_with_output()?;
+
+        let case = format!("{options:?} with {} bytes", content.len());
+        assert_eq!(output.status.success(), is_mounted, "{case}");
+        let expected = if is_mounted { &b"hello"[..] } else { b"" };
+        assert_eq!(output.stdout, expected, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_mounts_are_listed_with_their_archive() -> io::Result<()> {
     let name = r"a, b\c.tar";
     let archive = archive_with_file(b"hello")?;
