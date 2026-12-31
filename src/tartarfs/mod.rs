@@ -54,6 +54,10 @@ impl TartarFS {
             archive_file.try_lock_shared(),
             "it's mounted with --write, which allows no other mount",
         )?;
+        if archive_file.metadata()?.len() == 0 {
+            let message = "the file is empty";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, message));
+        }
         Self::from_file(archive_file)
     }
 

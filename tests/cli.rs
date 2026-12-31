@@ -159,6 +159,7 @@ fn test_unreadable_archives_are_refused() -> io::Result<()> {
     let archive = archive_with_file(&[b'x'; 10_000])?;
     for (case, archive) in [
         ("missing", None),
+        ("empty", Some(&[][..])),
         ("truncated", Some(&archive[..5_000])),
         ("not a tar", Some(&[b'x'; 1024][..])),
     ] {
