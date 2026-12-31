@@ -2,8 +2,26 @@
 
 The [README](README.md) has what you need to know before using TartarFS. These are smaller things that can surprise you.
 
+## Running a Program
+
+- Ctrl+C goes to the program, which decides what to do with it. Everything is saved and unmounted once the program ends,
+  also if you unmount the directory before that.
+- The exit code is that of the program, or 1 if only saving failed.
+- If the program leaves something running in the background, what that writes later isn't saved to the tar file. It ends
+  up in the directory that the tar file was mounted at, and is hidden while something is mounted there.
+
+## Several Tar Files
+
+- One process mounts them all. If one of them can't be read, none are mounted.
+- Without a name after `=`, a folder keeps the one that it has in the tar file, so `alpha.tar/docs` is mounted at
+  `data/docs`. With a single tar file, `tartarfs alpha.tar/docs out` works too.
+- After `=`, write `$HOME` instead of `~`, which the shell wouldn't replace there.
+- With `--skip-root`, a tar file that doesn't have just one top folder is mounted as it is.
+- With `--write`, you can change files in all of them, but list each tar file only once.
+
 ## Saving Changes
 
+- When you unmount, the process says so if saving the last changes takes longer than a second.
 - If the disk can't keep up, up to 512 MB of changes take up memory until they are saved, and are lost if the process is
   killed. Several tar files that are mounted together share those 512 MB.
 - Only the parts of a file that change are saved, unless that's most of the file or it doesn't have space to grow where
@@ -37,6 +55,8 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 
 ## Disk Space
 
+- If another program fills the disk, or you reach a quota, the changes from the last few seconds can wait in memory.
+  They are saved if you free some space before unmounting.
 - When only about 4 MB are left on the disk, programs get an error, as in any other directory on a full disk. What they
   wrote before that is saved. Changes can take longer when it's nearly full.
 - Erasing something leaves a gap in the tar file, which later changes fill. Small files that a program syncs with
@@ -62,6 +82,7 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 
 ## Network Drives
 
+- One tar file there is usually a lot faster than many small files.
 - On SMB, other computers can't read or copy the tar file while it's mounted with `--write`.
 - Move or rename the tar file only on the computer where it's mounted. If another one does that, it can seem deleted, and
   `files-unsaved.tar` gets everything too.
