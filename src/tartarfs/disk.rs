@@ -280,7 +280,7 @@ fn lock_waiting() -> MutexGuard<'static, Waiting> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{mpsc, Arc, Barrier};
+    use std::sync::{mpsc, Arc, Barrier, RwLock};
 
     #[test]
     fn test_waiting_at_the_same_time() {
@@ -301,15 +301,14 @@ mod tests {
     #[test]
     fn test_answering_while_others_wait() {
         let answerers = WaitingAnswerers::default();
-        let everyone = Arc::new(Barrier::new(THREADS + 1));
+        let disk = Arc::new(RwLock::new(()));
+        let busy = disk.write().unwrap();
         let (answered, answers) = mpsc::channel();
         thread::scope(|scope| {
             for _ in 0..THREADS {
                 scope.spawn(|| {
-                    let everyone = Arc::clone(&everyone);
-                    answerers.wait(move || {
-                        everyone.wait();
-                    });
+                    let disk = Arc::clone(&disk);
+                    answerers.wait(move || drop(disk.read().unwrap()));
                     answered.send(()).unwrap();
                 });
             }
@@ -317,7 +316,7 @@ mod tests {
             let first_answers = answers.iter().take(THREADS / 2);
 
             assert_eq!(first_answers.count(), THREADS / 2);
-            everyone.wait();
+            drop(busy);
         });
     }
 }
