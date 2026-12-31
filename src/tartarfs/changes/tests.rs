@@ -2317,6 +2317,23 @@ fn test_small_changes_wait_for_the_memory_that_whole_files_take() -> io::Result<
 }
 
 #[test]
+fn test_replaced_files_stay_until_the_archive_has_the_new_ones() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name| mounted.mount_path.join(name);
+    write_synced(path("first.txt"), "synced")?;
+
+    let mut new = fs::File::create(path("new.txt"))?;
+    new.write_all(b"new")?;
+    fs::rename(path("first.txt"), path("moved.txt"))?;
+    fs::rename(path("new.txt"), path("moved.txt"))?;
+    write_synced(path("first.txt"), "other")?;
+
+    let versions = saved_versions(&mounted.archive_path, "moved.txt")?;
+    assert_eq!(versions, ["new"]);
+    Ok(())
+}
+
+#[test]
 fn test_save_files_that_stay_open() -> io::Result<()> {
     let backlog = Backlog::with_open_file_delay(Duration::ZERO);
     let mounted = TestSetup::writable_with(&padded_archive()?, backlog)?;

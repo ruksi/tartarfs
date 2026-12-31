@@ -11,6 +11,7 @@ use crate::tartarfs::item::Content;
 use crate::tartarfs::source::{Staged, MEMORY_LIMIT};
 use std::fs::File;
 use std::io::{self, Write};
+use std::iter;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,11 @@ impl State {
 }
 
 impl Unsaved {
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        let links = self.links.iter().map(|link| link.path.as_path());
+        iter::once(self.path.as_path()).chain(links)
+    }
+
     /// Whether the archive can have the item where the entry is, without another version of it.
     /// That's only worth it as long as most of the content stays the same.
     fn fits_in(&self, entry: &Location) -> bool {

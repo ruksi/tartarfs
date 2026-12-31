@@ -88,6 +88,29 @@ impl TakenPaths {
         owners.is_none_or(|owners| owners.iter().all(|owner| owner.inode == inode))
     }
 
+    /// The items that lose something for good if another one gets an entry with the path before they
+    /// have a new one themselves.
+    pub fn owners_hidden_by(
+        &self,
+        path: &Path,
+        inode: Inode,
+        is_directory: bool,
+    ) -> impl Iterator<Item = Inode> {
+        let same = self.owners.get(path).into_iter();
+        // directories don't hide what is in them
+        let inside = self.owners_inside(path).filter(move |_| !is_directory);
+        let owners = same.chain(inside).flatten();
+        let others = owners.filter(move |owner| owner.inode != inode && !owner.is_deleted);
+        others.map(|owner| owner.inode)
+    }
+
+    fn owners_inside(&self, path: &Path) -> impl Iterator<Item = &Vec<Owner>> {
+        let after = (Bound::Excluded(path), Bound::Unbounded);
+        let after = self.owners.range::<Path, _>(after);
+        let inside = after.take_while(move |(other, _)| other.starts_with(path));
+        inside.map(|(_, owners)| owners)
+    }
+
     /// Where an entry with the path could be at the earliest, so that no other item hides it.
     /// There's no such place if the entry could be the first to hide an item for good.
     pub fn first_place_for(&self, path: &Path, inode: Inode) -> Option<u64> {
@@ -95,10 +118,7 @@ impl TakenPaths {
             return None;
         }
         let above = path.ancestors().filter_map(|path| self.owners.get(path));
-        let after = (Bound::Excluded(path), Bound::Unbounded);
-        let after = self.owners.range::<Path, _>(after);
-        let inside = after.take_while(|(other, _)| other.starts_with(path));
-        let owners = above.chain(inside.map(|(_, owners)| owners)).flatten();
+        let owners = above.chain(self.owners_inside(path)).flatten();
         let mut others = owners.filter(|owner| owner.inode != inode);
         others.try_fold(0, |first, owner| {
             let is_needed = owner.is_newest && !owner.is_deleted;

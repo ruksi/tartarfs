@@ -9,6 +9,7 @@ use super::Changes;
 use crate::inode::Inode;
 use crate::tartarfs::disk;
 use crate::tartarfs::index::Location;
+use crate::tartarfs::item::Content;
 use crate::tartarfs::source::{Staged, MEMORY_LIMIT};
 use fuser::Errno;
 use std::collections::{HashMap, HashSet};
@@ -52,6 +53,7 @@ struct Round {
     is_last: bool,
     size: u64,                // of what was written, in bytes
     disk_space: u64,          // that saving takes
+    needed: HashSet<Inode>,   // even if they're open, as others would hide what they replace
     left_out: HashSet<Inode>, // as the disk has lost edits of them or can't read what they need
 }
 
@@ -385,17 +387,40 @@ impl Changes {
 
     fn try_save_round(&self, archive: &mut ArchiveWriter, round: &mut Round) -> io::Result<()> {
         archive.recover()?;
-        self.save_detached(archive, round)?;
-        let mut batch = self.take_batch(round);
-        self.backlog.start_saving(batch.size);
-        round.size += batch.size;
-        debug!("Saving {} items", batch.items.len());
-        // deleted entries come later than some that take over their path now, and would hide them
-        self.discard_in_order(archive, [batch.uncovered, batch.deleted])?;
-        let mut taken = TakenPaths::new(&batch.moved, archive.has_leftovers(), &self.archive_file)?;
+        let (mut batch, mut taken) = self.take_complete_batch(archive, round)?;
         self.replace_headers(archive, &mut batch.items, &mut taken)?;
         let others = self.fill_gaps(archive, batch.items, &taken, round.is_urgent())?;
         self.append(archive, &others, round.is_urgent())
+    }
+
+    /// Get what to save, and what others could hide meanwhile.
+    fn take_complete_batch(
+        &self,
+        archive: &mut ArchiveWriter,
+        round: &mut Round,
+    ) -> io::Result<(Batch, TakenPaths)> {
+        loop {
+            self.save_detached(archive, round)?;
+            let mut batch = self.take_batch(round);
+            self.backlog.start_saving(batch.size);
+            round.size += batch.size;
+            debug!("Saving {} items", batch.items.len());
+            // deleted entries come later than some that take over their path now, and would hide them
+            let outdated = [
+                mem::take(&mut batch.uncovered),
+                mem::take(&mut batch.deleted),
+            ];
+            self.discard_in_order(archive, outdated)?;
+            let taken = TakenPaths::new(&batch.moved, archive.has_leftovers(), &self.archive_file)?;
+            let mut missing = batch.missing_owners(&taken);
+            missing.retain(|i| !round.left_out.contains(i) && !round.needed.contains(i));
+            if missing.is_empty() {
+                return Ok((batch, taken));
+            }
+            // everything has to be from the same moment, so that no two items have the same path
+            round.needed.extend(missing);
+            self.state_mut().count_all_space();
+        }
     }
 
     /// Save the original files that have something else over them, before it can be deleted.
@@ -637,6 +662,7 @@ impl Changes {
             let is_ready = !round.left_out.contains(&inode)
                 && (!state.is_open_for_writing(inode)
                     || round.includes_open_file(inode)
+                    || round.needed.contains(&inode)
                     || self.is_open_file_due(&state, inode, now, round.is_urgent())
                     || state.is_growing_at_end(inode));
             match is_ready {
@@ -655,6 +681,20 @@ impl Changes {
             deleted,
             size,
         }
+    }
+}
+
+impl Batch {
+    /// The items without which others would hide something for good.
+    fn missing_owners(&self, taken: &TakenPaths) -> HashSet<Inode> {
+        let included: HashSet<_> = self.items.iter().map(|item| item.inode).collect();
+        let owners = self.items.iter().flat_map(|item| {
+            let content = &item.version.attributes.content;
+            let is_directory = matches!(content, Content::Directory(_));
+            let owners = move |path| taken.owners_hidden_by(path, item.inode, is_directory);
+            item.paths().flat_map(owners)
+        });
+        owners.filter(|inode| !included.contains(inode)).collect()
     }
 }
 
