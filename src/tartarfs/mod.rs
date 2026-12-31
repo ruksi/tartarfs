@@ -50,7 +50,10 @@ pub struct TartarFS {
 impl TartarFS {
     pub fn new(archive_path: impl AsRef<Path>) -> io::Result<Self> {
         let archive_file = File::open(archive_path)?;
-        lock(archive_file.try_lock_shared())?;
+        lock(
+            archive_file.try_lock_shared(),
+            "it's mounted with --write, which allows no other mount",
+        )?;
         Self::from_file(archive_file)
     }
 
@@ -62,7 +65,10 @@ impl TartarFS {
             .create(true)
             .truncate(false)
             .open(&archive_path)?;
-        lock(archive_file.try_lock())?;
+        lock(
+            archive_file.try_lock(),
+            "it's already mounted, and --write allows no other mount",
+        )?;
         let place = Place::new(archive_path.as_ref(), &archive_file)?;
         let mut filesystem = Self::from_file(archive_file)?;
         filesystem.changes = Some(Changes::new(
@@ -281,7 +287,7 @@ impl Filesystem for TartarFS {
 }
 
 /// Refuse to use an archive that another mount is writing to, or to write to one that is in use.
-fn lock(result: Result<(), TryLockError>) -> io::Result<()> {
+fn lock(result: Result<(), TryLockError>, refusal: &str) -> io::Result<()> {
     let in_use = match result {
         Ok(()) => false,
         Err(TryLockError::WouldBlock) => true,
@@ -289,10 +295,7 @@ fn lock(result: Result<(), TryLockError>) -> io::Result<()> {
         Err(TryLockError::Error(error)) => error.kind() == io::ErrorKind::PermissionDenied,
     };
     match in_use {
-        true => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the archive is in use by another mount",
-        )),
+        true => Err(io::Error::new(io::ErrorKind::Unsupported, refusal)),
         false => Ok(()),
     }
 }
@@ -701,8 +704,8 @@ mod tests {
         let error_on_smb = io::Error::from_raw_os_error(libc::EACCES);
         let no_locks = io::Error::from_raw_os_error(libc::ENOLCK);
 
-        assert!(lock(Err(TryLockError::WouldBlock)).is_err());
-        assert!(lock(Err(TryLockError::Error(error_on_smb))).is_err());
-        assert!(lock(Err(TryLockError::Error(no_locks))).is_ok());
+        assert!(lock(Err(TryLockError::WouldBlock), "in use").is_err());
+        assert!(lock(Err(TryLockError::Error(error_on_smb)), "in use").is_err());
+        assert!(lock(Err(TryLockError::Error(no_locks)), "in use").is_ok());
     }
 }
