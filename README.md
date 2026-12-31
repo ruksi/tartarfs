@@ -56,8 +56,10 @@ Ctrl+C unmounts all of them, and unmounting one leaves the others.
   open, and more if they are over 64 MB. The tar file stays readable, and has everything that was synced with `fsync`.
 - If the disk gets full, free some space before unmounting. Otherwise the last changes can be lost, and the process says
   so and exits with 1.
-- The tar file can be on a network drive (NFS or SMB). While it's mounted with `--write`, other mounts of it are refused,
-  also on other computers. That doesn't work between the server itself and other computers, or between NFS and SMB, so
-  changes get lost if you mount it in two such places.
+- You can mount a tar file in several places at once, but not while one of them has `--write`. To have the files in
+  another place then, link to the directory that it's mounted at, like with `ln -s "$PWD/out" elsewhere`.
+- The tar file can be on a network drive (NFS or SMB), where the same goes for mounts on other computers. TartarFS can't
+  notice a mount on the server itself, or one over NFS if the other uses SMB, so changes get lost if you mount it in two
+  such places with `--write` in one of them.
 
 [DETAILS.md](DETAILS.md) has more on saving changes, disk space, permissions, several tar files and network drives.
