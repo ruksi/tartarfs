@@ -852,11 +852,14 @@ fn test_keeps_the_last_version_of_what_a_disk_lost() -> io::Result<()> {
     File::create(path("rewritten.bin"))?;
     edit("rewritten.bin", b"small")?.sync_all()?;
     let synced = File::open(&cli.mount_paths[0])?.sync_all();
+    fs::create_dir(path("links"))?;
+    fs::hard_link(path("other.txt"), path("links/link"))?;
+    let link_synced = File::open(path("links"))?.sync_all();
     edit("greeting.txt", &too_large_for_memory)?;
     edit("unrelated.txt", b"new")?;
     cli.signal(libc::SIGINT)?;
 
-    for result in [shortened, synced] {
+    for result in [shortened, synced, link_synced] {
         assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
     }
     assert!(

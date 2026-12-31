@@ -102,7 +102,7 @@ impl Changes {
             let rest = error.map_or(0, |_| state.take_unsaved_size());
             let has_postponed = state.has_postponed();
             let open_file_due = state.next_open_file_due(self.backlog.open_file_delay);
-            let not_saved = state.with_parents(&round.left_out);
+            let not_saved = state.with_directories(&round.left_out);
             drop(state);
             self.backlog.start_saving(rest);
             self.backlog.finish_saving(round.size + rest);
@@ -814,9 +814,11 @@ impl State {
     }
 
     /// Get items with all the directories that they are in.
-    fn with_parents(&self, items: &HashSet<Inode>) -> HashSet<Inode> {
-        let parents = |inode: &Inode| iter::successors(Some(*inode), |i| self.parent(*i));
-        items.iter().flat_map(parents).collect()
+    fn with_directories(&self, items: &HashSet<Inode>) -> HashSet<Inode> {
+        let directories = items
+            .iter()
+            .flat_map(|inode| self.directories_above(*inode));
+        directories.chain(items.iter().copied()).collect()
     }
 
     /// Whether the archive has an item at a path that others can take, and would then lose it.

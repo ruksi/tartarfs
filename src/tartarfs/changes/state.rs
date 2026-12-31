@@ -149,6 +149,13 @@ impl State {
         }
     }
 
+    /// Every directory that a changed item is in, at any depth and by any of its names.
+    pub fn directories_above(&self, inode: Inode) -> impl Iterator<Item = Inode> {
+        let names = self.items.get(&inode).map(|item| &item.names);
+        let parents = names.into_iter().flatten().map(|name| name.parent);
+        parents.flat_map(|parent| iter::successors(Some(parent), |i| self.parent(*i)))
+    }
+
     pub fn path(&self, inode: Inode) -> Option<PathBuf> {
         if inode == ROOT {
             return Some(PathBuf::new());
@@ -210,9 +217,7 @@ impl State {
     /// Where the last entry ends that a directory with a changed item has replaced. It could be a
     /// file, which would replace everything that comes before it in the directory.
     pub fn end_of_hidden_above(&self, inode: Inode) -> u64 {
-        let names = self.items.get(&inode).map(|item| &item.names);
-        let parents = names.into_iter().flatten().map(|name| name.parent);
-        let above = parents.flat_map(|parent| iter::successors(Some(parent), |i| self.parent(*i)));
+        let above = self.directories_above(inode);
         let hidden = above.flat_map(|directory| self.hidden_entries(directory));
         hidden.map(|entry| entry.end).max().unwrap_or(0)
     }
