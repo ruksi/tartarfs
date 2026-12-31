@@ -2367,6 +2367,32 @@ fn test_replaced_files_stay_until_the_new_ones_are_saved_as_a_whole() -> io::Res
 }
 
 #[test]
+fn test_replacing_one_name_of_a_file() -> io::Result<()> {
+    for (replaced, kept) in [("first.txt", "second.txt"), ("second.txt", "first.txt")] {
+        for is_link_saved in [true, false] {
+            let mounted = TestSetup::writable(&padded_archive()?)?;
+            let path = |name| mounted.mount_path.join(name);
+            write_synced(path("first.txt"), "old")?;
+            fs::hard_link(path("first.txt"), path("second.txt"))?;
+            if is_link_saved {
+                fs::File::open(&mounted.mount_path)?.sync_all()?;
+            }
+
+            let mut new = fs::File::create(path("new.txt"))?;
+            new.write_all(b"new")?;
+            fs::rename(path("new.txt"), path(replaced))?;
+            write_synced(path("other.txt"), "other")?;
+
+            let versions = saved_versions(&mounted.archive_path, replaced)?;
+            assert_eq!(versions.last().unwrap(), "new");
+            let versions = saved_versions(&mounted.archive_path, kept)?;
+            assert_eq!(versions.last().unwrap(), "old");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_gaps_are_not_filled_with_what_hides_replaced_files() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = |name| mounted.mount_path.join(name);

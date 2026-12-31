@@ -63,6 +63,7 @@ struct Changes<'a> {
     synced: HashMap<Id, usize>,
     deleted: HashSet<Id>,
     deletion_synced: HashSet<Id>,
+    synced_paths: HashSet<&'static str>, // that no change has freed since
     history: String,
 }
 
@@ -77,6 +78,7 @@ impl<'a> Changes<'a> {
             synced: HashMap::new(),
             deleted: HashSet::new(),
             deletion_synced: HashSet::new(),
+            synced_paths: HashSet::new(),
             history: String::new(),
         };
         let mut builder = tar::Builder::new(Vec::new());
@@ -94,7 +96,7 @@ impl<'a> Changes<'a> {
             header.set_size(size);
             builder.append_data(&mut header, path, &content(id, size)[..])?;
             changes.add(id, path, size, None);
-            changes.synced.insert(id, changes.versions[&size].1);
+            changes.note_synced(id);
         }
         Ok((changes, builder.into_inner()?))
     }
@@ -171,23 +173,25 @@ impl<'a> Changes<'a> {
         Ok(())
     }
 
-    /// Put a new file in place of another, like many programs do to save something.
+    /// Put a new file in place of another, like many programs do to save something. The other one
+    /// can still have other names.
     fn replace(&mut self, id: Id) -> io::Result<()> {
-        let size = self.next_size(id);
+        let paths = &self.items[&id].paths;
+        let (position, has_others) = (self.random.below(paths.len()), paths.len() > 1);
+        let path = paths[position];
+        let new_id = if has_others { self.versions.len() } else { id };
+        let size = self.next_size(new_id);
         let new_path = self.root.join("new");
-        let item = &self.items[&id];
-        let path = item.paths[0];
-        let others = item.paths[1..].to_vec();
         let is_open = self.random.below(2) == 0;
         self.note(format_args!("replace {path} with {size}, open: {is_open}"));
         create(&new_path, size)?;
         let open = || File::options().write(true).open(&new_path);
         let file = is_open.then(open).transpose()?;
-        for other in others {
-            fs::remove_file(self.root.join(other))?;
-        }
         fs::rename(&new_path, self.root.join(path))?;
-        self.add(id, path, size, file);
+        if has_others {
+            self.item(id).paths.remove(position);
+        }
+        self.add(new_id, path, size, file);
         Ok(())
     }
 
@@ -196,6 +200,7 @@ impl<'a> Changes<'a> {
         self.note(format_args!("rename {path} to {new_path}"));
         fs::rename(self.root.join(path), self.root.join(new_path))?;
         self.item(id).paths[0] = new_path;
+        self.synced_paths.remove(path);
         Ok(())
     }
 
@@ -211,6 +216,7 @@ impl<'a> Changes<'a> {
         let paths = self.items.remove(&id).expect("it exists").paths;
         self.note(format_args!("delete {paths:?}"));
         self.deleted.insert(id);
+        self.synced_paths.retain(|path| !paths.contains(path));
         paths
             .iter()
             .try_for_each(|path| fs::remove_file(self.root.join(path)))
@@ -248,7 +254,9 @@ impl<'a> Changes<'a> {
     }
 
     fn note_synced(&mut self, id: Id) {
-        let (_, version) = self.versions[&self.items[&id].size];
+        let item = &self.items[&id];
+        self.synced_paths.extend(&item.paths);
+        let (_, version) = self.versions[&item.size];
         self.synced.insert(id, version);
     }
 
@@ -305,6 +313,9 @@ impl<'a> Changes<'a> {
                 problems.push(format!("{path:?} with {size} is back"));
             }
         }
+        let is_empty = |path: &&&str| found.get(Path::new(path)).is_none_or(|c| c.is_empty());
+        let empty = self.synced_paths.iter().filter(is_empty);
+        problems.extend(empty.map(|path| format!("nothing is at {path}")));
         let synced = self.synced.keys();
         let missing = synced.filter(|id| !self.deleted.contains(id) && !ids.contains(id));
         problems

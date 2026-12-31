@@ -50,6 +50,9 @@ pub struct Item {
     pub has_bad_place: bool,           // where the disk couldn't read or write an entry of it
     pub hidden: Vec<Location>, // older versions, which only the newest one keeps out of sight
     pub replaced: Vec<Location>, // deleted entries that the archive needs until it has this one
+    /// Another file that has taken a name from this one, which has others, or the other way around.
+    /// The archive has to get both at once, or a path would have neither or this would be lost.
+    pub exchanged_with: Option<Inode>,
     pub unsaved_since: Option<Instant>,
     pub version: u64,
     pub names_version: u64,
@@ -291,12 +294,13 @@ impl State {
     pub fn unlink(&mut self, parent: Inode, name: &OsStr, inode: Inode, copy: Option<Staged>) {
         self.set_apart(inode, copy);
         self.remove_child(parent, name);
-        self.remove_name(parent, name, inode);
+        let link = self.remove_name(parent, name, inode);
+        self.deleted.extend(link);
         self.forget_if_deleted(inode);
     }
 
-    /// Take a name from an item that a new one has now. If it's deleted, let the archive have it
-    /// for as long as it doesn't have the new one. Return the older versions that only wait to be
+    /// Take a name from an item that a new one has now. Let the archive have what it has there for
+    /// as long as it doesn't have the new one. Return the older versions that only wait to be
     /// erased, and can still do so.
     pub fn replace(
         &mut self,
@@ -307,7 +311,14 @@ impl State {
     ) -> Vec<Location> {
         self.set_apart(inode, copy);
         let mut older = self.take_postponed_of(inode);
-        self.remove_name(parent, name, inode);
+        if self.item_mut(inode).is_some_and(|old| old.names.len() > 1) {
+            self.note_exchange(inode, new_inode);
+            self.note_exchange(new_inode, inode);
+        }
+        let link = self.remove_name(parent, name, inode);
+        if let Some(new) = self.item_mut(new_inode) {
+            new.replaced.extend(link);
+        }
         let is_open = self.open_files.contains_key(&inode);
         if let Some(old) = self
             .item_mut(inode)
@@ -315,8 +326,10 @@ impl State {
         {
             let mut entries = mem::take(&mut old.replaced);
             entries.extend(old.entry.take());
+            let exchanged_with = old.exchanged_with;
             if let Some(new) = self.item_mut(new_inode) {
                 new.replaced.append(&mut entries);
+                new.exchanged_with = new.exchanged_with.or(exchanged_with);
             }
             if self.detached.remove(&inode) {
                 self.detached.insert(new_inode);
@@ -326,6 +339,18 @@ impl State {
         }
         self.forget_if_deleted(inode);
         older
+    }
+
+    fn note_exchange(&mut self, inode: Inode, other: Inode) {
+        if let Some(item) = self.item_mut(inode) {
+            item.exchanged_with = Some(other);
+        }
+    }
+
+    /// Whether the archive has to get an item at once with another.
+    pub fn is_exchanged(&self, inode: Inode) -> bool {
+        let item = self.items.get(&inode);
+        item.is_some_and(|item| item.exchanged_with.is_some())
     }
 
     fn set_apart(&mut self, inode: Inode, copy: Option<Staged>) {
@@ -338,30 +363,28 @@ impl State {
         }
     }
 
-    fn remove_name(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
-        let Some(item) = self.item_mut(inode) else {
-            return;
-        };
-        if let Some(position) = item.position(parent, name) {
-            if position == 0 {
-                item.mark_content_moved();
-            }
-            let link = item.names.remove(position).link;
-            item.names_version += 1;
-            item.attributes.links -= 1;
-            item.attributes.mark_status_changed();
-            let hidden = mem::take(&mut item.hidden);
-            let is_deleted = item.is_deleted();
-            self.deleted.extend(link);
-            self.uncovered.extend(hidden);
-            self.moved.insert(inode);
-            self.mark_changed(inode);
-            if is_deleted {
-                self.unsaved.remove(&inode);
-                self.count_space(inode);
-                self.children.remove(&inode);
-            }
+    /// Take a name from an item. Return the hard link that the archive has for it.
+    fn remove_name(&mut self, parent: Inode, name: &OsStr, inode: Inode) -> Option<Location> {
+        let item = self.item_mut(inode)?;
+        let position = item.position(parent, name)?;
+        if position == 0 {
+            item.mark_content_moved();
         }
+        let link = item.names.remove(position).link;
+        item.names_version += 1;
+        item.attributes.links -= 1;
+        item.attributes.mark_status_changed();
+        let hidden = mem::take(&mut item.hidden);
+        let is_deleted = item.is_deleted();
+        self.uncovered.extend(hidden);
+        self.moved.insert(inode);
+        self.mark_changed(inode);
+        if is_deleted {
+            self.unsaved.remove(&inode);
+            self.count_space(inode);
+            self.children.remove(&inode);
+        }
+        link
     }
 
     fn set_child(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
@@ -412,7 +435,9 @@ impl State {
     }
 
     fn delete_entries(&mut self, inode: Inode) {
-        if let Some(item) = self.items.get_mut(&inode) {
+        if self.leave_entries_to_other(inode) {
+            self.moved.remove(&inode);
+        } else if let Some(item) = self.items.get_mut(&inode) {
             self.moved.remove(&inode);
             let is_before_replaced = item.is_before_replaced();
             let replaced = item.replaced.drain(..);
@@ -426,6 +451,27 @@ impl State {
                 false => self.deleted.extend(item.entry.take()),
             }
         }
+    }
+
+    /// Let the archive have a deleted item for as long as it doesn't have another that took a name
+    /// from it. Return whether there is one.
+    fn leave_entries_to_other(&mut self, inode: Inode) -> bool {
+        let item = self.items.get(&inode);
+        let other = item.and_then(|item| item.exchanged_with);
+        let is_waiting = |other: &Inode| self.moved.contains(other) && self.is_exchanged(*other);
+        let Some(other) = other.filter(is_waiting) else {
+            return false;
+        };
+        if self.detached.contains(&inode) {
+            return false;
+        }
+        let [Some(item), Some(other)] = self.items.get_disjoint_mut([&inode, &other]) else {
+            return false;
+        };
+        other.replaced.append(&mut item.replaced);
+        other.replaced.extend(item.entry.take());
+        other.needs_new_entry |= other.is_before_replaced();
+        true
     }
 }
 
@@ -441,6 +487,7 @@ impl Item {
             has_bad_place: false,
             hidden: Vec::new(),
             replaced: Vec::new(),
+            exchanged_with: None,
             unsaved_since: None,
             version: 0,
             names_version: 0,
@@ -477,7 +524,7 @@ impl Item {
     /// Note that the content is at another path than where the archive has it.
     fn mark_content_moved(&mut self) {
         self.detach_links();
-        self.needs_new_entry |= self.is_before_replaced();
+        self.needs_new_entry |= self.is_before_replaced() || self.exchanged_with.is_some();
     }
 
     /// Whether the entry would be hidden by one that comes later, if it had the same path.

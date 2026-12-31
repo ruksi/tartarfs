@@ -32,7 +32,8 @@ pub struct Unsaved {
     has_bad_place: bool,
     is_covered: bool, // so that older entries would show without something else in the archive
     pub staged: Option<Staged>,
-    has_grown: bool, // so that the archive has the content already
+    has_grown: bool,    // so that the archive has the content already
+    is_exchanged: bool, // so that the archive has to get it at once with another
 }
 
 struct HardLink {
@@ -90,6 +91,7 @@ impl State {
             is_covered,
             staged,
             has_grown: false,
+            is_exchanged: item.exchanged_with.is_some(),
         })
     }
 }
@@ -316,8 +318,9 @@ impl Unsaved {
         let first_place = paths.try_fold(self.first_place(), |first, path| {
             Some(first.max(taken.first_place_for(path, self.inode)?))
         });
-        // entries that can't be erased have to stay hidden, so the new ones come after them
-        let can_fill_gap = self.needs_new_entries() && !self.has_bad_place;
+        // entries that can't be erased have to stay hidden, so the new ones come after them, and only
+        // the ones at the end show all at once
+        let can_fill_gap = self.needs_new_entries() && !self.has_bad_place && !self.is_exchanged;
         let Some(first_place) = first_place.filter(|_| can_fill_gap) else {
             return Ok(None);
         };

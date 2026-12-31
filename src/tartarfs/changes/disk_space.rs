@@ -6,7 +6,7 @@ use super::{Changes, NOT_POISONED};
 use crate::inode::Inode;
 use crate::tartarfs::disk;
 use crate::tartarfs::index::Location;
-use crate::tartarfs::item::Content;
+use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::source::{Edit, MEMORY_LIMIT};
 use fuser::Errno;
 use std::cmp::Ordering;
@@ -295,6 +295,18 @@ impl State {
         (new_parent, new_name): (Inode, &OsStr),
     ) -> Result<Need, Errno> {
         let inode = self.child(parent, name).ok_or(Errno::ENOENT)?;
+        let replaced = self.child(new_parent, new_name).filter(|i| *i != inode);
+        let replaced = replaced.and_then(|replaced| self.attributes(replaced));
+        let is_directory = |item: &ArchiveItem| matches!(item.content, Content::Directory(_));
+        if let Some(replaced) = replaced.filter(|item| item.links > 1 && !is_directory(item)) {
+            // both get new entries after all others
+            let attributes = self.attributes(inode).ok_or(Errno::ENOENT)?;
+            let size = content_size(&attributes.content) + content_size(&replaced.content);
+            return Ok(Need {
+                most: 2 * LARGEST_ENTRY_SIZE + size,
+                in_gap: u64::MAX,
+            });
+        }
         let is_long = |parent, name| {
             let path = self.path_in(parent, name);
             path.is_some_and(|path| path.as_os_str().len() > LONGEST_SHORT_PATH)

@@ -695,6 +695,7 @@ impl Changes {
             let is_ready = !round.left_out.contains(&inode)
                 && !later.files.contains(&inode)
                 && (!state.is_open_for_writing(inode)
+                    || state.is_exchanged(inode)
                     || round.includes_open_file(inode)
                     || round.needed.contains(&inode)
                     || self.is_open_file_due(&state, inode, now, round.is_urgent())
@@ -922,7 +923,8 @@ impl State {
             let is_first = |entry: &mut Location| erased_first.contains(&entry.start);
             let first = item.replaced.extract_if(.., is_first).collect();
             if has_new_entry || has_links {
-                item.needs_new_entry = has_links || item.is_before_replaced();
+                item.needs_new_entry =
+                    has_links || item.is_before_replaced() || item.exchanged_with.is_some();
             }
             self.moved.insert(saved.inode);
             return first;
@@ -936,6 +938,7 @@ impl State {
         older.append(&mut item.replaced);
         item.needs_new_entry = false;
         item.has_bad_place = false;
+        item.exchanged_with = None;
         self.moved.remove(&saved.inode);
         self.detached.remove(&saved.inode);
         if item.version == saved.version.number {

@@ -58,6 +58,7 @@ impl State {
                 && !self.is_open_for_writing(inode)
                 && !self.is_growing_at_end(inode)
                 && !self.can_be_hidden(inode)
+                && !self.is_exchanged(inode)
                 && !synced.contains(&inode)
                 && !is_in_synced(inode)
         };
