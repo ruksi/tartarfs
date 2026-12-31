@@ -33,6 +33,22 @@ tartarfs --write files.tar out -- python train.py
 - Ubuntu 26.04 and later only allow mounting inside your home directory, `/mnt`, `/media`, `/tmp` or `/run/user`.
 - If the process is killed or crashes, `fusermount -uz out` removes the broken mount that it leaves behind.
 
+## Download and Upload
+
+One tar file transfers faster than many small files. Compress it only for the transfer:
+
+```bash
+# unpacks it while it downloads, and only mounts it if that worked
+curl -fL https://example.com/files.tar.zst | unzstd > files.tar &&
+  tartarfs --write files.tar out -- python train.py
+
+# makes files.tar.zst to upload
+zstd -T0 files.tar
+```
+
+Compressing helps with text, code and CSV files, but hardly with images, videos or anything that's already compressed.
+Unmount before you compress or upload the tar file, as it can be incomplete until then.
+
 ## Mount Several Tar Files
 
 ```bash
