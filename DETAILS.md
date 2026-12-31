@@ -14,7 +14,8 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 
 - Programs only start once the whole tar file has arrived, as it's copied to a temporary file first. That's in `/var/tmp`,
   or in `$TMPDIR` if you set it, and goes away with the process.
-- If a download stops early, the tar file is refused, also if the part that arrived would be a valid one.
+- If a download stops early, the tar file is refused, also if the part that arrived would be a valid one. When you mount
+  a file like that, you only get a warning, as some programs write tar files without an end marker.
 - To mount only a folder from it or give it another name, write `/dev/stdin` instead of `-`, like `/dev/stdin/docs` or
   `/dev/stdin=alpha`.
 

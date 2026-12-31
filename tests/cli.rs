@@ -424,6 +424,28 @@ fn test_archives_from_a_pipe() -> io::Result<()> {
 }
 
 #[test]
+fn test_warns_about_archives_that_were_cut_off() -> io::Result<()> {
+    let archive = archive_with_files(&["greeting.txt", "other.txt"], b"hello")?;
+    let first_entry = 1024;
+    let workspace = TempDir::new()?;
+    for options in [&[][..], &["--write"]] {
+        for (content, is_cut) in [(&archive[..], false), (&archive[..first_entry], true)] {
+            fs::write(workspace.path().join(ARCHIVE), content)?;
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tartarfs"));
+            command.args(options).args([ARCHIVE, MOUNT, "--"]);
+            command.args(["cat", "out/greeting.txt"]);
+
+            let output = command.current_dir(&workspace).output()?;
+
+            assert_eq!(output.stdout, b"hello");
+            let has_warned = !output.stderr.is_empty();
+            assert_eq!(has_warned, is_cut, "{options:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_mounts_are_listed_with_their_archive() -> io::Result<()> {
     let name = r"a, b\c.tar";
     let archive = archive_with_file(b"hello")?;

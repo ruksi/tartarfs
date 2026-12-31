@@ -351,6 +351,13 @@ fn open(mount: &Mount, backlog: Option<Arc<Backlog>>) -> io::Result<(&Place, Tar
     };
     let mut filesystem =
         opened.map_err(|e| describe(e, format!("cannot {action} {}", archive.display())))?;
+    if !filesystem.has_end_marker()? {
+        // some programs leave it out, so this can also be fine
+        let archive = archive.display();
+        print_status(&format!(
+            "warning: {archive} has no end marker, so a part of it can be missing"
+        ));
+    }
     let mut places = places.iter();
     let place = places.find(|place| filesystem.show_directory(&place.folder));
     let place = place.ok_or_else(|| {
