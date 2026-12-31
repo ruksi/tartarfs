@@ -10,6 +10,16 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - If the program leaves something running in the background, what that writes later isn't saved to the tar file. It ends
   up in the directory that the tar file was mounted at, and is hidden while something is mounted there.
 
+## Docker and Other Users
+
+- Without `--allow-other`, only you can open the files, not even root can. Docker containers often run programs as root or
+  another user.
+- With it, all users can do what you can. Files that they add belong to them, like to root.
+- Mount the tar file before you start a container, as one that already runs can't see it.
+- If you run `fusermount -u out` while a container has the directory, the process only exits once the container has
+  stopped. What the container changes until then is saved too. With Ctrl+C, everything is saved right away, and the
+  container gets errors from then on.
+
 ## Several Tar Files
 
 - One process mounts them all. If one of them can't be read, none are mounted.

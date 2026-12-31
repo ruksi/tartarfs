@@ -8,7 +8,7 @@ use crate::{Backlog, TartarFS};
 pub use args::Args;
 use args::{Mount, Place};
 use command::Running;
-use fuser::{Session, SessionUnmounter};
+use fuser::{Session, SessionACL, SessionUnmounter};
 use signals::Signal;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -84,7 +84,8 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
             save().map_err(|e| describe(e, action))
         };
         // this unmounts the ones before it if it fails
-        let session = start_session(filesystem, target).map_err(|e| cannot_mount(e, target))?;
+        let session = start_session(filesystem, target, args.allow_other);
+        let session = session.map_err(|e| cannot_mount(explain_refused(e), target))?;
         sessions.push((target, session, save));
     }
 
@@ -139,8 +140,15 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
 }
 
 /// Mount a filesystem, or return `None` if something else unmounted it right away.
-fn start_session(filesystem: TartarFS, target: &Path) -> io::Result<Option<Session<TartarFS>>> {
-    let config = filesystem.mount_config();
+fn start_session(
+    filesystem: TartarFS,
+    target: &Path,
+    allow_other: bool,
+) -> io::Result<Option<Session<TartarFS>>> {
+    let mut config = filesystem.mount_config();
+    if allow_other {
+        config.acl = SessionACL::All;
+    }
     match Session::new(filesystem, target, &config) {
         // `fuser` gives no error number for this, unlike the kernel for a broken mount in the way
         Err(e) if e.kind() == io::ErrorKind::NotConnected && e.raw_os_error().is_none() => Ok(None),
@@ -372,6 +380,17 @@ fn explain_broken(error: io::Error, path: &Path) -> io::Error {
             shell::quote(mount)
         )),
         None => error,
+    }
+}
+
+/// Look for what `fusermount` says if root hasn't allowed letting other users in.
+fn explain_refused(error: io::Error) -> io::Error {
+    match error.to_string().contains("user_allow_other") {
+        true => io::Error::other(
+            "--allow-other needs a line in /etc/fuse.conf, add it with: \
+             echo user_allow_other | sudo tee -a /etc/fuse.conf",
+        ),
+        false => error,
     }
 }
 

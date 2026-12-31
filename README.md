@@ -26,11 +26,16 @@ tartarfs --write files.tar out
 
 # mounts it while a program runs, and exits with the program's exit code
 tartarfs --write files.tar out -- python train.py
+
+# also lets other users open the files, like programs in Docker containers
+tartarfs --allow-other files.tar out -- docker run --rm -v "$PWD/out:/data" my-image
 ```
 
 - Unpack a compressed tar file first, like with `gunzip --keep files.tar.gz`. TartarFS shows the command for `.gz`,
   `.xz`, `.bz2` and `.zst`.
 - Ubuntu 26.04 and later only allow mounting inside your home directory, `/mnt`, `/media`, `/tmp` or `/run/user`.
+- With `--allow-other`, everyone who can get to `out` can read all files, and change them with `--write`. Root has to
+  allow this option once, and TartarFS shows the command for that.
 - If the process is killed or crashes, `fusermount -uz out` removes the broken mount that it leaves behind.
 
 ## Download and Upload

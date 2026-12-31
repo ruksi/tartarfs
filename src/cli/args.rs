@@ -31,6 +31,12 @@ pub struct Args {
     #[arg(long)]
     pub write: bool,
 
+    /// Let other users open the files too, like programs in Docker containers
+    ///
+    /// Everyone who can get to the directory can read all files then, and change them with --write.
+    #[arg(long)]
+    pub allow_other: bool,
+
     /// Run a command while the tar files are mounted, and unmount them when it ends
     ///
     /// Changes are saved by then. The exit code is that of the command, or 1 if only saving failed.

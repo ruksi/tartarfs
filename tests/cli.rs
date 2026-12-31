@@ -271,6 +271,27 @@ fn test_exits_when_unmounted_while_mounting() -> io::Result<()> {
 }
 
 #[test]
+fn test_other_users_are_only_let_in_if_asked() -> io::Result<()> {
+    let workspace = TempDir::new()?;
+    fs::write(workspace.path().join(ARCHIVE), archive_with_file(b"hello")?)?;
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/refuse_others.sh");
+    let run = |options: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tartarfs"));
+        command.args(options).args([ARCHIVE, MOUNT, "--", "true"]);
+        command.env("FUSERMOUNT_PATH", helper);
+        command.current_dir(&workspace).output()
+    };
+
+    let refused = run(&["--allow-other"])?;
+
+    assert!(run(&[])?.status.success());
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("/etc/fuse.conf"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn test_saves_additions_before_exiting() -> io::Result<()> {
     let stops: [(&str, fn(&Cli) -> io::Result<()>); 2] = [
         ("interrupted", |cli| cli.signal(libc::SIGINT)),
