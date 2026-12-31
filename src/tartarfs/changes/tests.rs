@@ -2334,6 +2334,34 @@ fn test_replaced_files_stay_until_the_archive_has_the_new_ones() -> io::Result<(
 }
 
 #[test]
+fn test_gaps_are_not_filled_with_what_hides_replaced_files() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name| mounted.mount_path.join(name);
+    write_synced(path("first.txt"), "synced")?;
+    fs::write(path("large"), vec![b'x'; 5_000_000])?;
+    sync_files(&mounted.mount_path)?;
+    write_synced(path("last.txt"), "last")?;
+    fs::remove_file(path("large"))?;
+    fs::File::open(&mounted.mount_path)?.sync_all()?;
+
+    // this doesn't fit in the gap
+    fs::write(path("new"), vec![b'n'; 6_000_000])?;
+    fs::rename(path("first.txt"), path("moved"))?;
+    fs::rename(path("new"), path("moved"))?;
+    write_synced(path("first.txt"), "other")?;
+
+    let mut archive = Archive::new(fs::File::open(&mounted.archive_path)?);
+    let mut positions = HashMap::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        positions.insert(entry.path()?.into_owned(), entry.raw_file_position());
+    }
+    // the gap would be filled first
+    assert!(positions[Path::new("moved")] < positions[Path::new("first.txt")]);
+    Ok(())
+}
+
+#[test]
 fn test_save_files_that_stay_open() -> io::Result<()> {
     let backlog = Backlog::with_open_file_delay(Duration::ZERO);
     let mounted = TestSetup::writable_with(&padded_archive()?, backlog)?;

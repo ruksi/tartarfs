@@ -121,8 +121,7 @@ impl TakenPaths {
         let owners = above.chain(self.owners_inside(path)).flatten();
         let mut others = owners.filter(|owner| owner.inode != inode);
         others.try_fold(0, |first, owner| {
-            let is_needed = owner.is_newest && !owner.is_deleted;
-            (!is_needed).then_some(first.max(owner.end))
+            owner.is_deleted.then_some(first.max(owner.end))
         })
     }
 
