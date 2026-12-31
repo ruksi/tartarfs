@@ -701,7 +701,9 @@ impl Changes {
                     || state.is_growing_at_end(inode));
             match is_ready {
                 true => state.unsaved(inode),
-                false if state.can_be_hidden(inode) => state.unsaved_without_edits(inode),
+                false if state.can_be_hidden(inode) && !state.keeps_replaced(inode) => {
+                    state.unsaved_without_edits(inode)
+                }
                 false => None,
             }
         });
@@ -859,6 +861,14 @@ impl State {
     pub fn can_be_hidden(&self, inode: Inode) -> bool {
         let item = self.items.get(&inode);
         self.moved.contains(&inode) && item.is_some_and(|item| item.entry.is_some())
+    }
+
+    /// Whether the archive should have what an open file has replaced until it can have all of the
+    /// new one, and not only what that was before.
+    fn keeps_replaced(&self, inode: Inode) -> bool {
+        let item = self.items.get(&inode);
+        self.is_open_for_writing(inode)
+            && item.is_some_and(|item| item.before_edits.is_some() && !item.replaced.is_empty())
     }
 
     /// Note where the entry of an item ends now, unless something else has happened to it.

@@ -2345,6 +2345,28 @@ fn test_replaced_files_stay_until_the_archive_has_the_new_ones() -> io::Result<(
 }
 
 #[test]
+fn test_replaced_files_stay_until_the_new_ones_are_saved_as_a_whole() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = |name| mounted.mount_path.join(name);
+    write_synced(path("old.txt"), "synced")?;
+
+    let mut new = fs::File::create(path("new.txt"))?;
+    new.write_all(b"half")?;
+    new.sync_all()?;
+    new.write_all(b" and the rest")?;
+    fs::rename(path("new.txt"), path("old.txt"))?;
+    write_synced(path("other.txt"), "other")?;
+    let versions = saved_versions(&mounted.archive_path, "old.txt")?;
+    assert_eq!(versions.last().unwrap(), "synced");
+
+    // the archive could only have the new one's first half here, which this would hide
+    write_synced(path("new.txt"), "newer")?;
+    let versions = saved_versions(&mounted.archive_path, "old.txt")?;
+    assert_eq!(versions.last().unwrap(), "half and the rest");
+    Ok(())
+}
+
+#[test]
 fn test_gaps_are_not_filled_with_what_hides_replaced_files() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = |name| mounted.mount_path.join(name);
