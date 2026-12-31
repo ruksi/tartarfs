@@ -1,4 +1,5 @@
 use super::archive_writer::ArchiveWriter;
+use super::later::{Hurry, Later};
 use super::moves::{Moved, TakenPaths};
 use super::place;
 use super::postponed::Outdated;
@@ -23,7 +24,14 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
 /// How long new items can wait for others to be saved with, which is as long as ext4 waits.
-const SAVE_DELAY: Duration = Duration::from_secs(5);
+pub const SAVE_DELAY: Duration = Duration::from_secs(5);
+
+/// How long after programs synced something they could soon do it again.
+const HURRY_AFTER_SYNC: Duration = Duration::from_secs(10);
+
+/// How long to wait before saving more, so that a program that syncs one file after another comes
+/// first.
+const PAUSE_BEFORE_MORE: Duration = Duration::from_millis(5);
 
 /// How long nothing has to be saved until the archive has nothing after its end marker again.
 const IDLE_DELAY: Duration = Duration::from_millis(100);
@@ -51,6 +59,8 @@ pub enum Urgency {
 struct Round {
     waiting: Vec<(Option<Inode>, Reply)>,
     is_last: bool,
+    is_soon_after_sync: bool,
+    has_more: bool,           // that the next round can save
     size: u64,                // of what was written, in bytes
     disk_space: u64,          // that saving takes
     needed: HashSet<Inode>,   // even if they're open, as others would hide what they replace
@@ -73,6 +83,7 @@ impl Changes {
         requests: Receiver<Request>,
     ) -> io::Result<()> {
         let mut save_at = None;
+        let mut last_sync: Option<Instant> = None;
         loop {
             let mut round = wait_for_round(
                 &requests,
@@ -89,6 +100,11 @@ impl Changes {
                     archive.leave();
                 },
             );
+            if round.is_urgent() {
+                last_sync = Some(Instant::now());
+            }
+            round.is_soon_after_sync =
+                last_sync.is_some_and(|time| time.elapsed() < HURRY_AFTER_SYNC);
             let result = self.save(&mut archive, &mut round);
             archive.leave();
             let error = result.as_ref().err().map(error_number);
@@ -130,6 +146,7 @@ impl Changes {
             }
             let later = Instant::now() + SAVE_DELAY;
             save_at = match result {
+                Ok(()) if round.has_more => Some(Instant::now() + PAUSE_BEFORE_MORE),
                 Ok(()) => {
                     let open_file_due = open_file_due.map(|due| due.max(later));
                     let next = has_postponed.then_some(later).or(open_file_due);
@@ -649,7 +666,23 @@ impl Changes {
             state.forget_deleted();
         }
         state.requested = None;
-        let size = state.take_unsaved_size();
+        let mut size = state.take_unsaved_size();
+        let later = match round.includes_everything() {
+            true => Later::default(),
+            false => {
+                let synced = round
+                    .waiting
+                    .iter()
+                    .filter_map(|(inode, _)| *inode)
+                    .collect();
+                let settled = &round.left_out | &round.needed;
+                state.files_for_later(round.hurry(), &synced, &settled, size)
+            }
+        };
+        round.has_more = !later.files.is_empty();
+        let later_size = later.size.min(size);
+        state.written += later_size;
+        size -= later_size;
         let mut uncovered = mem::take(&mut state.uncovered);
         if !round.is_urgent() {
             uncovered.extend(state.take_postponed());
@@ -660,6 +693,7 @@ impl Changes {
         let now = Instant::now();
         let items = unsaved.into_iter().filter_map(|inode| {
             let is_ready = !round.left_out.contains(&inode)
+                && !later.files.contains(&inode)
                 && (!state.is_open_for_writing(inode)
                     || round.includes_open_file(inode)
                     || round.needed.contains(&inode)
@@ -822,7 +856,7 @@ impl State {
     }
 
     /// Whether the archive has an item at a path that others can take, and would then lose it.
-    fn can_be_hidden(&self, inode: Inode) -> bool {
+    pub fn can_be_hidden(&self, inode: Inode) -> bool {
         let item = self.items.get(&inode);
         self.moved.contains(&inode) && item.is_some_and(|item| item.entry.is_some())
     }
@@ -926,6 +960,14 @@ impl Round {
     /// Whether somebody waits for a file, and not for more space.
     fn is_urgent(&self) -> bool {
         !self.waiting.is_empty() && !self.includes_everything()
+    }
+
+    fn hurry(&self) -> Hurry {
+        match self.is_soon_after_sync {
+            _ if self.is_urgent() => Hurry::High,
+            true => Hurry::Medium,
+            false => Hurry::Low,
+        }
     }
 
     fn includes_open_file(&self, inode: Inode) -> bool {

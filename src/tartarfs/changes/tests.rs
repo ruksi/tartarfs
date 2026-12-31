@@ -131,6 +131,16 @@ fn sync_files(directory: &Path) -> io::Result<()> {
     fs::File::open(directory)?.sync_all()
 }
 
+/// Change the size of a file without opening it, unlike `File::set_len`, as that would put off saving
+/// it.
+fn truncate(path: &Path, size: i64) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    match unsafe { libc::truncate(path.as_ptr(), size) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 #[test]
 fn test_add_directories() -> io::Result<()> {
     let long_name = "long".repeat(50);
@@ -2300,10 +2310,7 @@ fn test_small_changes_wait_for_the_memory_that_whole_files_take() -> io::Result<
     let mounted = TestSetup::writable_with(&builder.into_inner()?, backlog)?;
 
     for name in &names {
-        let path = CString::new(mounted.mount_path.join(name).as_os_str().as_bytes())?;
-        // unlike `File::set_len`, this never has the file open, which would put off saving it
-        let result = unsafe { libc::truncate(path.as_ptr(), SIZE as i64 - 512) };
-        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        truncate(&mounted.mount_path.join(name), SIZE as i64 - 512)?;
     }
 
     // there's no room for all of them, so the archive has to have the first ones
@@ -2318,18 +2325,22 @@ fn test_small_changes_wait_for_the_memory_that_whole_files_take() -> io::Result<
 
 #[test]
 fn test_replaced_files_stay_until_the_archive_has_the_new_ones() -> io::Result<()> {
-    let mounted = TestSetup::writable(&padded_archive()?)?;
-    let path = |name| mounted.mount_path.join(name);
-    write_synced(path("first.txt"), "synced")?;
+    // one that's still open, and one that's too large to save it with another
+    for (size, is_open) in [(3, true), (2_000_000, false)] {
+        let mounted = TestSetup::writable(&padded_archive()?)?;
+        let path = |name| mounted.mount_path.join(name);
+        write_synced(path("first.txt"), "synced")?;
 
-    let mut new = fs::File::create(path("new.txt"))?;
-    new.write_all(b"new")?;
-    fs::rename(path("first.txt"), path("moved.txt"))?;
-    fs::rename(path("new.txt"), path("moved.txt"))?;
-    write_synced(path("first.txt"), "other")?;
+        let new = fs::File::create(path("new.txt"))?;
+        new.write_all_at(&vec![b'x'; size], 0)?;
+        let _open = Some(new).filter(|_| is_open);
+        fs::rename(path("first.txt"), path("moved.txt"))?;
+        fs::rename(path("new.txt"), path("moved.txt"))?;
+        write_synced(path("first.txt"), "other")?;
 
-    let versions = saved_versions(&mounted.archive_path, "moved.txt")?;
-    assert_eq!(versions, ["new"]);
+        let versions = saved_versions(&mounted.archive_path, "moved.txt")?;
+        assert_eq!(versions, ["x".repeat(size)]);
+    }
     Ok(())
 }
 
@@ -2358,6 +2369,50 @@ fn test_gaps_are_not_filled_with_what_hides_replaced_files() -> io::Result<()> {
     }
     // the gap would be filled first
     assert!(positions[Path::new("moved")] < positions[Path::new("first.txt")]);
+    Ok(())
+}
+
+#[test]
+fn test_syncing_a_file_leaves_large_ones_for_later() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let large = mounted.mount_path.join("original/note.txt");
+
+    // the last file of an archive could grow in place, and is never left for later
+    write_synced(mounted.mount_path.join("last.txt"), "last")?;
+    truncate(&large, 2_000_000)?;
+    write_synced(mounted.mount_path.join("small.txt"), "small")?;
+    fs::File::open(&large)?.sync_all()?;
+
+    let mut archive = Archive::new(fs::File::open(&mounted.archive_path)?);
+    let last_paths: Vec<_> = archive
+        .entries()?
+        .map(|entry| Ok(entry?.path()?.into_owned()))
+        .collect::<io::Result<_>>()?;
+    assert!(
+        last_paths.ends_with(&["small.txt".into(), "original/note.txt".into()]),
+        "{last_paths:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_syncing_a_directory_saves_everything_in_it() -> io::Result<()> {
+    for synced in ["original", "links", ""] {
+        let mounted = TestSetup::writable(&padded_archive()?)?;
+        let path = |name| mounted.mount_path.join(name);
+        fs::create_dir(path("links"))?;
+        write_synced(path("last.txt"), "last")?;
+
+        truncate(&path("original/note.txt"), 2_000_000)?;
+        fs::hard_link(path("original/note.txt"), path("links/link"))?;
+        fs::File::open(path(synced))?.sync_all()?;
+
+        let versions = saved_versions(&mounted.archive_path, "original/note.txt")?;
+        let newest = versions.last().map(String::len);
+        assert_eq!(newest, Some(2_000_000), "after syncing {synced:?}");
+        let links = saved_versions(&mounted.archive_path, "links/link")?;
+        assert_eq!(links.len(), 1, "after syncing {synced:?}");
+    }
     Ok(())
 }
 
