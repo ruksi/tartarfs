@@ -8,6 +8,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 
+#[path = "cli/kills.rs"]
+mod kills;
+
 const ARCHIVE: &str = "files.tar";
 const MOUNT: &str = "out";
 
