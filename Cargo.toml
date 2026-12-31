@@ -1,6 +1,7 @@
 [package]
 name = "tartarfs"
 version = "0.1.0"
+description = "Mount tar files as directories, and change the files in them"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"

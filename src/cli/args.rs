@@ -31,7 +31,7 @@ pub struct Args {
     pub skip_root: bool,
 
     /// Allow changing files, which saves them to the tar file
-    #[arg(long)]
+    #[arg(short, long)]
     pub write: bool,
 
     /// Let other users open the files too, like programs in Docker containers
