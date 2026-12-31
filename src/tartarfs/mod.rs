@@ -139,10 +139,12 @@ impl TartarFS {
         }
     }
 
-    pub(crate) fn mount_config(&self) -> Config {
+    /// Get how to mount it, with the name that programs like `df` show.
+    pub(crate) fn mount_config(&self, name: &str) -> Config {
         let mut config = Config::default();
         config.mount_options = vec![
-            MountOption::FSName("tartarfs".into()),
+            MountOption::FSName(name.into()),
+            MountOption::Subtype("tartarfs".into()),
             match self.changes {
                 Some(_) => MountOption::RW,
                 None => MountOption::RO,

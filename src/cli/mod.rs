@@ -84,7 +84,12 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
             save().map_err(|e| describe(e, action))
         };
         // this unmounts the ones before it if it fails
-        let session = start_session(filesystem, target, args.allow_other);
+        let session = start_session(
+            filesystem,
+            target,
+            &path::absolute(mount.path_to(place))?,
+            args.allow_other,
+        );
         let session = session.map_err(|e| cannot_mount(explain_refused(e), target))?;
         sessions.push((target, session, save));
     }
@@ -143,9 +148,10 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
 fn start_session(
     filesystem: TartarFS,
     target: &Path,
+    source: &Path,
     allow_other: bool,
 ) -> io::Result<Option<Session<TartarFS>>> {
-    let mut config = filesystem.mount_config();
+    let mut config = filesystem.mount_config(&source.to_string_lossy());
     if allow_other {
         config.acl = SessionACL::All;
     }

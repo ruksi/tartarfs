@@ -152,7 +152,7 @@ impl TestSetup {
         fs::create_dir_all(&mount_path)?;
 
         let save = Box::new(filesystem.saver());
-        let config = filesystem.mount_config();
+        let config = filesystem.mount_config("test.tar");
         let session = fuser::spawn_mount(filesystem, &mount_path, &config)?;
 
         Ok(Self {

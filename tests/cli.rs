@@ -390,6 +390,26 @@ fn test_folder_in_an_archive() -> io::Result<()> {
 }
 
 #[test]
+fn test_mounts_are_listed_with_their_archive() -> io::Result<()> {
+    let name = r"a, b\c.tar";
+    let archive = archive_with_file(b"hello")?;
+    let args = [name, MOUNT];
+    let cli = Cli::start_command(&args, &[MOUNT], &[(name, &archive)], |command| command)?;
+    assert!(cli.wait_for_mount()?);
+
+    let mut df = Command::new("df");
+    let listed = df
+        .arg("--output=source")
+        .arg(&cli.mount_paths[0])
+        .output()?;
+
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let path = cli.workspace.path().canonicalize()?.join(name);
+    assert_eq!(listed.lines().nth(1).map(Path::new), Some(&*path));
+    Ok(())
+}
+
+#[test]
 fn test_skipping_the_top_folder() -> io::Result<()> {
     let single = archive_with_files(&["alpha-1.0/a.txt", "alpha-1.0/sub/b.txt"], b"hello")?;
     let several = archive_with_files(&["beta-1.0/a.txt", "c.txt"], b"hello")?;
