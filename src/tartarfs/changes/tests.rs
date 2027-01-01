@@ -2611,6 +2611,32 @@ fn test_change_directories_while_listing() -> io::Result<()> {
 }
 
 #[test]
+fn test_listing_goes_on_after_another_one_starts() -> io::Result<()> {
+    let names: Vec<_> = (0..3_000)
+        .map(|n| OsString::from(format!("directory-{n:04}")))
+        .collect();
+    let mounted = TestSetup::writable(&[0; 1024])?;
+    for name in &names {
+        fs::create_dir(mounted.mount_path.join(name))?;
+    }
+    assert_eq!(mounted.list(""), names); // which the kernel remembers
+
+    let mut listing = fs::read_dir(&mounted.mount_path)?;
+    let first = listing.next();
+    fs::create_dir(mounted.mount_path.join("new"))?;
+    let mut another = fs::read_dir(&mounted.mount_path)?;
+    another.next(); // the kernel forgets the older names, and has only some of the newer ones
+
+    let listed = first.into_iter().chain(listing);
+    let listed = listed.map(|entry| Ok(entry?.file_name()));
+    let mut listed = listed.collect::<io::Result<Vec<_>>>()?;
+    listed.retain(|name| name != "new");
+    listed.sort();
+    assert_eq!(listed, names);
+    Ok(())
+}
+
+#[test]
 fn test_archives_with_labels() -> io::Result<()> {
     let source_dir = TempDir::new()?;
     let tar = |args: &[&str]| {

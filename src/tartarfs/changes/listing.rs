@@ -9,7 +9,10 @@ impl Changes {
     pub fn open_directory(&self) -> u64 {
         let mut state = self.state_mut();
         state.last_listing += 1;
-        state.last_listing
+        let (listing, last_position) = (state.last_listing, state.last_position);
+        // the kernel can have the start from an earlier listing, and only ask for the rest
+        state.listings.insert(listing, last_position);
+        listing
     }
 
     pub fn close_directory(&self, listing: u64) {
