@@ -282,6 +282,8 @@ impl Index {
             if is_link {
                 self.detached.insert(inode);
             }
+            // tartarfs has no links to its placeholders, so this file only looks like one
+            self.placeholders.remove(&inode);
             self.take_leftover(parent, name);
             self.add_link(parent, name, inode, location);
             return Ok(());

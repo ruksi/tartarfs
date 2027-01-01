@@ -1862,6 +1862,42 @@ fn test_erasing_that_was_interrupted() -> io::Result<()> {
 }
 
 #[test]
+fn test_keep_linked_files_that_look_like_older_versions() -> io::Result<()> {
+    let linked_to_itself = [("key", "first"), ("key", "")];
+    let linked_by_a_replaced_name = [("key", "first"), ("link", ""), ("link", "2"), ("key", "3")];
+    for (files, expected) in [
+        (&linked_to_itself[..], &[("key", "first")][..]),
+        (&linked_by_a_replaced_name, &[("key", "3"), ("link", "2")]),
+    ] {
+        let mut builder = Builder::new(Vec::new());
+        for (path, content) in files {
+            let mut header = Header::new_ustar();
+            header.set_mode(0o600);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(0);
+            header.set_size(content.len() as u64);
+            if content.is_empty() {
+                header.set_entry_type(EntryType::Link);
+                builder.append_link(&mut header, path, "key")?;
+            } else {
+                builder.append_data(&mut header, path, content.as_bytes())?;
+            }
+        }
+        let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+        let mounted = mounted.remount()?;
+
+        let extracted = mounted.extract()?;
+        for (path, content) in expected {
+            mounted.assert_is_file(path, Some(0o600), Some(content));
+            assert_eq!(fs::read_to_string(extracted.path().join(path))?, *content);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_deleted_files_free_their_space() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = |name: &str| mounted.mount_path.join(name);
