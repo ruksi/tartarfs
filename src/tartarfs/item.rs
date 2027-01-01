@@ -33,6 +33,9 @@ pub struct Piece {
 
 const SETGID: u16 = libc::S_ISGID as u16;
 
+/// The type that GNU tar gives directories in incremental backups, with a list of what's in them.
+const LISTED_DIRECTORY: u8 = b'D';
+
 #[derive(Clone)]
 pub struct ArchiveItem {
     pub content: Content,
@@ -95,7 +98,7 @@ impl ArchiveItem {
             .and_then(|time| time_of_record(time.value_bytes()));
         let header = entry.header();
         let content = match header.entry_type() {
-            EntryType::Directory => Content::Directory(Children::new()),
+            _ if is_directory(entry) => Content::Directory(Children::new()),
             EntryType::Symlink => Content::Symlink {
                 target: link_target(entry)?.into_os_string(),
             },
@@ -251,6 +254,16 @@ fn permissions(mode: u32) -> u16 {
 /// Get the closest time that an archive can have.
 fn since_epoch(time: SystemTime) -> SystemTime {
     time.max(SystemTime::UNIX_EPOCH)
+}
+
+/// Whether programs extract an entry as a directory. In the oldest archives, only the slash at the
+/// end of its path tells.
+fn is_directory(entry: &Entry<impl Read>) -> bool {
+    match entry.header().entry_type() {
+        EntryType::Directory => true,
+        EntryType::Regular => entry.path_bytes().ends_with(b"/"),
+        entry_type => entry_type.as_byte() == LISTED_DIRECTORY,
+    }
 }
 
 pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {

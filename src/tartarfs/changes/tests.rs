@@ -1077,6 +1077,36 @@ fn test_add_to_original_directories() -> io::Result<()> {
 }
 
 #[test]
+fn test_add_to_directories_that_have_another_type() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let private = source_dir.path().join("private");
+    fs::create_dir(&private)?;
+    fs::set_permissions(&private, PermissionsExt::from_mode(0o700))?;
+    let incremental = TestSetup::from_gnu_tar(source_dir.path(), &["--incremental", "private"])?;
+    // the oldest archives have only the slash to tell directories from files
+    let mut header = Header::new_old();
+    header.set_path("private/")?;
+    header.set_mode(0o700);
+    header.set_size(0);
+    header.set_cksum();
+    let mut oldest = Builder::new(Vec::new());
+    oldest.append(&header, io::empty())?;
+
+    for archive in [fs::read(&incremental.archive_path)?, oldest.into_inner()?] {
+        let mounted = TestSetup::writable(&archive)?;
+        fs::write(mounted.mount_path.join("private/note.txt"), "added")?;
+
+        let mounted = mounted.remount()?;
+        mounted.assert_is_dir("private", Some(0o700));
+        mounted.assert_is_file("private/note.txt", None, Some("added"));
+        let extracted = mounted.extract()?;
+        let private = fs::metadata(extracted.path().join("private"))?;
+        assert_eq!(private.mode() & 0o777, 0o700);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_resize() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = mounted.mount_path.join("numbers.bin");
