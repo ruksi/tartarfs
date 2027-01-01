@@ -102,6 +102,7 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - Files and folders with names of over 1024 bytes stay in the tar file, but you can't see them in the directory. You get
   a warning when you mount it, and can't delete a folder that has one.
 - You can add pipes but not sockets, which tar files can't have. Adding devices needs root, as in any other directory.
+- Permissions of pipes have no effect, as Linux opens them itself without asking the program behind the mount.
 - Devices can't be opened in the directory, not even by root. They work once you extract them from the tar file.
 
 ## Network Drives
