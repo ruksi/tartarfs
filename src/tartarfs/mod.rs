@@ -237,7 +237,7 @@ impl Filesystem for TartarFS {
 
     #[rustfmt::skip]
     fn rename(&self, req: &Request, parent: INodeNo, name: &OsStr, new_parent: INodeNo, new_name: &OsStr, flags: RenameFlags, _owner: Option<Owner>, reply: ReplyEmpty) {
-        self.rename_impl(req, self.inode(parent), name, self.inode(new_parent), new_name, flags, reply);
+        self.rename_impl(req, (self.inode(parent), name), (self.inode(new_parent), new_name), flags, reply);
     }
 
     #[rustfmt::skip]
@@ -278,8 +278,8 @@ impl Filesystem for TartarFS {
     }
 
     #[rustfmt::skip]
-    fn read(&self, req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, size: u32, flags: OpenFlags, lock: Option<LockOwner>, reply: ReplyData) {
-        self.read_impl(req, self.inode(ino), fh, offset, size, flags, lock, reply);
+    fn read(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, size: u32, _flags: OpenFlags, _lock: Option<LockOwner>, reply: ReplyData) {
+        self.read_impl(self.inode(ino), offset, size, reply);
     }
 
     #[rustfmt::skip]

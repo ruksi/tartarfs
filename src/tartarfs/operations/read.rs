@@ -2,21 +2,11 @@ use crate::inode::Inode;
 use crate::tartarfs::disk::{self, ReadAt};
 use crate::tartarfs::source::Source;
 use crate::TartarFS;
-use fuser::{Errno, FileHandle, LockOwner, OpenFlags, ReplyData, Request};
+use fuser::{Errno, ReplyData};
 use std::ops::Range;
 
 impl TartarFS {
-    pub fn read_impl(
-        &self,
-        _req: &Request,
-        inode: Inode,
-        _fh: FileHandle,
-        offset: u64,
-        size: u32,
-        _flags: OpenFlags,
-        _lock: Option<LockOwner>,
-        reply: ReplyData,
-    ) {
+    pub fn read_impl(&self, inode: Inode, offset: u64, size: u32, reply: ReplyData) {
         let range = offset..offset + u64::from(size);
         let send = |data: Result<Vec<u8>, Errno>| match data {
             Ok(data) => reply.data(&data),

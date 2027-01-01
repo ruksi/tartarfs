@@ -16,6 +16,8 @@ mod kills;
 const ARCHIVE: &str = "files.tar";
 const MOUNT: &str = "out";
 
+type Stop = fn(&Cli) -> io::Result<()>;
+
 /// The program running in a workspace of its own, using relative paths.
 struct Cli {
     child: Child,
@@ -327,7 +329,7 @@ fn test_other_users_are_only_let_in_if_asked() -> io::Result<()> {
 
 #[test]
 fn test_saves_additions_before_exiting() -> io::Result<()> {
-    let stops: [(&str, fn(&Cli) -> io::Result<()>); 2] = [
+    let stops: [(&str, Stop); 2] = [
         ("interrupted", |cli| cli.signal(libc::SIGINT)),
         ("unmounted", |cli| cli.unmount(&cli.mount_paths[0])),
     ];
@@ -364,7 +366,7 @@ fn test_several_archives() -> io::Result<()> {
     let archives = [("alpha.tar", &archive[..]), ("beta.tar", &archive)];
     let args = ["--write", "--into", "data", "alpha.tar", "beta.tar=../b"];
     let mounts = ["data/alpha", "b"];
-    let stops: [(&str, fn(&Cli) -> io::Result<()>); 2] = [
+    let stops: [(&str, Stop); 2] = [
         ("interrupted", |cli| cli.signal(libc::SIGINT)),
         ("unmounted", |cli| cli.unmount(&cli.mount_paths[0])),
     ];
@@ -1183,7 +1185,7 @@ fn test_keeps_large_edits_on_this_computer_if_the_archive_is_on_a_network_drive(
         ("local_is_full", "quota"),
     ] {
         let mut cli = disk.mount(0, |command| command.env("IS_SMB", ""))?;
-        let parts = [b'x', b'y'].map(|byte| vec![byte; 2 * 1024 * 1024]);
+        let parts = b"xy".map(|byte| vec![byte; 2 * 1024 * 1024]);
         let mut large = File::options()
             .write(true)
             .open(cli.mount_paths[0].join("other.txt"))?;

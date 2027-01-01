@@ -42,6 +42,8 @@ const END_MARKER: [u8; 2 * BLOCK_SIZE] = [0; 2 * BLOCK_SIZE];
 /// better off as versions of a file, which don't change with it.
 const MOST_CHANGED_TOGETHER: usize = 16;
 
+type PositionedBlock<'a> = (u64, &'a [u8]);
+
 /// Writes to an archive so that it stays valid even if the computer stops halfway.
 pub struct ArchiveWriter {
     archive_file: ArchiveFile,
@@ -498,7 +500,7 @@ impl ArchiveWriter {
         &self,
         entry: &Location,
         header: &'a [u8],
-    ) -> io::Result<Option<Vec<(u64, &'a [u8])>>> {
+    ) -> io::Result<Option<Vec<PositionedBlock<'a>>>> {
         match entry.content - entry.start == header.len() as u64 {
             true => self.changed_blocks_from(entry.start, header).map(Some),
             false => Ok(None),
@@ -509,7 +511,7 @@ impl ArchiveWriter {
         &self,
         start: u64,
         blocks: &'a [u8],
-    ) -> io::Result<Vec<(u64, &'a [u8])>> {
+    ) -> io::Result<Vec<PositionedBlock<'a>>> {
         let mut old_blocks = vec![0; blocks.len()];
         disk::read_archive(self.archive_file.as_file(), &mut old_blocks, start)?;
         let blocks = old_blocks.chunks(BLOCK_SIZE).zip(blocks.chunks(BLOCK_SIZE));

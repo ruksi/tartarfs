@@ -2748,7 +2748,7 @@ fn test_replaced_files_stay_until_the_archive_has_the_new_ones() -> io::Result<(
 
         let new = fs::File::create(path("new.txt"))?;
         new.write_all_at(&vec![b'x'; size], 0)?;
-        let _open = Some(new).filter(|_| is_open);
+        let _open = is_open.then_some(new);
         fs::rename(path("first.txt"), path("moved.txt"))?;
         fs::rename(path("new.txt"), path("moved.txt"))?;
         write_synced(path("first.txt"), "other")?;

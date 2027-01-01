@@ -8,10 +8,8 @@ impl TartarFS {
     pub fn rename_impl(
         &self,
         req: &Request,
-        parent: Inode,
-        name: &OsStr,
-        new_parent: Inode,
-        new_name: &OsStr,
+        (parent, name): (Inode, &OsStr),
+        (new_parent, new_name): (Inode, &OsStr),
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
