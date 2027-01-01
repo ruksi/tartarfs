@@ -1,0 +1,3 @@
+# time for others to notice a bad release before we take it
+[registry]
+global-min-publish-age = "3 days"
