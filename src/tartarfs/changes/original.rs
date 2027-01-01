@@ -1,5 +1,6 @@
 use super::state::{Item, Name, State};
 use crate::inode::Inode;
+use crate::tartarfs::global_records::GlobalRecords;
 use crate::tartarfs::index::{Index, Location, ROOT};
 use crate::tartarfs::item::{ArchiveItem, Children};
 use std::collections::{HashMap, HashSet};
@@ -89,6 +90,10 @@ impl Original {
     /// if only one of them has it.
     pub fn path_start(&self, path: &Path) -> Arc<[u8]> {
         self.index.path_start(path)
+    }
+
+    pub fn global_records(&self) -> Arc<GlobalRecords> {
+        Arc::clone(self.index.global_records())
     }
 
     pub fn delete(&mut self, inode: Inode) {

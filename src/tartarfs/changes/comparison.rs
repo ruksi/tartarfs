@@ -32,7 +32,9 @@ impl State {
             return Ok(false);
         };
         let mut found = found?;
-        let mtime = mtime_of(&mut found)?;
+        let global_records = self.original.global_records();
+        let global = global_records.attributes_for(&mut found, entry.start)?;
+        let mtime = global.mtime().or(mtime_of(&mut found)?);
         let header = found.header();
         let content = entry.start + found.raw_file_position();
         let end = content + found.size().next_multiple_of(BLOCK_SIZE as u64);

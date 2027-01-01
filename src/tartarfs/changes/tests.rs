@@ -3,7 +3,7 @@ use super::entry::{encode_comment, MAX_COMMENT_SIZE};
 use crate::tartarfs::index::ERASED_LABEL;
 use crate::test_utils::{write_sparse_file, TestSetup};
 use crate::{Backlog, TartarFS};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -967,6 +967,93 @@ fn test_change_files_with_extended_attributes() -> io::Result<()> {
 }
 
 #[test]
+fn test_attributes_for_the_whole_archive() -> io::Result<()> {
+    let time = SystemTime::UNIX_EPOCH + Duration::new(1_500_000_000, 250_000_000);
+    let mut builder = Builder::new(Vec::new());
+    let mut append = |entry_type, name: &str, content: &[u8]| {
+        let mut header = Header::new_ustar();
+        header.set_entry_type(entry_type);
+        header.set_mode(0o644);
+        header.set_uid(1);
+        header.set_gid(1);
+        header.set_mtime(1);
+        header.set_size(content.len() as u64);
+        builder.append_data(&mut header, name, content)
+    };
+    let global = b"12 uid=1234\n9 gid=77\n14 uname=root\n22 mtime=1000000000.5\n";
+    append(EntryType::XGlobalHeader, "global", global)?;
+    append(EntryType::Regular, "deleted", &[b'x'; 10_000])?;
+    append(EntryType::Regular, "changed", b"hello")?;
+    append(EntryType::Regular, "moved", b"hello")?;
+    append(EntryType::Regular, "same", b"hello")?;
+    let global = b"12 uid=4321\n9 gid=77\n22 mtime=1000000000.5\n";
+    append(EntryType::XGlobalHeader, "global", global)?;
+    append(EntryType::Regular, "last", b"hello")?;
+    let list = |mounted: &TestSetup, option| -> io::Result<BTreeMap<String, String>> {
+        let archive = &mounted.archive_path;
+        let options = [
+            "--list",
+            "--verbose",
+            "--full-time",
+            "--utc",
+            option,
+            "--file",
+        ];
+        let output = Command::new("tar").args(options).arg(archive).output()?;
+        let listed = String::from_utf8_lossy(&output.stdout);
+        let lines = listed.lines().filter_map(|line| line.rsplit_once(' '));
+        let columns = lines.map(|(line, name)| (name, line.split_whitespace().collect::<Vec<_>>()));
+        Ok(columns
+            .map(|(name, columns)| (name.to_owned(), columns.join(" ")))
+            .collect())
+    };
+    let attributes = |mounted: &TestSetup, name: &str| -> io::Result<_> {
+        let metadata = fs::metadata(mounted.mount_path.join(name))?;
+        let owner = (metadata.uid(), metadata.gid());
+        Ok((owner, metadata.mtime(), metadata.mtime_nsec()))
+    };
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    let expected = ((1234, 77), 1_000_000_000, 500_000_000);
+    assert_eq!(attributes(&mounted, "changed")?, expected);
+
+    fs::remove_file(path("deleted"))?;
+    fs::set_permissions(path("changed"), fs::Permissions::from_mode(0o600))?;
+    fs::rename(path("moved"), path("moved.txt"))?;
+    fs::write(path("new"), "new")?;
+    fs::set_permissions(path("new"), fs::Permissions::from_mode(0o640))?;
+    fs::File::open(path("new"))?.set_modified(time)?;
+    let new = fs::metadata(path("new"))?;
+    let new_owner = format!("{}/{}", new.uid(), new.gid());
+    let mounted = mounted.remount()?;
+
+    let old = |mode, uid| format!("{mode} {uid}/77 5 2001-09-09 01:46:40.5");
+    let expected = [
+        ("changed", old("-rw-------", 1234)),
+        ("last", old("-rw-r--r--", 4321)),
+        ("moved.txt", old("-rw-r--r--", 1234)),
+        (
+            "new",
+            format!("-rw-r----- {new_owner} 3 2017-07-14 02:40:00.25"),
+        ),
+        ("same", old("-rw-r--r--", 1234)),
+    ];
+    let expected = expected.map(|(name, line)| (name.to_owned(), line)).into();
+    assert_eq!(list(&mounted, "--numeric-owner")?, expected);
+    let with_names = list(&mounted, "--no-acls")?;
+    for (name, owner) in [("changed", "root/77"), ("new", &new_owner)] {
+        let line = &with_names[name];
+        assert!(line.contains(&format!(" {owner} ")), "{name}: {line}");
+    }
+    for (name, uid) in [("changed", 1234), ("last", 4321), ("same", 1234)] {
+        let expected = ((uid, 77), 1_000_000_000, 500_000_000);
+        assert_eq!(attributes(&mounted, name)?, expected, "{name}");
+    }
+    mounted.extract()?;
+    Ok(())
+}
+
+#[test]
 fn test_directories_that_are_filled_later() -> io::Result<()> {
     let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     let mounted = TestSetup::writable(&padded_archive()?)?;
@@ -1858,7 +1945,7 @@ fn test_split_a_long_gap_between_a_file_and_its_link() -> io::Result<()> {
     header.set_mode(0o644);
     header.set_size(3);
     builder.append_data(&mut header, "file", &b"old"[..])?;
-    let comment = encode_comment(MAX_COMMENT_SIZE)?;
+    let comment = encode_comment(MAX_COMMENT_SIZE, b"")?;
     for _ in 0..130 {
         let archive = builder.get_mut();
         let end = archive.len() + MAX_COMMENT_SIZE as usize;
@@ -2937,6 +3024,7 @@ fn test_unfinished_entries_are_removed() -> io::Result<()> {
         Arc::new(archive_file),
         1536,
         iter::empty(),
+        Arc::default(),
         iter::empty(),
         false,
     )?;

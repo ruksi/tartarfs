@@ -1,6 +1,7 @@
 use super::blanks::{is_inside, Blanks, Ranges};
 use super::entry::{encode_other_version, is_placeholder, repeat_directory, BLOCK_SIZE};
 use crate::tartarfs::disk;
+use crate::tartarfs::global_records::GlobalRecords;
 use crate::tartarfs::index::{path_inside_archive, Location, VOLUME_LABEL};
 use crate::tartarfs::item::link_target;
 use crate::tartarfs::pax_sparse::path_of;
@@ -37,6 +38,7 @@ pub struct Search<'a> {
     pub archive_file: &'a File,
     pub blanks: &'a Blanks,
     pub changing: &'a Ranges, // where entries are that won't stay
+    pub global_records: &'a GlobalRecords,
 }
 
 impl Skipped {
@@ -72,11 +74,13 @@ impl Search<'_> {
             }
             let entry_type = entry.header().entry_type();
             let is_link = entry_type.is_hard_link();
-            if !is_inside(self.changing, header_of_later)
+            let is_directory = entry_type.is_dir();
+            if (!is_directory || self.can_repeat(position))
+                && !is_inside(self.changing, header_of_later)
                 && skipped
                     .iter()
-                    .all(|other| other.is_same_after(&path, entry_type.is_dir()))
-                && let Some(header) = encode_other_version(entry, content_size)
+                    .all(|other| other.is_same_after(&path, is_directory))
+                && let Some(header) = encode_other_version(entry, content_size, self.global_records)
             {
                 let separator = Separator {
                     header,
@@ -95,7 +99,7 @@ impl Search<'_> {
             };
             skipped.push(Skipped {
                 path,
-                is_directory: entry_type.is_dir(),
+                is_directory,
                 target,
             });
             Ok(ControlFlow::Continue(()))
@@ -110,9 +114,12 @@ impl Search<'_> {
         position: u64,
         entry_of: impl Fn(&Path) -> Option<Location>,
     ) -> io::Result<Option<Separator>> {
+        if !self.can_repeat(position) {
+            return Ok(None);
+        }
         let found = self.find_entry(position, |entry, header_of_later| {
             if entry.header().entry_type().is_dir()
-                && let Some(header) = encode_other_version(entry, 0)
+                && let Some(header) = encode_other_version(entry, 0, self.global_records)
             {
                 return Ok(ControlFlow::Break(Some(Separator {
                     header,
@@ -127,15 +134,24 @@ impl Search<'_> {
         Ok(found.flatten())
     }
 
+    /// Whether the header of a directory says the same anywhere after a position, as there are no more
+    /// records for the whole archive.
+    fn can_repeat(&self, position: u64) -> bool {
+        self.global_records.last_start() < Some(position)
+    }
+
     /// Repeat the first of some directories that has a path which isn't too long.
     pub fn repeated_directory(
         &self,
         directories: impl IntoIterator<Item = Location>,
     ) -> io::Result<Option<Separator>> {
-        for directory in directories {
-            if let Some(header) =
-                unless_unreadable(repeat_directory(&directory, self.archive_file))?
-            {
+        let directories = directories.into_iter();
+        for directory in directories.filter(|entry| self.can_repeat(entry.start)) {
+            if let Some(header) = unless_unreadable(repeat_directory(
+                &directory,
+                self.archive_file,
+                self.global_records,
+            ))? {
                 return Ok(Some(Separator {
                     header,
                     header_of_later: directory.content - BLOCK_SIZE as u64,

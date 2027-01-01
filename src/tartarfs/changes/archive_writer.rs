@@ -6,12 +6,14 @@ use super::blanks::{
 use super::claim::{is_claimed, Claim};
 use super::entry::{
     can_come_twice, encode_comment, encode_label, update_other_version, BLOCK_SIZE,
+    MAX_RECORDS_SIZE,
 };
 use super::entry_writer::EntryWriter;
 use super::gaps::Gaps;
 use super::postponed::{is_postponed, mark_postponed};
 use super::separators::{Search, Separator};
 use crate::tartarfs::disk;
+use crate::tartarfs::global_records::GlobalRecords;
 use crate::tartarfs::index::{Location, ERASED_LABEL};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -47,6 +49,7 @@ pub struct ArchiveWriter {
     outdated: Ranges,       // entries that nothing needs, but that are still there
     outdated_links: Ranges, // that nothing hides yet
     comments: Ranges,       // that others have written
+    global_records: Arc<GlobalRecords>, // in some of those
     blanks: Blanks,
     emptied: Ranges,          // in the blanks, that still take space on the disk
     grown: HashMap<u64, u64>, // where entries end now by where they start
@@ -63,10 +66,17 @@ impl ArchiveWriter {
         archive_file: Arc<File>,
         end: u64,
         comments: impl Iterator<Item = Range<u64>>,
+        global_records: Arc<GlobalRecords>,
         separators: impl Iterator<Item = (u64, u64)>,
         has_half_erased: bool,
     ) -> io::Result<Self> {
         let has_unfinished_entries = has_unfinished_entries(&archive_file, end)?;
+        if global_records.longest_content() > MAX_RECORDS_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "it has too many pax records for the whole archive, which changes could lose",
+            ));
+        }
         let mut blanks = Blanks::default();
         for (start, header) in separators {
             let is_temporary = false;
@@ -80,7 +90,11 @@ impl ArchiveWriter {
         }
         let mut others = Ranges::new();
         for comment in comments {
-            if is_blank(&archive_file, &comment)? {
+            if is_blank(
+                &archive_file,
+                &comment,
+                &global_records.content_before(comment.start),
+            )? {
                 blanks.add_comment(comment);
             } else {
                 others.insert(comment.start, comment.end);
@@ -96,6 +110,7 @@ impl ArchiveWriter {
             outdated,
             outdated_links: Ranges::new(),
             comments: others,
+            global_records,
             blanks,
             emptied: Ranges::new(),
             grown: HashMap::new(),
@@ -213,11 +228,21 @@ impl ArchiveWriter {
 
     pub fn gaps_in_order(&self) -> Vec<Range<u64>> {
         let gaps = self.blanks.gaps().into_iter();
+        let gaps = gaps.filter(|(start, _)| self.is_movable(*start));
         gaps.map(|(start, end)| start..end).collect()
+    }
+
+    /// Whether an entry is the same anywhere after the position where it starts, as there are no
+    /// more records for the whole archive.
+    pub fn is_movable(&self, start: u64) -> bool {
+        self.global_records.last_start() < Some(start)
     }
 
     /// The size of the largest gap that an entry can fill on a full disk.
     pub fn largest_gap_on_disk(&self) -> u64 {
+        if self.global_records.last_start().is_some() {
+            return 0; // as entries also need room for records
+        }
         let gaps = self.gaps_in_order().into_iter();
         let on_disk =
             gaps.filter(|gap| !self.archive_file.can_have_holes() || !has_whole_page(gap));
@@ -707,6 +732,7 @@ impl ArchiveWriter {
             archive_file: self.archive_file.as_file(),
             blanks: &self.blanks,
             changing,
+            global_records: &self.global_records,
         }
     }
 
@@ -752,7 +778,10 @@ impl ArchiveWriter {
         let separators = self.find_separators(&blocks, |archive, gap_end| {
             let search = archive.search(&nothing);
             let closest = search.repeated_directory_of_next(gap_end, &directory_entry)?;
-            match closest.or_else(|| any_directory.clone()) {
+            let other = any_directory
+                .as_ref()
+                .filter(|_| archive.is_movable(gap_end));
+            match closest.or_else(|| other.cloned()) {
                 Some(separator) => Ok(Some(separator)),
                 None => search.older_version(gap_end, 0),
             }
@@ -793,7 +822,7 @@ impl ArchiveWriter {
             if old_header != new_header {
                 let header = match &separator {
                     Some(separator) => &separator.header,
-                    None => &encode_comment(BLOCK_SIZE as u64)?,
+                    None => &encode_comment(BLOCK_SIZE as u64, b"")?,
                 };
                 unless_failed_at_position(self.archive_file.replace(header, start))?;
                 is_written = true;
@@ -849,11 +878,12 @@ impl ArchiveWriter {
             true => None,
             false => self.search(&self.outdated).older_version(end, 0)?,
         };
+        let records = self.global_records.content_before(end);
         let mut first_block = Vec::new();
         for part in parts {
             let mut blocks = match &separator {
                 Some(separator) if !has_room_for_comment(&part) => separator.header.clone(),
-                _ => encode_comment(part.end - part.start)?,
+                _ => encode_comment(part.end - part.start, &records)?,
             };
             if has_room_for_comment(&part) {
                 self.archive_file.write(b"\n", part.end - 1)?;
@@ -958,10 +988,10 @@ fn header_from(block: &[u8]) -> Header {
     header
 }
 
-/// Whether a comment is one that an erased entry has become.
-fn is_blank(archive_file: &File, comment: &Range<u64>) -> io::Result<bool> {
+/// Whether a comment is one that an erased entry has become, given the records that it has to have.
+pub fn is_blank(archive_file: &File, comment: &Range<u64>, records: &[u8]) -> io::Result<bool> {
     let size = comment.end - comment.start;
-    let mut expected = encode_comment(size)?;
+    let mut expected = encode_comment(size, records)?;
     if size > expected.len() as u64 {
         expected.push(0);
     }

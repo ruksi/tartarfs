@@ -6,6 +6,7 @@ use super::moves::TakenPaths;
 use super::state::{State, Version};
 use crate::inode::Inode;
 use crate::tartarfs::disk;
+use crate::tartarfs::global_records::GlobalRecords;
 use crate::tartarfs::index::Location;
 use crate::tartarfs::item::Content;
 use crate::tartarfs::source::{Staged, MEMORY_LIMIT};
@@ -23,7 +24,8 @@ pub struct Unsaved {
     pub version: Version,
     pub names_version: u64,
     pub path: PathBuf,
-    path_start: Arc<[u8]>,       // in the archive, like the ones of the links
+    path_start: Arc<[u8]>, // in the archive, like the ones of the links
+    global_records: Arc<GlobalRecords>,
     pub entry: Option<Location>, // the version that the archive has
     hidden: Vec<Location>,
     hidden_above: u64, // where the last older version of a directory that it's in ends
@@ -85,6 +87,7 @@ impl State {
             version: item.current_version(),
             names_version: item.names_version,
             path_start: self.original.path_start(&path),
+            global_records: self.original.global_records(),
             path,
             entry: item.entry.clone(),
             hidden: item.hidden.clone(),
@@ -147,7 +150,7 @@ impl Unsaved {
         let mut is_changed = false;
         let links = self.links.iter().filter_map(|link| link.entry.as_ref());
         for entry in links.chain([entry]) {
-            let old_header = OldHeader::read(entry, archive_file)?;
+            let old_header = OldHeader::read(entry, archive_file, &self.global_records)?;
             let item = &self.version.attributes;
             if let Some(records) = old_header.records_without_old_mtime(item) {
                 is_changed |= archive.replace_records(entry, &records)?;
@@ -464,13 +467,15 @@ impl Unsaved {
             item,
             old_header,
             old.as_ref(),
+            &self.global_records,
         ))
     }
 
     fn encode_header(&self, old_header: Option<&OldHeader>) -> io::Result<Vec<u8>> {
         let path = archived(&self.path_start, &self.path);
         let is_content_new = self.staged.is_some();
-        encode_header(path, &self.version.attributes, old_header, is_content_new)
+        let item = &self.version.attributes;
+        encode_header(path, item, old_header, is_content_new, &self.global_records)
     }
 
     fn old_header(&self, archive_file: &File) -> io::Result<Option<OldHeader>> {
@@ -486,7 +491,8 @@ impl Unsaved {
             true => OldHeader::read_for_new_entry,
             false => OldHeader::read,
         };
-        match entry.map(|entry| read(entry, archive_file)).transpose() {
+        let read = |entry| read(entry, archive_file, &self.global_records);
+        match entry.map(read).transpose() {
             // new ones only lose what tartarfs doesn't show, like ACLs
             Err(e) if self.needs_new_entry && disk::failed_position(&e).is_some() => Ok(None),
             header => header,

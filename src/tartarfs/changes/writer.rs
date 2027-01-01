@@ -353,8 +353,14 @@ impl Changes {
         source.rewind()?;
         io::copy(&mut source.take(end), &mut file)?;
         let (no_comments, no_separators) = (iter::empty(), iter::empty());
-        let mut archive =
-            ArchiveWriter::new(Arc::new(file), end, no_comments, no_separators, false)?;
+        let mut archive = ArchiveWriter::new(
+            Arc::new(file),
+            end,
+            no_comments,
+            Arc::default(),
+            no_separators,
+            false,
+        )?;
         archive.append(|writer| {
             for item in items {
                 item.write_to(writer, &self.archive_file)?;

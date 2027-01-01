@@ -112,6 +112,16 @@ fn join(seconds: i64, nanoseconds: u32) -> Option<SystemTime> {
     whole?.checked_add(Duration::from_nanos(nanoseconds.into()))
 }
 
+/// Write a time the way that pax records have it.
+pub fn record_of_time(time: SystemTime) -> String {
+    let (sign, distance) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => ("", after),
+        Err(error) => ("-", error.duration()),
+    };
+    let (seconds, nanoseconds) = (distance.as_secs(), distance.subsec_nanos());
+    format!("{sign}{seconds}.{nanoseconds:09}")
+}
+
 /// Read the time from a pax record like `1700000000.123456789`, or `-0.5` for one before 1970.
 pub fn time_of_record(time: &[u8]) -> Option<SystemTime> {
     let time = std::str::from_utf8(time).ok()?;

@@ -30,6 +30,7 @@ use super::index::Index;
 use super::item::{ArchiveItem, Content};
 use super::staging::StagingArea;
 use crate::inode::Inode;
+pub use archive_writer::is_blank;
 use archive_writer::ArchiveWriter;
 pub use attributes::NewAttributes;
 pub use backlog::Backlog;
@@ -40,6 +41,7 @@ use fuser::{Errno, FileAttr};
 use original::Original;
 pub use place::Place;
 pub use postponed::is_postponed;
+pub use records::Records;
 use state::{Item, State};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -89,6 +91,7 @@ impl Changes {
             Arc::clone(&archive_file),
             index.end(),
             comments,
+            Arc::clone(index.global_records()),
             separators,
             has_half_erased,
         )?;

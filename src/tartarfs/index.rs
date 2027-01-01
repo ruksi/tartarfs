@@ -1,4 +1,5 @@
 use super::changes::{encode_other_version, is_placeholder, is_postponed, repeat_directory};
+use super::global_records::GlobalRecords;
 use super::item::{link_target, sparse_pieces, ArchiveItem, Children, Content};
 use super::pax_sparse::{path_of, PaxSparseFile};
 use super::skipping_reader::SkippingReader;
@@ -84,6 +85,7 @@ pub struct Index {
     leftovers: Vec<Location>,
     unfit: HashMap<u64, (Inode, OsString)>, // names of entries to replace, by where they start
     comments: Vec<Range<u64>>,              // entries that are about the whole archive
+    global_records: Arc<GlobalRecords>,
     half_erased: Vec<Location>,
     placeholders: HashMap<Inode, Location>, // that have an inode as nothing has replaced them yet
     postponed: HashSet<Inode>,              // whose entries tartarfs was going to erase
@@ -108,6 +110,7 @@ impl Index {
             leftovers: Vec::new(),
             unfit: HashMap::new(),
             comments: Vec::new(),
+            global_records: Arc::default(),
             half_erased: Vec::new(),
             placeholders: HashMap::new(),
             postponed: HashSet::new(),
@@ -133,6 +136,8 @@ impl Index {
                     index.half_erased.push(location);
                 }
             } else if entry_type.is_pax_global_extensions() {
+                let global_records = Arc::make_mut(&mut index.global_records);
+                global_records.add(&mut entry, &location, archive_file)?;
                 index.comments.push(location.range());
             } else {
                 index.add_entry(&mut entry, location, archive_file)?;
@@ -162,6 +167,11 @@ impl Index {
 
     pub fn comments(&self) -> &[Range<u64>] {
         &self.comments
+    }
+
+    /// The attributes that some of those give to all entries after them.
+    pub fn global_records(&self) -> &Arc<GlobalRecords> {
+        &self.global_records
     }
 
     /// What the archive has before a path inside it, going by others with the same first name or else
@@ -326,7 +336,7 @@ impl Index {
         let names = names_inside_archive(&path);
         self.add_path_start(&path, names.first().copied());
         let Some((name, ancestors)) = names.split_last() else {
-            let item = ArchiveItem::from_entry(entry, archive_file)?;
+            let item = self.read_item(entry, &location, archive_file)?;
             return self.add_directory(ROOT, item, location, entry, archive_file);
         };
 
@@ -378,7 +388,7 @@ impl Index {
             return Ok(());
         }
 
-        let mut item = ArchiveItem::from_entry(entry, archive_file)?;
+        let mut item = self.read_item(entry, &location, archive_file)?;
         if let Some(PaxSparseFile { size, pieces }) = sparse_file {
             let pieces = pieces.into();
             item.content = Content::SparseFile { size, pieces };
@@ -398,6 +408,26 @@ impl Index {
         }
         self.entries[inode.0 as usize - 1] = Some(location);
         Ok(())
+    }
+
+    fn read_item(
+        &self,
+        entry: &mut Entry<impl Read>,
+        location: &Location,
+        archive_file: &File,
+    ) -> io::Result<ArchiveItem> {
+        let item = ArchiveItem::from_entry(entry, archive_file)?;
+        let global = self.global_records.attributes_for(entry, location.start)?;
+        let number = |key| global.number(key)?.try_into().ok();
+        let mtime = global.mtime().unwrap_or(item.mtime);
+        Ok(ArchiveItem {
+            uid: number("uid").unwrap_or(item.uid),
+            gid: number("gid").unwrap_or(item.gid),
+            atime: mtime,
+            mtime,
+            ctime: mtime,
+            ..item
+        })
     }
 
     fn add_path_start(&mut self, path: &Path, first_name: Option<&OsStr>) {
@@ -458,14 +488,18 @@ impl Index {
     ) -> io::Result<()> {
         let older = self.entry(inode).cloned();
         let mut separator = None;
-        if let Some(older) = &older {
+        let global_records = &self.global_records;
+        // the same header says something else after records for the whole archive
+        let can_repeat = |older: &&Location| global_records.last_start() < Some(older.start);
+        if let Some(older) = older.as_ref().filter(can_repeat) {
             if location.size() == BLOCK_SIZE
-                && repeat_directory(older, archive_file)?.as_deref()
+                && repeat_directory(older, archive_file, global_records)?.as_deref()
                     == Some(entry.header().as_bytes())
             {
                 separator = Some(location.clone());
             } else if older.size() == BLOCK_SIZE
-                && encode_other_version(entry, 0) == Some(read_block(older, archive_file)?)
+                && encode_other_version(entry, 0, global_records)
+                    == Some(read_block(older, archive_file)?)
             {
                 separator = Some(older.clone());
             }

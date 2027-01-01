@@ -163,6 +163,7 @@ impl Changes {
         for inode in state.misplaced_items() {
             if let Some(item) = state.item_mut(inode) {
                 let entries = item.entries().cloned();
+                let entries = entries.filter(|entry| archive.is_movable(entry.start));
                 misplaced.extend(entries.map(|entry| Moving { inode, entry }));
             }
         }

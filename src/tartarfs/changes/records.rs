@@ -9,6 +9,9 @@ use tar::{EntryType, Header};
 /// The keys of attributes that can be under the names of different programs.
 const PREFIXES: [&str; 2] = ["SCHILY.xattr.", "LIBARCHIVE.xattr."];
 
+/// What Python calls the entries for records.
+const NAME: &[u8] = b"././@PaxHeader";
+
 /// How much longer the key of a comment is than the one of a time.
 const EXTRA_SIZE: usize = "comment".len() - "mtime".len();
 
@@ -60,6 +63,14 @@ impl Records {
         found
     }
 
+    /// Read them from the content of an entry for records.
+    pub fn parse(content: &[u8]) -> Self {
+        Records {
+            header: None,
+            records: read_lines(content),
+        }
+    }
+
     pub fn number(&self, key: &str) -> Option<u64> {
         std::str::from_utf8(self.get(key)?).ok()?.parse().ok()
     }
@@ -72,9 +83,21 @@ impl Records {
         self.get(key).is_some()
     }
 
-    fn get(&self, key: &str) -> Option<&[u8]> {
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&[u8]> {
         let record = self.records.iter().rfind(|r| r.key() == key.as_bytes());
         record.map(Record::value)
+    }
+
+    pub fn add(&mut self, key: &str, value: &[u8]) {
+        self.records.push(Record::new(key, value));
+    }
+
+    pub fn remove(&mut self, key: &[u8]) {
+        self.records.retain(|record| record.key() != key);
     }
 
     /// Leave out what isn't right anymore. The header or other entries have those then.
@@ -137,14 +160,18 @@ impl Records {
             .retain(|record| record.key() != b"comment" || !is_empty(record));
     }
 
+    pub fn content(&self) -> Vec<u8> {
+        let lines = self.records.iter().map(|record| &record.line[..]);
+        lines.collect::<Vec<_>>().concat()
+    }
+
     /// The entry with all the records, if there are any.
     pub fn encode(&self) -> Vec<u8> {
-        let Some(header) = self.header.as_ref().filter(|_| !self.records.is_empty()) else {
+        if self.is_empty() {
             return Vec::new();
-        };
-        let lines = self.records.iter().map(|record| &record.line[..]);
-        let content = lines.collect::<Vec<_>>().concat();
-        let mut header = header.clone();
+        }
+        let content = self.content();
+        let mut header = self.header.clone().unwrap_or_else(new_header);
         if header.entry_size().ok() != Some(content.len() as u64) {
             header.set_size(content.len() as u64);
             header.set_cksum();
@@ -177,6 +204,17 @@ impl Record {
     fn value(&self) -> &[u8] {
         &self.line[self.value_start..self.line.len() - 1]
     }
+}
+
+fn new_header() -> Header {
+    let mut header = Header::new_ustar();
+    header.as_old_mut().name[..NAME.len()].copy_from_slice(NAME);
+    header.set_entry_type(EntryType::XHeader);
+    header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header
 }
 
 /// Read records one after another, up to one that isn't valid.
