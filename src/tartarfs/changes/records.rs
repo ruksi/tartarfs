@@ -80,6 +80,7 @@ impl Records {
     /// Leave out what isn't right anymore. The header or other entries have those then.
     pub fn update(&mut self, new: &Changed) {
         let is_owner_new = new.is_user_new || new.is_group_new;
+        let is_sparse = matches!(new.item.content, Content::SparseFile { .. });
         self.records.retain_mut(|record| {
             let value = record.value();
             let key = String::from_utf8_lossy(record.key());
@@ -91,8 +92,7 @@ impl Records {
                     _ => true,
                 };
             }
-            if key.starts_with(KEY_START) && !matches!(new.item.content, Content::SparseFile { .. })
-            {
+            if key.starts_with(KEY_START) && !is_sparse {
                 return false;
             }
             match &*key {
@@ -102,7 +102,8 @@ impl Records {
                 }
                 "path" => value == new.path_in_header, // which Python could prefer to the other
                 "linkpath" => value == new.link_target,
-                "size" => value == new.size.to_string().as_bytes(),
+                // its content stays the same, and GNU tar has sizes over 8 GB only here
+                "size" => is_sparse || value == new.size.to_string().as_bytes(),
                 "uid" => value == new.item.uid.to_string().as_bytes(),
                 "gid" => value == new.item.gid.to_string().as_bytes(),
                 "uname" => !new.is_user_new,

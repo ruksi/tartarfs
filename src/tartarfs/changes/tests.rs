@@ -1279,6 +1279,37 @@ fn test_change_sparse_files_in_pax_format() -> io::Result<()> {
 }
 
 #[test]
+fn test_move_a_sparse_file_with_its_size_only_in_a_record() -> io::Result<()> {
+    let content = [&b"1\n0\n6\n"[..], &[0; 506], b"sparse"].concat();
+    let size = content.len().to_string();
+    let records = [
+        ("GNU.sparse.major", "1"),
+        ("GNU.sparse.minor", "0"),
+        ("GNU.sparse.name", "disk.img"),
+        ("GNU.sparse.realsize", "6"),
+        ("size", &size),
+    ];
+    let mut header = Header::new_ustar();
+    header.set_path("GNUSparseFile.0/disk.img")?;
+    header.set_mode(0o644);
+    header.set_size(0); // as GNU tar has it for more than 8 GB
+    header.set_cksum();
+    let mut builder = Builder::new(Vec::new());
+    builder.append_pax_extensions(records.map(|(key, value)| (key, value.as_bytes())))?;
+    builder.append(&header, &content[..])?;
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+    let path = |name: &str| mounted.mount_path.join(name);
+    fs::rename(path("disk.img"), path("moved.img"))?;
+
+    let mounted = mounted.remount()?;
+    mounted.assert_is_file("moved.img", Some(0o644), Some("sparse"));
+    let extracted = mounted.extract()?;
+    assert_eq!(fs::read(extracted.path().join("moved.img"))?, b"sparse");
+    Ok(())
+}
+
+#[test]
 fn test_change_original_hard_links() -> io::Result<()> {
     let source_dir = TempDir::new()?;
     let source = source_dir.path();
