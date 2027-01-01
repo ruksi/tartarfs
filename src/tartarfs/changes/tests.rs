@@ -1496,6 +1496,39 @@ fn test_change_a_file_with_a_link_that_has_content() -> io::Result<()> {
 }
 
 #[test]
+fn test_change_what_was_archived_through_a_symlink() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let source = source_dir.path();
+    fs::create_dir_all(source.join("folder/nested"))?;
+    fs::write(source.join("folder/one.txt"), "one")?;
+    fs::hard_link(source.join("folder/one.txt"), source.join("folder/two.txt"))?;
+    fs::write(source.join("folder/nested/three.txt"), "three")?;
+    symlink("folder", source.join("link"))?;
+    let names = [
+        "folder",
+        "link",
+        "link/one.txt",
+        "link/two.txt",
+        "link/nested",
+        "link/nested/three.txt",
+    ];
+    let archived = TestSetup::from_gnu_tar(source, &[&["--no-recursion"], &names[..]].concat())?;
+    let mounted = TestSetup::writable(&fs::read(&archived.archive_path)?)?;
+    assert_eq!(describe(&mounted.mount_path)?, describe(source)?);
+
+    for directory in [source, &mounted.mount_path] {
+        fs::remove_file(directory.join("link"))?;
+        fs::create_dir(directory.join("link"))?;
+        fs::write(directory.join("link/one.txt"), "another")?;
+    }
+
+    let mounted = mounted.remount()?;
+    assert_eq!(describe(&mounted.mount_path)?, describe(source)?);
+    assert_eq!(describe(mounted.extract()?.path())?, describe(source)?);
+    Ok(())
+}
+
+#[test]
 fn test_replace_a_link_to_an_older_version() -> io::Result<()> {
     let mut builder = Builder::new(Vec::new());
     for (entry_type, path, content) in [

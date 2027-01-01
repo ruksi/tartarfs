@@ -21,6 +21,9 @@ const BLOCK_SIZE: u64 = 512;
 /// The type of an entry that names the whole archive.
 pub const VOLUME_LABEL: u8 = b'V';
 
+/// How many symlinks can lead from one to another, which is as many as Linux follows.
+const MOST_SYMLINKS: usize = 40;
+
 /// The name of deleted entries that are being erased.
 pub const ERASED_LABEL: &str = "erased by tartarfs";
 
@@ -50,6 +53,13 @@ struct Separators {
     of_directories: HashMap<Inode, Vec<Location>>,
 }
 
+/// What a hard link points to.
+struct LinkTarget {
+    inode: Inode,
+    is_link: bool,
+    is_behind_symlink: bool,
+}
+
 /// The items of an archive as a tree, where an inode is a position in the list, counted from 1.
 pub struct Index {
     items: Vec<ArchiveItem>,
@@ -58,7 +68,8 @@ pub struct Index {
     detached: HashSet<Inode>,
     hidden: HashMap<Inode, Vec<Location>>, // older ones that an item is extracted over
     leftovers: Vec<Location>,
-    comments: Vec<Range<u64>>, // entries that are about the whole archive
+    unfit: HashMap<u64, (Inode, OsString)>, // names of entries to replace, by where they start
+    comments: Vec<Range<u64>>,              // entries that are about the whole archive
     half_erased: Vec<Location>,
     placeholders: HashMap<Inode, Location>, // that have an inode as nothing has replaced them yet
     postponed: HashSet<Inode>,              // whose entries tartarfs was going to erase
@@ -80,6 +91,7 @@ impl Index {
             detached: HashSet::new(),
             hidden: HashMap::new(),
             leftovers: Vec::new(),
+            unfit: HashMap::new(),
             comments: Vec::new(),
             half_erased: Vec::new(),
             placeholders: HashMap::new(),
@@ -153,7 +165,7 @@ impl Index {
     }
 
     /// Entries that would get in the way of changes, like hard links that something else is
-    /// extracted over or whose file is missing.
+    /// extracted over or whose file is missing, and older versions at a path through a symlink.
     pub fn leftovers(&self) -> impl Iterator<Item = &Location> {
         let unneeded = self.separators().filter(|(_, later)| later.is_none());
         self.leftovers
@@ -184,6 +196,16 @@ impl Index {
     /// has the name that the content was archived with, or there are links to other links.
     pub fn detached(&self) -> impl Iterator<Item = Inode> {
         self.detached.iter().copied()
+    }
+
+    /// The names whose entries would break or be in the way once something else changes. They have a
+    /// path through a symlink, or are hard links with content, which a new header has no size for.
+    pub fn unfit(&self) -> impl Iterator<Item = (Inode, Inode, &OsStr)> {
+        self.unfit.iter().filter_map(|(start, (parent, name))| {
+            let inode = self.child(*parent, name)?;
+            let entry = self.link(*parent, name).or(self.entry(inode))?;
+            (entry.start == *start).then_some((inode, *parent, name.as_os_str()))
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -293,14 +315,31 @@ impl Index {
             return Ok(());
         }
         let mut parent = ROOT;
+        let mut is_unfit = location.is_hard_link && location.content < location.end;
         for ancestor in ancestors {
-            parent = self.directory(parent, ancestor);
-        }
-        if let Some(target) = target {
-            let Some((inode, is_link)) = self.find(&target) else {
-                self.leave_out(location); // as it's inside what it points to
-                return Ok(());
+            let (directory, is_behind_symlink) = match self.directory_behind(parent, ancestor) {
+                Some(found) => found,
+                None => (self.directory(parent, ancestor), false),
             };
+            parent = directory;
+            is_unfit |= is_behind_symlink;
+        }
+        let target = match target {
+            Some(path) => {
+                let Some(target) = self.find(&path) else {
+                    self.leave_out(location); // as it's inside what it points to
+                    return Ok(());
+                };
+                is_unfit |= target.is_behind_symlink;
+                Some(target)
+            }
+            None => None,
+        };
+        if is_unfit {
+            let name = (parent, name.to_os_string());
+            self.unfit.insert(location.start, name);
+        }
+        if let Some(LinkTarget { inode, is_link, .. }) = target {
             if is_link {
                 self.detached.insert(inode);
             }
@@ -394,9 +433,7 @@ impl Index {
                 separators.or_default().push(separator);
             }
             None => {
-                if let Some(older) = older {
-                    self.hidden.entry(inode).or_default().push(older);
-                }
+                self.hide_entries(inode, older);
             }
         }
         if !is_older_better {
@@ -411,15 +448,54 @@ impl Index {
         self.leftovers.push(broken_link);
     }
 
-    /// Find the file that a hard link points to, and whether that is another hard link.
-    fn find(&self, path: &Path) -> Option<(Inode, bool)> {
-        let mut is_link = false;
-        let mut names = names_inside_archive(path).into_iter();
-        let inode = names.try_fold(ROOT, |parent, name| {
-            is_link = self.link(parent, name).is_some();
-            self.child(parent, name)
-        })?;
-        self.children(inode).is_none().then_some((inode, is_link))
+    /// Find the file that a hard link points to.
+    fn find(&self, path: &Path) -> Option<LinkTarget> {
+        let names = names_inside_archive(path);
+        let (name, ancestors) = names.split_last()?;
+        let mut parent = ROOT;
+        let mut is_behind_symlink = false;
+        for ancestor in ancestors {
+            let (directory, is_behind) = self.directory_behind(parent, ancestor)?;
+            parent = directory;
+            is_behind_symlink |= is_behind;
+        }
+        let inode = self.child(parent, name)?;
+        self.children(inode).is_none().then(|| LinkTarget {
+            inode,
+            is_link: self.link(parent, name).is_some(),
+            is_behind_symlink,
+        })
+    }
+
+    /// Find the directory that a name leads to, and whether that's through a symlink.
+    fn directory_behind(&self, parent: Inode, name: &OsStr) -> Option<(Inode, bool)> {
+        let inode = self.child(parent, name)?;
+        if self.children(inode).is_some() {
+            return Some((inode, false));
+        }
+        let mut symlinks_left = MOST_SYMLINKS;
+        let directory = self.follow(parent, inode, &mut symlinks_left)?;
+        Some((directory, true))
+    }
+
+    /// Find the directory that a symlink points to. Like GNU tar, don't go anywhere above or outside.
+    fn follow(&self, parent: Inode, symlink: Inode, symlinks_left: &mut usize) -> Option<Inode> {
+        let Content::Symlink { target } = &self.get(symlink)?.content else {
+            return None;
+        };
+        *symlinks_left = symlinks_left.checked_sub(1)?;
+        let mut components = Path::new(target).components();
+        components.try_fold(parent, |parent, component| match component {
+            Component::Normal(name) => {
+                let inode = self.child(parent, name)?;
+                match self.children(inode) {
+                    Some(_) => Some(inode),
+                    None => self.follow(parent, inode, symlinks_left),
+                }
+            }
+            Component::CurDir => Some(parent),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => None,
+        })
     }
 
     /// Find a directory, or add it if the archive hasn't had an entry for it.
@@ -498,8 +574,16 @@ impl Index {
             let children = self.children(inode).into_iter().flatten();
             unlinked.extend(children.map(|(name, child)| (*child, links.remove(name))));
         }
-        if !hidden.is_empty() {
-            self.hidden.entry(by).or_default().extend(hidden);
+        self.hide_entries(by, hidden);
+    }
+
+    /// Note that an item is extracted over older entries.
+    fn hide_entries(&mut self, by: Inode, entries: impl IntoIterator<Item = Location>) {
+        for entry in entries {
+            match self.unfit.contains_key(&entry.start) {
+                true => self.leftovers.push(entry),
+                false => self.hidden.entry(by).or_default().push(entry),
+            }
         }
     }
 
