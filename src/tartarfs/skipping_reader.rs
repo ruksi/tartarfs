@@ -55,6 +55,47 @@ impl<'a> SkippingReader<'a> {
     pub fn is_at_end(&self) -> bool {
         self.is_at_end
     }
+
+    /// Leave out the size of an item that has no content. Some programs give those one, like the
+    /// size of the file to hard links, and GNU tar ignores it.
+    fn remove_wrong_size(&mut self, block: &mut [u8; 512]) -> io::Result<()> {
+        let header = Header::from_byte_slice(block);
+        let size = header.entry_size().unwrap_or(0);
+        let can_be_wrong = size > 0 && is_usually_empty(header.entry_type()) && is_header(block);
+        if can_be_wrong && !self.has_content(size)? {
+            remove_size(block);
+        }
+        Ok(())
+    }
+
+    /// Whether the content of an item is next, as POSIX lets hard links have it in the pax format.
+    /// Otherwise it's another header or the end of the archive.
+    fn has_content(&mut self, size: u64) -> io::Result<bool> {
+        let start = self.reader.stream_position()?;
+        let next = self.read_block(start)?;
+        if next != [0; 512] {
+            return Ok(!is_header(&next));
+        }
+        let end = size
+            .checked_next_multiple_of(512)
+            .and_then(|size| start.checked_add(size));
+        Ok(match end {
+            Some(end) => is_header(&self.read_block(end)?),
+            None => false,
+        })
+    }
+
+    /// Read a block without moving there. It's empty after the end of the file.
+    fn read_block(&self, position: u64) -> io::Result<[u8; 512]> {
+        let mut reader = PositionedReader {
+            file: self.reader.get_ref().file,
+            position,
+            ahead: None,
+        };
+        let mut block = [0; 512];
+        read_all(&mut reader, &mut block)?;
+        Ok(block)
+    }
 }
 
 impl Read for PositionedReader<'_> {
@@ -89,6 +130,7 @@ impl Read for SkippingReader<'_> {
             count = read_all(&mut self.reader, buffer)?;
             if let Ok(header) = <&mut [u8; 512]>::try_from(&mut buffer[..count]) {
                 fill_in_size(header);
+                self.remove_wrong_size(header)?;
                 self.records = read_records(header, &mut self.reader)?;
             }
         }
@@ -139,15 +181,34 @@ fn read_records(header: &[u8; 512], reader: &mut impl Read) -> io::Result<Cursor
 
 /// GNU tar leaves the size of a label empty and reads that as zero, but the tar crate doesn't.
 fn fill_in_size(block: &mut [u8; 512]) {
+    if Header::from_byte_slice(block).as_old().size == [0; 12] && is_header(block) {
+        remove_size(block);
+    }
+}
+
+fn remove_size(block: &mut [u8; 512]) {
+    let mut header = Header::from_byte_slice(block).clone();
+    header.set_size(0);
+    header.set_cksum();
+    *block = *header.as_bytes();
+}
+
+/// Whether a block has the checksum of a header, unlike most content.
+fn is_header(block: &[u8; 512]) -> bool {
     let header = Header::from_byte_slice(block);
-    if header.as_old().size != [0; 12] {
-        return;
-    }
-    let mut filled_in = header.clone();
-    filled_in.set_cksum();
-    if filled_in.cksum().ok() == header.cksum().ok() {
-        filled_in.set_size(0);
-        filled_in.set_cksum();
-        *block = *filled_in.as_bytes();
-    }
+    let mut with_checksum = header.clone();
+    with_checksum.set_cksum();
+    header.cksum().ok() == with_checksum.cksum().ok()
+}
+
+fn is_usually_empty(entry_type: EntryType) -> bool {
+    matches!(
+        entry_type,
+        EntryType::Link
+            | EntryType::Symlink
+            | EntryType::Char
+            | EntryType::Block
+            | EntryType::Directory
+            | EntryType::Fifo
+    )
 }

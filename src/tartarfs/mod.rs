@@ -573,6 +573,47 @@ mod tests {
     }
 
     #[test]
+    fn test_sizes_of_items_without_content() -> std::io::Result<()> {
+        let mut builder = Builder::new(Vec::new());
+        let mut names = Vec::new();
+        let mut append = |name: &str, entry_type, size, content: &[u8]| {
+            let mut header = Header::new_ustar();
+            header.set_path(name)?;
+            header.set_entry_type(entry_type);
+            header.set_link_name("file")?;
+            header.set_mode(0o755);
+            header.set_size(size);
+            header.set_cksum();
+            names.push(OsString::from(name));
+            builder.append(&header, content)
+        };
+        append("file", EntryType::Regular, 5, b"first")?;
+        for (name, entry_type) in [
+            ("directory", EntryType::Directory),
+            ("link", EntryType::Link),
+            ("pipe", EntryType::Fifo),
+            ("symlink", EntryType::Symlink),
+        ] {
+            append(name, entry_type, 5, b"")?;
+            append(&format!("{name}.next"), EntryType::Regular, 0, b"")?;
+        }
+        // POSIX lets hard links have content in the pax format
+        append("link.text", EntryType::Link, 5, b"first")?;
+        append("link.zeros", EntryType::Link, 2_000, &[0; 2_000])?;
+        append("next", EntryType::Regular, 4, b"next")?;
+        append("last", EntryType::Link, 1_000_000, b"")?;
+        let mounted = TestSetup::from_archive(&builder.into_inner()?)?;
+
+        names.sort();
+        assert_eq!(mounted.list(""), names);
+        mounted.assert_is_file("next", None, Some("next"));
+        for name in ["last", "link", "link.text", "link.zeros", "symlink"] {
+            mounted.assert_is_file(name, None, Some("first"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_owner_and_mode_that_are_too_large() -> std::io::Result<()> {
         let mut header = tar::Header::new_gnu();
         header.set_uid(1 << 32);
