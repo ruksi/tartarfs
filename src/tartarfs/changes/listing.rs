@@ -38,8 +38,8 @@ impl Changes {
 
         let state = self.state();
         let mut is_full_after = |position, inode, name| {
-            let item = state.attributes(inode);
-            item.is_some_and(|item| is_full_after(position, &item.get_file_attributes(inode), name))
+            let attributes = state.file_attributes(inode);
+            attributes.is_some_and(|attributes| is_full_after(position, &attributes, name))
         };
         let originals = state.original.children(directory);
         let first_added = originals.map_or(0, |originals| originals.len()) as u64;

@@ -152,6 +152,7 @@ impl ArchiveItem {
         }
     }
 
+    /// Whether the archive has to get the new attributes.
     pub fn is_changed_by(&self, new: &NewAttributes) -> bool {
         new.mode.is_some_and(|mode| permissions(mode) != self.mode)
             || new.uid.is_some_and(|uid| uid != self.uid)

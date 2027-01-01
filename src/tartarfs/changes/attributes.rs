@@ -4,13 +4,14 @@ use crate::inode::Inode;
 use fuser::Errno;
 use std::time::SystemTime;
 
-/// What to change about an item, of what the archive can hold.
+/// What to change about an item.
 #[derive(Default)]
 pub struct NewAttributes {
     pub mode: Option<u32>,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
     pub mtime: Option<SystemTime>,
+    pub atime: Option<SystemTime>, // which the archive can't hold
 }
 
 impl Changes {
@@ -18,7 +19,11 @@ impl Changes {
         let reserved = self.reserve(|_| Ok(Need::NOTHING))?;
         let mut state = self.changeable_state()?;
         let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
-        if !attributes.is_changed_by(new) {
+        let needs_saving = attributes.is_changed_by(new);
+        if let Some(atime) = new.atime {
+            state.access_times.insert(inode, atime);
+        }
+        if !needs_saving {
             return Ok(());
         }
         let item = state.item_mut(inode).ok_or(Errno::ENOENT)?;

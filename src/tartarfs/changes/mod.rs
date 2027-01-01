@@ -108,6 +108,7 @@ impl Changes {
                 original: Original::new(Arc::clone(&index)),
                 is_original_ready: false,
                 items: HashMap::new(),
+                access_times: HashMap::new(),
                 children: HashMap::new(),
                 open_files: HashMap::new(),
                 last_inode: Inode(index.len() as u64),
@@ -170,8 +171,7 @@ impl Changes {
     }
 
     pub fn attributes(&self, inode: Inode) -> Option<FileAttr> {
-        let state = self.state();
-        Some(state.attributes(inode)?.get_file_attributes(inode))
+        self.state().file_attributes(inode)
     }
 
     pub fn link_target(&self, inode: Inode) -> Option<OsString> {
@@ -195,7 +195,7 @@ impl Changes {
         let mut state = self.changeable_state()?;
         let inode = self.insert(&mut state, parent, name, attributes)?;
         self.save_soon(&mut state);
-        let attributes = state.items[&inode].attributes.get_file_attributes(inode);
+        let attributes = state.file_attributes(inode).ok_or(Errno::ENOENT)?;
         drop(state);
         self.use_reserved(reserved)?;
         Ok(attributes)
@@ -215,8 +215,7 @@ impl Changes {
         state.mark_changed(inode);
         state.mark_children_changed(parent);
         self.save_soon(&mut state);
-        let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
-        let attributes = attributes.get_file_attributes(inode);
+        let attributes = state.file_attributes(inode).ok_or(Errno::ENOENT)?;
         drop(state);
         self.use_reserved(reserved)?;
         Ok(attributes)

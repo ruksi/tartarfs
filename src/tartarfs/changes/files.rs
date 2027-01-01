@@ -76,8 +76,7 @@ impl Changes {
         let mut state = self.changeable_state()?;
         let inode = self.insert(&mut state, parent, name, attributes)?;
         state.open(inode, true);
-        let attributes = state.attributes(inode).ok_or(Errno::ENOENT)?;
-        let attributes = attributes.get_file_attributes(inode);
+        let attributes = state.file_attributes(inode).ok_or(Errno::ENOENT)?;
         drop(state);
         if let Err(e) = self.use_reserved(reserved) {
             self.close(inode, true);

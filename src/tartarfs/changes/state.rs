@@ -5,19 +5,20 @@ use crate::inode::Inode;
 use crate::tartarfs::index::{Location, ROOT};
 use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::source::Staged;
-use fuser::Errno;
+use fuser::{Errno, FileAttr};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 pub struct State {
     pub original: Original,
     pub is_original_ready: bool, // to be changed
     pub items: HashMap<Inode, Item>,
+    pub access_times: HashMap<Inode, SystemTime>, // that programs have set, and only last this long
     pub children: HashMap<Inode, ChangedChildren>,
     pub open_files: HashMap<Inode, Handles>,
     pub last_inode: Inode,
@@ -111,6 +112,15 @@ impl State {
     pub fn attributes(&self, inode: Inode) -> Option<&ArchiveItem> {
         let changed = self.items.get(&inode).map(|item| &item.attributes);
         changed.or_else(|| self.original.get(inode))
+    }
+
+    /// The attributes that programs get.
+    pub fn file_attributes(&self, inode: Inode) -> Option<FileAttr> {
+        let mut attributes = self.attributes(inode)?.get_file_attributes(inode);
+        if let Some(atime) = self.access_times.get(&inode) {
+            attributes.atime = *atime;
+        }
+        Some(attributes)
     }
 
     pub fn is_directory(&self, inode: Inode) -> bool {
@@ -442,6 +452,7 @@ impl State {
 
     pub fn forget(&mut self, inode: Inode) {
         self.delete_entries(inode);
+        self.access_times.remove(&inode);
         if self.items.remove(&inode).is_some() {
             self.original.delete(inode);
         }

@@ -96,6 +96,7 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - Extended attributes in the tar file, like ACLs, are kept, but you can't see or change them in the directory.
 - Times stay exact when you mount the tar file again, except those of pipes and devices. Other programs that read or
   extract the tar file only see whole seconds of what you add or change.
+- Tar files have no place for access times, so the ones that you set only last until you unmount.
 - Hard links whose file isn't in the tar file are left out, and you get a warning when you mount it. With `--write`, they
   are erased once you change something.
 - Files and folders with names of over 1024 bytes stay in the tar file, but you can't see them in the directory. You get

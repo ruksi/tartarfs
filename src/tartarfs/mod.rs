@@ -193,12 +193,13 @@ impl Filesystem for TartarFS {
 
     #[rustfmt::skip]
     fn setattr(&self, req: &Request, ino: INodeNo, new: SetAttr, fh: Option<FileHandle>, _kill_suid_gid: bool, reply: ReplyAttr) {
-        let mtime = new.mtime.map(|time| match time {
+        let time = |time| match time {
             TimeOrNow::SpecificTime(time) => time,
             TimeOrNow::Now => SystemTime::now(),
-        });
+        };
+        let (atime, mtime) = (new.atime.map(time), new.mtime.map(time));
         let mode = new.mode.map(|mode| mode.bits().into());
-        let attributes = NewAttributes { mode, uid: new.uid, gid: new.gid, mtime };
+        let attributes = NewAttributes { mode, uid: new.uid, gid: new.gid, mtime, atime };
         self.setattr_impl(req, self.inode(ino), fh, new.size, attributes, reply);
     }
 

@@ -627,6 +627,27 @@ fn test_emptying_a_file_takes_away_the_setuid_bit() -> io::Result<()> {
 }
 
 #[test]
+fn test_change_only_the_access_time() -> io::Result<()> {
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let archive = padded_archive()?;
+    let mounted = TestSetup::writable(&archive)?;
+    let path = mounted.mount_path.join("original/note.txt");
+    let modified = fs::metadata(&path)?.modified()?;
+
+    fs::File::open(&path)?.set_times(fs::FileTimes::new().set_accessed(time))?;
+
+    assert_eq!(mounted.list("original"), ["note.txt"]); // which also gets the attributes
+    let metadata = fs::metadata(&path)?;
+    assert_eq!(
+        (metadata.accessed()?, metadata.modified()?),
+        (time, modified)
+    );
+    let mounted = mounted.remount()?;
+    assert!(fs::read(&mounted.archive_path)? == archive, "it was saved");
+    Ok(())
+}
+
+#[test]
 fn test_permissions_of_other_owners_apply_to_us() -> io::Result<()> {
     let mut builder = Builder::new(Vec::new());
     for (path, mode) in [
