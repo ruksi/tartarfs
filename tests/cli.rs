@@ -77,10 +77,11 @@ impl Cli {
     fn mounted(&self) -> io::Result<Vec<&Path>> {
         let mounts = fs::read("/proc/self/mountinfo")?;
         let mounts = String::from_utf8_lossy(&mounts); // other tests mount at all kinds of paths
-        let mounts: Vec<_> = mounts.lines().map(|line| line.split(' ').nth(4)).collect();
+        let mounts = mounts.lines().filter_map(|line| line.split(' ').nth(4));
+        let mounts: Vec<_> = mounts.map(|path| path.replace(r"\040", " ")).collect();
         let paths = self.mount_paths.iter().map(PathBuf::as_path);
         Ok(paths
-            .filter(|path| mounts.contains(&path.to_str()))
+            .filter(|path| mounts.iter().any(|mount| Path::new(mount) == *path))
             .collect())
     }
 
@@ -248,6 +249,33 @@ fn test_mounted_until_interrupted() -> io::Result<()> {
     cli.signal(libc::SIGINT)?;
     assert!(cli.child.wait()?.success());
     assert!(cli.mounted()?.is_empty(), "left the archive mounted");
+    Ok(())
+}
+
+#[test]
+fn test_unmounts_after_a_folder_above_was_renamed() -> io::Result<()> {
+    let archive = archive_with_file(b"hello")?;
+    let mount = "my files/out";
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/rename_early.sh");
+    for is_still_mounting in [false, true] {
+        let archives = [(ARCHIVE, &archive[..])];
+        let mut cli = Cli::start_command(&[ARCHIVE, mount], &[mount], &archives, |command| {
+            command.envs(is_still_mounting.then_some(("FUSERMOUNT_PATH", helper)))
+        })?;
+        let directory = cli.workspace.path().canonicalize()?;
+        if !is_still_mounting {
+            let stdout = cli.child.stdout.as_mut().expect("stdout is piped");
+            BufReader::new(stdout).read_line(&mut String::new())?;
+            fs::rename(directory.join("my files"), directory.join("moved"))?;
+        }
+        cli.mount_paths = vec![directory.join("moved/out")];
+        assert!(cli.wait_for_mount()?);
+
+        cli.signal(libc::SIGINT)?;
+
+        assert!(cli.child.wait()?.success(), "{is_still_mounting}");
+        assert!(cli.mounted()?.is_empty(), "left the archive mounted");
+    }
     Ok(())
 }
 

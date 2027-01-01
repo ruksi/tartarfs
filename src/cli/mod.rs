@@ -1,6 +1,7 @@
 mod args;
 mod command;
 mod compression;
+mod mount_point;
 mod piped;
 mod shell;
 mod signals;
@@ -10,6 +11,7 @@ pub use args::Args;
 use args::{Mount, Place};
 use command::Running;
 use fuser::{Session, SessionACL, SessionUnmounter};
+use mount_point::{MountPoint, Target};
 use signals::Signal;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -37,7 +39,18 @@ enum Stop {
 /// What it takes to stop serving an archive.
 struct Mounted<Save> {
     unmounter: Option<SessionUnmounter>,
+    mount_point: Option<MountPoint>,
     save: Save,
+}
+
+impl<Save> Mounted<Save> {
+    fn unmount(&mut self) -> io::Result<()> {
+        match (&mut self.unmounter, &self.mount_point) {
+            (Some(unmounter), Some(mount_point)) => mount_point.unmount(unmounter),
+            (Some(unmounter), None) => unmounter.unmount(),
+            (None, _) => Ok(()),
+        }
+    }
 }
 
 pub fn run(args: Args) -> ExitCode {
@@ -85,6 +98,8 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
             let action = format!("cannot save to {}", archive.display());
             save().map_err(|e| describe(e, action))
         };
+        // once it's mounted, this would wait for an answer from this process
+        let directory = Target::open(target).map_err(|e| cannot_mount(e, target))?;
         // this unmounts the ones before it if it fails
         let session = start_session(
             filesystem,
@@ -93,7 +108,8 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
             args.allow_other,
         );
         let session = session.map_err(|e| cannot_mount(explain_refused(e), target))?;
-        sessions.push((target, session, save));
+        let mount_point = directory.mount_point()?;
+        sessions.push((target, session, mount_point, save));
     }
 
     let still_stopping = match args.write {
@@ -102,7 +118,7 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
     };
     let is_stopping = Arc::new(AtomicBool::new(false));
     let mut mounted = HashMap::new();
-    for (target, mut session, save) in sessions {
+    for (target, mut session, mount_point, save) in sessions {
         let unmounter = session.as_mut().map(Session::unmount_callable);
         let (stop, path, save_after) = (stop.clone(), target.clone(), save.clone());
         let is_stopping = Arc::clone(&is_stopping);
@@ -117,7 +133,12 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
             let saved = notice_if_slow(notice, save_after);
             let _ = stop.send(Stop::Unmounted(path, saved.and(result)));
         });
-        mounted.insert(target.clone(), Mounted { unmounter, save });
+        let mount = Mounted {
+            unmounter,
+            mount_point,
+            save,
+        };
+        mounted.insert(target.clone(), mount);
     }
     let running = match &args.command[..] {
         [] => {
@@ -135,12 +156,12 @@ fn mount_until_stopped(mounts: &[Mount], args: &Args) -> io::Result<ExitCode> {
     };
     is_stopping.store(true, Ordering::Relaxed);
     let notice = || print_status(still_stopping);
-    let is_saved = notice_if_slow(notice, || unmount_and_save(mounted));
+    let is_stopped = notice_if_slow(notice, || unmount_and_save(mounted));
     let code = match running {
         Ok(running) => running.map_or(0, Running::exit_code),
         Err(e) => command::exit_code_without_start(&e),
     };
-    Ok(match (code, is_fine && is_saved) {
+    Ok(match (code, is_fine && is_stopped) {
         (0, false) => ExitCode::FAILURE,
         (code, _) => code.into(),
     })
@@ -211,19 +232,20 @@ fn wait_until_stopped<Save>(
     is_fine
 }
 
-/// Return whether everything is saved.
+/// Return whether everything is unmounted and saved.
 fn unmount_and_save<Save>(mut mounted: HashMap<PathBuf, Mounted<Save>>) -> bool
 where
     Save: Fn() -> io::Result<()> + Sync,
 {
-    for unmounter in mounted
-        .values_mut()
-        .filter_map(|mount| mount.unmounter.as_mut())
-    {
-        let _ = unmounter.unmount();
+    let mut is_unmounted = true;
+    for mount in mounted.values_mut() {
+        if let Err(e) = mount.unmount() {
+            print_error(&e);
+            is_unmounted = false;
+        }
     }
     // the sessions go on for as long as a program has a file open, so don't wait
-    save_all(&mounted)
+    save_all(&mounted) && is_unmounted
 }
 
 fn notice_if_slow<T>(notice: impl FnOnce() + Send, action: impl FnOnce() -> T) -> T {
