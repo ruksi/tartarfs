@@ -17,10 +17,10 @@ pub use changes::Backlog;
 use changes::{Changes, NewAttributes, Place};
 use disk::WaitingAnswerers;
 use fuser::{
-    AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, Filesystem, INodeNo, InitFlags,
-    KernelConfig, LockOwner, MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite,
-    Request, TimeOrNow, WriteFlags,
+    AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, INodeNo, InitFlags,
+    KernelConfig, LockOwner, Mode, MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr,
+    ReplyCreate, ReplyData, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
+    ReplyWrite, Request, SecurityContext, SetAttr, TimeOrNow, WriteFlags,
 };
 use index::{Index, ROOT};
 use std::ffi::OsStr;
@@ -181,12 +181,14 @@ impl Filesystem for TartarFS {
     }
 
     #[rustfmt::skip]
-    fn setattr(&self, req: &Request, ino: INodeNo, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>, _atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>, _ctime: Option<SystemTime>, fh: Option<FileHandle>, _crtime: Option<SystemTime>, _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>, _flags: Option<BsdFileFlags>, _kill_suid_gid: bool, reply: ReplyAttr) {
-        let mtime = mtime.map(|time| match time {
+    fn setattr(&self, req: &Request, ino: INodeNo, new: SetAttr, fh: Option<FileHandle>, _kill_suid_gid: bool, reply: ReplyAttr) {
+        let mtime = new.mtime.map(|time| match time {
             TimeOrNow::SpecificTime(time) => time,
             TimeOrNow::Now => SystemTime::now(),
         });
-        self.setattr_impl(req, self.inode(ino), fh, size, NewAttributes { mode, uid, gid, mtime }, reply);
+        let mode = new.mode.map(|mode| mode.bits().into());
+        let attributes = NewAttributes { mode, uid: new.uid, gid: new.gid, mtime };
+        self.setattr_impl(req, self.inode(ino), fh, new.size, attributes, reply);
     }
 
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -194,17 +196,17 @@ impl Filesystem for TartarFS {
     }
 
     #[rustfmt::skip]
-    fn mknod(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, rdev: u32, owner: Owner, reply: ReplyEntry) {
-        self.mknod_impl(req, self.inode(parent), name, mode, rdev, owner, reply);
+    fn mknod(&self, req: &Request, parent: INodeNo, name: &OsStr, kind: FileType, mode: Mode, _umask: Mode, rdev: u32, owner: Owner, _contexts: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.mknod_impl(req, self.inode(parent), name, kind, mode.bits().into(), rdev, owner, reply);
     }
 
     #[rustfmt::skip]
-    fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, owner: Owner, reply: ReplyEntry) {
-        self.mkdir_impl(req, self.inode(parent), name, mode, owner, reply);
+    fn mkdir(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: Mode, _umask: Mode, owner: Owner, _contexts: &[SecurityContext<'_>], reply: ReplyEntry) {
+        self.mkdir_impl(req, self.inode(parent), name, mode.bits().into(), owner, reply);
     }
 
     #[rustfmt::skip]
-    fn symlink(&self, req: &Request, parent: INodeNo, name: &OsStr, target: &Path, owner: Owner, reply: ReplyEntry) {
+    fn symlink(&self, req: &Request, parent: INodeNo, name: &OsStr, target: &Path, owner: Owner, _contexts: &[SecurityContext<'_>], reply: ReplyEntry) {
         self.symlink_impl(req, self.inode(parent), name, target, owner, reply);
     }
 
@@ -227,8 +229,8 @@ impl Filesystem for TartarFS {
     }
 
     #[rustfmt::skip]
-    fn create(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _flags: i32, _kill_suid_gid: bool, owner: Owner, reply: ReplyCreate) {
-        self.create_impl(req, self.inode(parent), name, mode, owner, reply);
+    fn create(&self, req: &Request, parent: INodeNo, name: &OsStr, mode: Mode, _umask: Mode, _flags: OpenFlags, _kill_suid_gid: bool, owner: Owner, _contexts: &[SecurityContext<'_>], reply: ReplyCreate) {
+        self.create_impl(req, self.inode(parent), name, mode.bits().into(), owner, reply);
     }
 
     #[rustfmt::skip]

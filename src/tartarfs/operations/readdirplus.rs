@@ -32,7 +32,7 @@ impl TartarFS {
         };
         let mut is_full_after = |next_offset, item: &FileAttr, name: &OsStr| {
             let generation = Generation(0);
-            reply.add(item.ino, next_offset, name, &time_to_live, item, generation)
+            reply.add(next_offset, name, &time_to_live, item, generation)
         };
         for (next_offset, name) in (1..).zip(DOTS).skip(offset as usize) {
             if is_full_after(next_offset, &attributes, OsStr::new(name)) {

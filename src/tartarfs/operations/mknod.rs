@@ -12,6 +12,7 @@ impl TartarFS {
         req: &Request,
         parent: Inode,
         name: &OsStr,
+        kind: FileType,
         mode: u32,
         device: u32,
         owner: Owner,
@@ -19,11 +20,10 @@ impl TartarFS {
     ) {
         debug!("mknod(parent={}, name={:?})", parent.0, name);
         let special = |file_type, device| Ok(Content::Special { file_type, device });
-        let content = match mode & libc::S_IFMT {
-            libc::S_IFREG => Ok(Content::File { size: 0, offset: 0 }),
-            libc::S_IFIFO => special(FileType::NamedPipe, 0),
-            libc::S_IFCHR => special(FileType::CharDevice, device),
-            libc::S_IFBLK => special(FileType::BlockDevice, device),
+        let content = match kind {
+            FileType::RegularFile => Ok(Content::File { size: 0, offset: 0 }),
+            FileType::NamedPipe => special(kind, 0),
+            FileType::CharDevice | FileType::BlockDevice => special(kind, device),
             _ => Err(Errno::EPERM), // as archives can't have sockets
         };
         let added = content.and_then(|content| {
