@@ -1,0 +1,2 @@
+# FUSE decides what each operation gets, and `mknod` needs all of it
+too-many-arguments-threshold = 9
