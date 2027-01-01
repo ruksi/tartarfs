@@ -636,10 +636,16 @@ mod tests {
         header.set_mode(0o1_006_640);
         header.set_size(8);
         let mut builder = tar::Builder::new(Vec::new());
-        builder.append_data(&mut header, "note.txt", &b"readable"[..])?;
+        builder.append_data(&mut header, "folder/note.txt", &b"readable"[..])?;
         let mounted = TestSetup::from_archive(&builder.into_inner()?)?;
 
-        mounted.assert_is_file("note.txt", Some(0o6640), Some("readable"));
+        mounted.assert_is_file("folder/note.txt", Some(0o6640), Some("readable"));
+        // the folders have no owner at all
+        let whoever_mounts = unsafe { (libc::getuid(), libc::getgid()) };
+        for path in ["", "folder", "folder/note.txt"] {
+            let metadata = fs::metadata(mounted.mount_path.join(path))?;
+            assert_eq!((metadata.uid(), metadata.gid()), whoever_mounts, "{path}");
+        }
         Ok(())
     }
 

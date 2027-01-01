@@ -52,12 +52,13 @@ impl ArchiveItem {
     /// A directory that the archive has no entry for, like the parent of a lone file.
     pub fn implied_directory() -> Self {
         let now = SystemTime::now();
+        let (uid, gid) = default_owner();
         ArchiveItem {
             content: Content::Directory(Children::new()),
             links: 0,
             mode: 0o755,
-            uid: 1000,
-            gid: 1000,
+            uid,
+            gid,
             atime: now,
             mtime: now,
             ctime: now,
@@ -133,8 +134,8 @@ impl ArchiveItem {
             content,
             links: 0,
             mode: permissions(mode),
-            uid: uid.unwrap_or(1000),
-            gid: gid.unwrap_or(1000),
+            uid: uid.unwrap_or_else(|| default_owner().0),
+            gid: gid.unwrap_or_else(|| default_owner().1),
             atime: mtime, // use mtime for all timestamps since that's what we got
             mtime,
             ctime: mtime,
@@ -254,6 +255,11 @@ fn is_directory(entry: &Entry<impl Read>) -> bool {
         EntryType::Regular => entry.path_bytes().ends_with(b"/"),
         entry_type => entry_type.as_byte() == LISTED_DIRECTORY,
     }
+}
+
+/// The user and the group of what the archive has no owner for, as if it had been extracted here.
+fn default_owner() -> (u32, u32) {
+    unsafe { (libc::getuid(), libc::getgid()) }
 }
 
 pub fn link_target(entry: &Entry<impl Read>) -> io::Result<PathBuf> {
