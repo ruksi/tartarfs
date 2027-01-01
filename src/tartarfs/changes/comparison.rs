@@ -33,7 +33,7 @@ impl State {
         let mut found = found?;
         let header = found.header();
         let content = entry.start + found.raw_file_position();
-        let end = content + header.entry_size()?.next_multiple_of(BLOCK_SIZE as u64);
+        let end = content + found.size().next_multiple_of(BLOCK_SIZE as u64);
         let is_sparse = header.entry_type().is_gnu_sparse(); // where the size is that of the file
         let is_same = content == entry.content
             && header.entry_type().is_hard_link() == entry.is_hard_link

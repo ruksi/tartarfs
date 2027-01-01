@@ -1197,7 +1197,16 @@ fn test_keeps_what_another_program_writes_to_the_archive() -> io::Result<()> {
 
 #[test]
 fn test_keeps_moved_files_when_another_program_writes_to_the_archive() -> io::Result<()> {
-    let archive = archive_with_files(&["folder/a", "folder/b", "c", "d", "e"], b"content")?;
+    let others = archive_with_files(&["folder/a", "folder/b", "d", "e"], b"content")?;
+    let mut header = tar::Header::new_ustar();
+    header.set_path("c")?;
+    header.set_mode(0o644);
+    header.set_size(0); // as GNU tar has it for more than 8 GB
+    header.set_cksum();
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.append_pax_extensions([("size", &b"7"[..])])?;
+    builder.append(&header, &b"content"[..])?;
+    let archive = [builder.get_ref(), &others[..]].concat();
     let run = |directory: &Path, command: &str| {
         let mut shell = Command::new("sh");
         let shell = shell.args(["-c", command]).current_dir(directory);
