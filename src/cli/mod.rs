@@ -358,6 +358,12 @@ fn open(mount: &Mount, backlog: Option<Arc<Backlog>>) -> io::Result<(&Place, Tar
             "warning: {archive} has no end marker, so a part of it can be missing"
         ));
     }
+    if filesystem.has_broken_links() {
+        let archive = archive.display();
+        print_status(&format!(
+            "warning: {archive} has hard links to files that aren't in it, so they are left out"
+        ));
+    }
     let mut places = places.iter();
     let place = places.find(|place| filesystem.show_directory(&place.folder));
     let place = place.ok_or_else(|| {

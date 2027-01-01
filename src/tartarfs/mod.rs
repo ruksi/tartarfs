@@ -143,6 +143,11 @@ impl TartarFS {
         Ok(self.archive_file.metadata()?.len() > self.index.end())
     }
 
+    /// Whether the archive has hard links without the files that they point to.
+    pub(crate) fn has_broken_links(&self) -> bool {
+        self.index.has_broken_links()
+    }
+
     /// Get how to mount it, with the name that programs like `df` show.
     pub(crate) fn mount_config(&self, name: &str) -> Config {
         let mut config = Config::default();
@@ -559,18 +564,26 @@ mod tests {
     }
 
     #[test]
-    fn test_hard_link_to_a_directory() -> std::io::Result<()> {
+    fn test_hard_links_to_something_else_than_a_file() -> std::io::Result<()> {
         let mut builder = Builder::new(Vec::new());
         let mut header = Header::new_gnu();
+        header.set_mode(0o755);
         header.set_entry_type(EntryType::Directory);
         header.set_size(0);
         builder.append_data(&mut header, "directory/", std::io::empty())?;
         header.set_entry_type(EntryType::Link);
         builder.append_link(&mut header, "directory/itself", "directory")?;
+        builder.append_link(&mut header, "other/link", "missing")?;
+        let mounted = TestSetup::writable(&builder.into_inner()?)?;
 
-        let mounted = TestSetup::from_archive(&builder.into_inner()?);
+        assert_eq!(mounted.list(""), ["directory"]);
+        assert!(mounted.list("directory").is_empty());
 
-        assert!(mounted.is_err(), "a directory can't be in itself");
+        fs::write(mounted.mount_path.join("missing"), "")?;
+        let mounted = mounted.remount()?;
+
+        assert_eq!(mounted.list(""), ["directory", "missing"]);
+        mounted.extract()?;
         Ok(())
     }
 

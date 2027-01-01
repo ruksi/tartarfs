@@ -96,6 +96,8 @@ The [README](README.md) has what you need to know before using TartarFS. These a
 - Extended attributes in the tar file, like ACLs, are kept, but you can't see or change them in the directory.
 - Times stay exact when you mount the tar file again, except those of pipes and devices. Other programs that read or
   extract the tar file only see whole seconds of what you add or change.
+- Hard links whose file isn't in the tar file are left out, and you get a warning when you mount it. With `--write`, they
+  are erased once you change something.
 - You can add pipes but not sockets, which tar files can't have. Adding devices needs root, as in any other directory.
 - Devices can't be opened in the directory, not even by root. They work once you extract them from the tar file.
 

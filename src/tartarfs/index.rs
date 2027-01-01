@@ -64,6 +64,7 @@ pub struct Index {
     postponed: HashSet<Inode>,              // whose entries tartarfs was going to erase
     separators: Separators,
     path_start: Option<&'static str>,
+    has_broken_links: bool,
     end: u64,
 }
 
@@ -85,6 +86,7 @@ impl Index {
             postponed: HashSet::new(),
             separators: Separators::default(),
             path_start: None,
+            has_broken_links: false,
             end: 0,
         };
         let mut archive = Archive::new(SkippingReader::new(archive_file));
@@ -140,13 +142,18 @@ impl Index {
         self.path_start.unwrap_or(if has_root { "./" } else { "" })
     }
 
+    /// Whether there are hard links to something else than a file.
+    pub fn has_broken_links(&self) -> bool {
+        self.has_broken_links
+    }
+
     /// Where erasing entries was interrupted.
     pub fn half_erased(&self) -> &[Location] {
         &self.half_erased
     }
 
     /// Entries that would get in the way of changes, like hard links that something else is
-    /// extracted over.
+    /// extracted over or whose file is missing.
     pub fn leftovers(&self) -> impl Iterator<Item = &Location> {
         let unneeded = self.separators().filter(|(_, later)| later.is_none());
         self.leftovers
@@ -273,12 +280,27 @@ impl Index {
             false => "",
         });
 
+        let target = match location.is_hard_link {
+            true => Some(link_target(entry)?),
+            false => None,
+        };
+        // the directories that a broken link is in would go away with it, so don't add them
+        if target
+            .as_ref()
+            .is_some_and(|path| self.find(path).is_none())
+        {
+            self.leave_out(location);
+            return Ok(());
+        }
         let mut parent = ROOT;
         for ancestor in ancestors {
             parent = self.directory(parent, ancestor);
         }
-        if location.is_hard_link {
-            let (inode, is_link) = self.find(&link_target(entry)?)?;
+        if let Some(target) = target {
+            let Some((inode, is_link)) = self.find(&target) else {
+                self.leave_out(location); // as it's inside what it points to
+                return Ok(());
+            };
             if is_link {
                 self.detached.insert(inode);
             }
@@ -384,21 +406,20 @@ impl Index {
         Ok(())
     }
 
-    /// Find what a hard link points to, and whether that is another hard link.
-    fn find(&self, path: &Path) -> io::Result<(Inode, bool)> {
+    fn leave_out(&mut self, broken_link: Location) {
+        self.has_broken_links = true;
+        self.leftovers.push(broken_link);
+    }
+
+    /// Find the file that a hard link points to, and whether that is another hard link.
+    fn find(&self, path: &Path) -> Option<(Inode, bool)> {
         let mut is_link = false;
         let mut names = names_inside_archive(path).into_iter();
-        let found = names.try_fold(ROOT, |parent, name| {
+        let inode = names.try_fold(ROOT, |parent, name| {
             is_link = self.link(parent, name).is_some();
             self.child(parent, name)
-        });
-        let problem = match found {
-            Some(inode) if self.children(inode).is_none() => return Ok((inode, is_link)),
-            Some(_) => "directory",
-            None => "missing",
-        };
-        let message = format!("a hard link points to {problem} {}", path.display());
-        Err(io::Error::new(io::ErrorKind::InvalidData, message))
+        })?;
+        self.children(inode).is_none().then_some((inode, is_link))
     }
 
     /// Find a directory, or add it if the archive hasn't had an entry for it.
