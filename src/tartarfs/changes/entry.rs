@@ -1,6 +1,8 @@
 use super::records::{Changed, Records};
 use crate::tartarfs::disk;
-use crate::tartarfs::exact_time::{exact_mtime, mtime_of_header, set_exact_mtime};
+use crate::tartarfs::exact_time::{
+    exact_mtime, has_rounded_mtime, mtime_of_header, set_exact_mtime,
+};
 use crate::tartarfs::index::{Location, VOLUME_LABEL};
 use crate::tartarfs::item::{ArchiveItem, Content};
 use crate::tartarfs::pax_sparse::{path_for_others, path_of, NAME_KEY};
@@ -9,7 +11,7 @@ use fuser::FileType;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::time::Duration;
+use std::time::SystemTime;
 use tar::{Archive, Entry, EntryType, Header};
 
 pub const BLOCK_SIZE: usize = 512;
@@ -203,17 +205,15 @@ impl OldHeader {
         self.records.number("gid").or(self.header.gid().ok())
     }
 
-    fn mtime(&self) -> Option<Duration> {
+    fn mtime(&self) -> Option<SystemTime> {
         self.records.mtime().or(mtime_of_header(&self.header))
     }
 
     /// The records without an outdated time, if there is one that the header has too.
     pub fn records_without_old_mtime(&self, item: &ArchiveItem) -> Option<Vec<u8>> {
         let exact = self.records.mtime()?;
-        let rounded = self.header.mtime().ok()?;
-        let rest = rounded.checked_sub(exact.as_secs());
-        let is_same = rest.is_some_and(|rest| rest <= 1);
-        let is_outdated = exact != item.mtime_since_epoch();
+        let is_same = has_rounded_mtime(&self.header, exact);
+        let is_outdated = exact != item.mtime;
         (is_same && is_outdated).then(|| self.records.encode_without_mtime())
     }
 
@@ -238,7 +238,7 @@ impl OldHeader {
                 != Some(item.mode.into()),
             is_user_new: self.uid() != Some(item.uid.into()),
             is_group_new: self.gid() != Some(item.gid.into()),
-            is_mtime_new: self.mtime() != Some(item.mtime_since_epoch()),
+            is_mtime_new: self.mtime() != Some(item.mtime),
         });
         records
     }
@@ -382,7 +382,7 @@ fn set_attributes(header: &mut Header, item: &ArchiveItem, old: Option<&OldHeade
     header.set_mode(item.mode.into());
     header.set_uid(item.uid.into());
     header.set_gid(item.gid.into());
-    set_exact_mtime(header, item.mtime_since_epoch());
+    set_exact_mtime(header, item.mtime);
     if let Some(old) = old {
         copy_owner_names(old, item, header);
     }

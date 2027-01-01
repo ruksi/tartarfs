@@ -10,7 +10,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 use tar::{Entry, EntryType, GnuExtSparseHeader, GnuSparseHeader, Header};
 
 pub type Children = IndexMap<OsString, Inode>;
@@ -91,11 +91,7 @@ impl ArchiveItem {
     }
 
     pub fn from_entry(entry: &mut Entry<impl Read>, archive_file: &File) -> io::Result<Self> {
-        let records = entry.pax_extensions()?.into_iter().flatten().flatten();
-        let times = records.filter(|record| record.key_bytes() == b"mtime");
-        let precise_mtime = times
-            .last()
-            .and_then(|time| time_of_record(time.value_bytes()));
+        let mtime = mtime_of(entry)?.unwrap_or(SystemTime::UNIX_EPOCH);
         let header = entry.header();
         let content = match header.entry_type() {
             _ if is_directory(entry) => Content::Directory(Children::new()),
@@ -133,12 +129,6 @@ impl ArchiveItem {
         let uid = header.uid().ok().and_then(|uid| uid.try_into().ok());
         let gid = header.gid().ok().and_then(|gid| gid.try_into().ok());
 
-        let mtime = precise_mtime
-            // Python rounds the one in the header, so it can be the next second
-            .or(mtime_of_header(header))
-            .and_then(|time| SystemTime::UNIX_EPOCH.checked_add(time))
-            .unwrap_or_else(SystemTime::now);
-
         Ok(ArchiveItem {
             content,
             links: 0,
@@ -162,18 +152,17 @@ impl ArchiveItem {
     }
 
     pub fn is_changed_by(&self, new: &NewAttributes) -> bool {
-        let mtime = new.mtime.map(since_epoch);
         new.mode.is_some_and(|mode| permissions(mode) != self.mode)
             || new.uid.is_some_and(|uid| uid != self.uid)
             || new.gid.is_some_and(|gid| gid != self.gid)
-            || mtime.is_some_and(|mtime| mtime != self.mtime)
+            || new.mtime.is_some_and(|mtime| mtime != self.mtime)
     }
 
     pub fn apply(&mut self, new: &NewAttributes) {
         self.mode = new.mode.map_or(self.mode, permissions);
         self.uid = new.uid.unwrap_or(self.uid);
         self.gid = new.gid.unwrap_or(self.gid);
-        self.mtime = new.mtime.map_or(self.mtime, since_epoch);
+        self.mtime = new.mtime.unwrap_or(self.mtime);
         self.mark_status_changed();
     }
 
@@ -199,11 +188,6 @@ impl ArchiveItem {
     /// Note that something else than the content has changed, like the names.
     pub fn mark_status_changed(&mut self) {
         self.ctime = SystemTime::now();
-    }
-
-    pub fn mtime_since_epoch(&self) -> Duration {
-        let time = self.mtime.duration_since(SystemTime::UNIX_EPOCH);
-        time.unwrap_or_default()
     }
 
     pub fn file_type(&self) -> FileType {
@@ -251,9 +235,15 @@ fn permissions(mode: u32) -> u16 {
     (mode & 0o7777) as u16
 }
 
-/// Get the closest time that an archive can have.
-fn since_epoch(time: SystemTime) -> SystemTime {
-    time.max(SystemTime::UNIX_EPOCH)
+/// Get the time of an entry, if it has one.
+pub fn mtime_of(entry: &mut Entry<impl Read>) -> io::Result<Option<SystemTime>> {
+    let records = entry.pax_extensions()?.into_iter().flatten().flatten();
+    let times = records.filter(|record| record.key_bytes() == b"mtime");
+    let precise = times
+        .last()
+        .and_then(|time| time_of_record(time.value_bytes()));
+    // Python rounds the one in the header, so it can be the next second
+    Ok(precise.or_else(|| mtime_of_header(entry.header())))
 }
 
 /// Whether programs extract an entry as a directory. In the oldest archives, only the slash at the

@@ -725,6 +725,42 @@ fn test_exact_times() -> io::Result<()> {
 }
 
 #[test]
+fn test_times_before_1970() -> io::Result<()> {
+    let time = SystemTime::UNIX_EPOCH - Duration::from_millis(14_182_940_500);
+    let in_whole_seconds = SystemTime::UNIX_EPOCH - Duration::from_secs(14_182_941);
+    let source_dir = TempDir::new()?;
+    fs::write(source_dir.path().join("old"), "old")?;
+    fs::File::open(source_dir.path().join("old"))?.set_modified(time)?;
+
+    for (format, old_time) in [("gnu", in_whole_seconds), ("pax", time)] {
+        let option = format!("--format={format}");
+        let mounted = TestSetup::from_gnu_tar(source_dir.path(), &[&option, "old"])?;
+        let mounted = TestSetup::writable(&fs::read(&mounted.archive_path)?)?;
+        let path = |name: &str| mounted.mount_path.join(name);
+        assert_eq!(fs::metadata(path("old"))?.modified()?, old_time, "{format}");
+
+        fs::rename(path("old"), path("renamed"))?;
+        fs::write(path("new"), "new")?;
+        fs::File::open(path("new"))?.set_modified(time)?;
+        let mounted = mounted.remount()?;
+
+        let extracted = TempDir::new()?;
+        let status = Command::new("tar")
+            .args(["--extract", "--warning=no-timestamp", "--file"])
+            .arg(&mounted.archive_path)
+            .current_dir(&extracted)
+            .status()?;
+        assert!(status.success(), "{format}");
+        let modified = |directory: &Path, name| fs::metadata(directory.join(name))?.modified();
+        assert_eq!(modified(&mounted.mount_path, "renamed")?, old_time);
+        assert_eq!(modified(extracted.path(), "renamed")?, old_time);
+        assert_eq!(modified(&mounted.mount_path, "new")?, time);
+        assert_eq!(modified(extracted.path(), "new")?, in_whole_seconds);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_headers_that_other_programs_have_changed() -> io::Result<()> {
     let time = Duration::new(1_000_000_000, 250_000_000);
     let mounted = TestSetup::writable(&padded_archive()?)?;

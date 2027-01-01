@@ -2,12 +2,13 @@ use super::entry::BLOCK_SIZE;
 use super::state::State;
 use crate::inode::Inode;
 use crate::tartarfs::index::{path_inside_archive, Index, Location, ROOT};
-use crate::tartarfs::item::{ArchiveItem, Content};
+use crate::tartarfs::item::{mtime_of, ArchiveItem, Content};
 use crate::tartarfs::pax_sparse::path_of;
 use crate::tartarfs::skipping_reader::SkippingReader;
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 use tar::Archive;
 
 /// How many paths are told about.
@@ -31,6 +32,7 @@ impl State {
             return Ok(false);
         };
         let mut found = found?;
+        let mtime = mtime_of(&mut found)?;
         let header = found.header();
         let content = entry.start + found.raw_file_position();
         let end = content + found.size().next_multiple_of(BLOCK_SIZE as u64);
@@ -40,7 +42,7 @@ impl State {
             && (is_sparse || entry.is_hard_link || end == entry.end)
             && self
                 .saved_attributes(inode)
-                .is_none_or(|item| has_mtime(header.mtime().ok(), item));
+                .is_none_or(|item| has_mtime(mtime, item));
         if !is_same || self.moved.contains(&inode) {
             return Ok(is_same); // it had another path
         }
@@ -113,8 +115,10 @@ impl State {
     }
 }
 
-/// Whether a file has the time that a header tells, which some programs round up.
-fn has_mtime(header_mtime: Option<u64>, item: &ArchiveItem) -> bool {
-    let mtime = item.mtime_since_epoch().as_secs();
-    header_mtime.is_none_or(|found| found.abs_diff(mtime) <= 1)
+/// Whether a file has the time of an entry, which some programs round up.
+fn has_mtime(mtime: Option<SystemTime>, item: &ArchiveItem) -> bool {
+    mtime.is_none_or(|found| {
+        let rest = found.duration_since(item.mtime);
+        rest.unwrap_or_else(|error| error.duration()) <= Duration::from_secs(1)
+    })
 }
