@@ -201,20 +201,25 @@ impl State {
     pub fn mark_moved(&mut self, inode: Inode, parent: Inode, name: &OsStr) {
         let mut moved = vec![(inode, parent, name.to_owned())];
         while let Some((inode, parent, name)) = moved.pop() {
-            if let Some(item) = self.item_mut(inode) {
-                match item.position(parent, &name) {
-                    Some(0) | None => item.mark_content_moved(),
-                    Some(position) => item.replaced.extend(item.names[position].link.take()),
-                }
-                let hidden = mem::take(&mut item.hidden);
-                item.names_version += 1;
-                self.uncovered.extend(hidden);
-                self.moved.insert(inode);
-            }
-            self.mark_changed(inode);
+            self.replace_entry(inode, parent, &name);
             let children = self.children(inode);
             moved.extend(children.map(|(name, child)| (child, inode, name.to_owned())));
         }
+    }
+
+    /// Have the archive get another entry for a name of an item than the one that it has.
+    pub fn replace_entry(&mut self, inode: Inode, parent: Inode, name: &OsStr) {
+        if let Some(item) = self.item_mut(inode) {
+            match item.position(parent, name) {
+                Some(0) | None => item.mark_content_moved(),
+                Some(position) => item.replaced.extend(item.names[position].link.take()),
+            }
+            let hidden = mem::take(&mut item.hidden);
+            item.names_version += 1;
+            self.uncovered.extend(hidden);
+            self.moved.insert(inode);
+        }
+        self.mark_changed(inode);
     }
 
     /// Where the last entry ends that a directory with a changed item has replaced. It could be a

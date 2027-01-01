@@ -1465,6 +1465,37 @@ fn test_change_original_hard_links() -> io::Result<()> {
 }
 
 #[test]
+fn test_change_a_file_with_a_link_that_has_content() -> io::Result<()> {
+    let mut builder = Builder::new(Vec::new());
+    for (name, entry_type) in [
+        ("file", EntryType::Regular),
+        ("link", EntryType::Link), // as POSIX allows in the pax format
+        ("next", EntryType::Regular),
+    ] {
+        let mut header = Header::new_ustar();
+        header.set_path(name)?;
+        header.set_entry_type(entry_type);
+        header.set_link_name("file")?;
+        header.set_mode(0o644);
+        header.set_size(5);
+        header.set_cksum();
+        builder.append(&header, &b"hello"[..])?;
+    }
+    let mounted = TestSetup::writable(&builder.into_inner()?)?;
+
+    let permissions = PermissionsExt::from_mode(0o600);
+    fs::set_permissions(mounted.mount_path.join("file"), permissions)?;
+
+    let mounted = mounted.remount()?;
+    let expected = describe(&mounted.mount_path)?;
+    for (name, mode) in [("file", 0o600), ("link", 0o600), ("next", 0o644)] {
+        mounted.assert_is_file(name, Some(mode), Some("hello"));
+    }
+    assert_eq!(describe(mounted.extract()?.path())?, expected);
+    Ok(())
+}
+
+#[test]
 fn test_replace_a_link_to_an_older_version() -> io::Result<()> {
     let mut builder = Builder::new(Vec::new());
     for (entry_type, path, content) in [

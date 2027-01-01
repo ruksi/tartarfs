@@ -129,6 +129,14 @@ impl State {
                 self.mark_changed(inode);
             }
         }
+        for (parent, name, link) in index.links() {
+            // a new header can't take the place of one with content after it
+            if link.content < link.end
+                && let Some(inode) = index.child(parent, name)
+            {
+                self.replace_entry(inode, parent, name);
+            }
+        }
     }
 
     /// Get an item to change, which for an original one is a copy that takes its place.
