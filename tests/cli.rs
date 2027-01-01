@@ -1,6 +1,8 @@
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -73,7 +75,8 @@ impl Cli {
     }
 
     fn mounted(&self) -> io::Result<Vec<&Path>> {
-        let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+        let mounts = fs::read("/proc/self/mountinfo")?;
+        let mounts = String::from_utf8_lossy(&mounts); // other tests mount at all kinds of paths
         let mounts: Vec<_> = mounts.lines().map(|line| line.split(' ').nth(4)).collect();
         let paths = self.mount_paths.iter().map(PathBuf::as_path);
         Ok(paths
@@ -389,6 +392,28 @@ fn test_folder_in_an_archive() -> io::Result<()> {
     assert_eq!(cli.read_from(ARCHIVE, "v=1/new.txt")?, b"new");
     assert_eq!(cli.read_from(ARCHIVE, "v=1/b.txt")?, b"hello");
     assert_eq!(cli.read_from(ARCHIVE, "c.txt")?, b"hello");
+    Ok(())
+}
+
+#[test]
+fn test_archive_with_a_name_that_is_not_utf8() -> io::Result<()> {
+    let workspace = TempDir::new()?;
+    let name = |name| OsStr::from_bytes(name);
+    let archive = archive_with_files(&["docs/a.txt"], b"hello")?;
+    fs::write(workspace.path().join(name(b"caf\xe9.tar")), archive)?;
+    for (args, path) in [
+        (&[&b"caf\xe9.tar/docs"[..], b"out"][..], &b"out/a.txt"[..]),
+        (&[b"--into", b".", b"caf\xe9.tar/docs=out"], b"out/a.txt"),
+        (&[b"--into", b".", b"caf\xe9.tar"], b"caf\xe9/docs/a.txt"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tartarfs"));
+        command.args(args.iter().copied().map(name));
+        command.args(["--", "cat"]).arg(name(path));
+
+        let output = command.current_dir(&workspace).output()?;
+
+        assert_eq!(output.stdout, b"hello", "{args:?}");
+    }
     Ok(())
 }
 

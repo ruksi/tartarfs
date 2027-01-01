@@ -1,9 +1,10 @@
 use super::piped::STDIN;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::iter;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "tartarfs [OPTIONS] <TAR[/FOLDER]> <DIRECTORY> [-- <COMMAND>...]
@@ -17,7 +18,7 @@ pub struct Args {
     /// To mount only a folder that's in a tar file, continue the path into it, like alpha.tar/docs.
     /// Use - to read a tar file from a pipe, which copies it to the disk first.
     #[arg(value_name = "PATH", required = true)]
-    paths: Vec<String>,
+    paths: Vec<OsString>,
 
     /// Mount each tar file in this directory, like alpha.tar at DIRECTORY/alpha
     ///
@@ -64,11 +65,13 @@ impl Args {
     pub fn mounts(&self) -> Result<Vec<Mount>, clap::Error> {
         match (&self.into, &self.paths[..]) {
             (Some(directory), archives) => {
-                let mounts = archives.iter().map(|text| Mount::parse(text, directory));
+                let mounts = archives.iter();
+                let mounts = mounts.map(|text| Mount::parse(text.as_bytes(), directory));
                 mounts.collect()
             }
             (None, [text, target]) => {
-                let (archive, folder) = split_archive(text, &['/']).unwrap_or((text, ""));
+                let text = text.as_bytes();
+                let (archive, folder) = split_archive(text, b"/").unwrap_or((text, b""));
                 Ok(vec![Mount {
                     archive: archive_path(archive),
                     places: vec![Place::new(folder, target.into())],
@@ -87,26 +90,26 @@ impl Args {
 
 impl Mount {
     /// Parse `archive/folder=name`, where only the archive is required.
-    fn parse(text: &str, directory: &Path) -> Result<Self, clap::Error> {
-        let (archive, rest) = split_archive(text, &['/', '='])
-            .or_else(|| Some(text.split_at(text.rfind('=')?))) // it doesn't exist
-            .unwrap_or((text, ""));
+    fn parse(text: &[u8], directory: &Path) -> Result<Self, clap::Error> {
+        let (archive, rest) = split_archive(text, b"/=")
+            .or_else(|| Some(text.split_at(positions_from_end(text, b"=").next()?))) // it doesn't exist
+            .unwrap_or((text, b""));
         let archive = archive_path(archive);
-        let places: Vec<_> = match rest.strip_prefix('=') {
-            Some(name) => vec![("", name)],
+        let places: Vec<_> = match rest.strip_prefix(b"=") {
+            Some(name) => vec![(&b""[..], name)],
             None => {
-                let named = rest.rmatch_indices('=');
-                let named = named.map(|(end, _)| (&rest[..end], &rest[end + 1..]));
-                let folder = rest.trim_end_matches('/');
-                let unnamed = (folder, default_name(&archive, folder));
+                let named = positions_from_end(rest, b"=");
+                let named = named.map(|end| (&rest[..end], &rest[end + 1..]));
+                let unnamed = (rest, default_name(&archive, rest));
                 iter::once(unnamed).chain(named).collect()
             }
         };
         let places = places.into_iter().filter(|(_, name)| !name.is_empty());
         let places: Vec<_> = places
-            .map(|(folder, name)| Place::new(folder, directory.join(name)))
+            .map(|(folder, name)| Place::new(folder, directory.join(OsStr::from_bytes(name))))
             .collect();
         if places.is_empty() {
+            let text = OsStr::from_bytes(text).display();
             let message = format!("a name is missing at the end of {text}");
             return Err(Args::command().error(ErrorKind::InvalidValue, message));
         }
@@ -121,8 +124,8 @@ impl Mount {
 }
 
 impl Place {
-    fn new(folder: &str, target: PathBuf) -> Self {
-        let folder = folder.trim_matches('/').into();
+    fn new(folder: &[u8], target: PathBuf) -> Self {
+        let folder = OsStr::from_bytes(without_outer_slashes(folder)).into();
         Place { folder, target }
     }
 
@@ -131,28 +134,48 @@ impl Place {
     }
 }
 
-fn archive_path(text: &str) -> PathBuf {
-    PathBuf::from(if text == "-" { STDIN } else { text })
+fn archive_path(text: &[u8]) -> PathBuf {
+    let text = if text == b"-" { STDIN.as_bytes() } else { text };
+    PathBuf::from(OsStr::from_bytes(text))
 }
 
-fn default_name<'a>(archive: &'a Path, folder: &'a str) -> &'a str {
-    if let Some((_, name)) = folder.rsplit_once('/') {
+fn default_name<'a>(archive: &'a Path, folder: &'a [u8]) -> &'a [u8] {
+    let folder = without_outer_slashes(folder);
+    if let Some(name) = folder.rsplit(|byte| *byte == b'/').next()
+        && !name.is_empty()
+    {
         return name;
     }
-    let name = archive.file_name().and_then(|name| name.to_str());
-    let name = name.unwrap_or("."); // it's a directory, which can't be opened
-    match name.strip_suffix(".tar") {
+    let name = archive.file_name().map(OsStr::as_bytes);
+    let name = name.unwrap_or(b"."); // it's a directory, which can't be opened
+    match name.strip_suffix(b".tar") {
         Some(stem) if !stem.is_empty() => stem,
         _ => name,
     }
 }
 
+fn without_outer_slashes(mut path: &[u8]) -> &[u8] {
+    while let [b'/', rest @ ..] | [rest @ .., b'/'] = path {
+        path = rest;
+    }
+    path
+}
+
 /// Split what's about the inside of an archive from its path, which has to exist, as that can have
 /// any of the separators too.
-fn split_archive<'a>(text: &'a str, separators: &[char]) -> Option<(&'a str, &'a str)> {
-    let ends = text.rmatch_indices(separators).map(|(end, _)| end);
-    let mut ends = iter::once(text.len()).chain(ends);
-    let is_archive = |path: &str| fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir());
+fn split_archive<'a>(text: &'a [u8], separators: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let mut ends = iter::once(text.len()).chain(positions_from_end(text, separators));
+    let is_archive = |path: &[u8]| {
+        let metadata = fs::metadata(OsStr::from_bytes(path));
+        metadata.is_ok_and(|metadata| !metadata.is_dir())
+    };
     let end = ends.find(|end| is_archive(&text[..*end]))?;
     Some(text.split_at(end))
+}
+
+/// Where a text has any of some characters, starting with the last one.
+fn positions_from_end(text: &[u8], characters: &[u8]) -> impl Iterator<Item = usize> {
+    let positions = text.iter().enumerate().rev();
+    let positions = positions.filter(|(_, byte)| characters.contains(byte));
+    positions.map(|(position, _)| position)
 }
