@@ -16,10 +16,15 @@ impl TartarFS {
             return reply.error(Errno::ENOSYS);
         };
         debug!("open(inode={}, flags={:#x})", inode.0, flags);
-        let is_truncating = flags.0 & libc::O_TRUNC != 0;
         let opened = self
             .check_access(req, inode, access_for(flags))
-            .and_then(|()| changes.open(inode, is_for_writing(flags), is_truncating));
+            .and_then(|()| changes.open(inode, is_for_writing(flags)))
+            .and_then(|()| match flags.0 & libc::O_TRUNC != 0 {
+                true => changes
+                    .empty(inode, req.uid() == Some(0))
+                    .inspect_err(|_| changes.close(inode, is_for_writing(flags))),
+                false => Ok(()),
+            });
         match opened {
             Ok(()) => reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
             Err(e) => reply.error(e),

@@ -613,6 +613,20 @@ fn test_change_attributes() -> io::Result<()> {
 }
 
 #[test]
+fn test_emptying_a_file_takes_away_the_setuid_bit() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("original/note.txt");
+    // without the permission to run it, the setgid bit is for locking
+    for (before, after) in [(0o6755, 0o755), (0o2644, 0o2644)] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(before))?;
+        fs::File::create(&path)?;
+
+        assert_eq!(fs::metadata(&path)?.mode() & 0o7777, after, "{before:o}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_permissions_of_other_owners_apply_to_us() -> io::Result<()> {
     let mut builder = Builder::new(Vec::new());
     for (path, mode) in [

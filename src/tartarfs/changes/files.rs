@@ -1,7 +1,7 @@
 use super::disk_space::Need;
 use super::state::{Item, State};
 use super::writer::{Request, Urgency};
-use super::Changes;
+use super::{Changes, NewAttributes};
 use crate::inode::Inode;
 use crate::tartarfs::disk::{self, ReadAt};
 use crate::tartarfs::item::{ArchiveItem, Content};
@@ -86,23 +86,13 @@ impl Changes {
         Ok(attributes)
     }
 
-    pub fn open(
-        &self,
-        inode: Inode,
-        is_for_writing: bool,
-        is_truncating: bool,
-    ) -> Result<(), Errno> {
+    pub fn open(&self, inode: Inode, is_for_writing: bool) -> Result<(), Errno> {
         let mut state = match is_for_writing {
             true => self.changeable_state()?,
             false => self.state_mut(),
         };
         state.attributes(inode).ok_or(Errno::ENOENT)?;
         state.open(inode, is_for_writing);
-        drop(state);
-        if is_truncating && let Err(e) = self.resize(inode, 0) {
-            self.close(inode, is_for_writing);
-            return Err(e);
-        }
         Ok(())
     }
 
@@ -160,6 +150,21 @@ impl Changes {
 
     pub fn resize(&self, inode: Inode, size: u64) -> Result<(), Errno> {
         self.edit(inode, Edit::Resize { size })
+    }
+
+    /// Empty a file that is being opened. The kernel doesn't take away the setuid bit then, as it does
+    /// before writing to a file.
+    pub fn empty(&self, inode: Inode, is_by_root: bool) -> Result<(), Errno> {
+        self.resize(inode, 0)?;
+        let attributes = self.attributes(inode).ok_or(Errno::ENOENT)?;
+        let new = NewAttributes {
+            mode: Some(without_setuid(attributes.perm).into()),
+            ..NewAttributes::default()
+        };
+        match is_by_root {
+            true => Ok(()),
+            false => self.change(inode, &new),
+        }
     }
 
     fn edit(&self, inode: Inode, edit: Edit) -> Result<(), Errno> {
@@ -252,6 +257,16 @@ impl Changes {
         }
         state.mark_changed(inode);
         self.save_soon(state);
+    }
+}
+
+/// Take away the setuid and setgid bits from a mode as Linux does when a file changes. Without the
+/// permission for the group to run it, the setgid bit means something else.
+fn without_setuid(mode: u16) -> u16 {
+    let (setuid, setgid) = (libc::S_ISUID as u16, libc::S_ISGID as u16);
+    match mode & libc::S_IXGRP as u16 {
+        0 => mode & !setuid,
+        _ => mode & !(setuid | setgid),
     }
 }
 
