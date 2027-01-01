@@ -5,6 +5,7 @@ use crate::tartarfs::item::{ArchiveItem, Children};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::mem;
+use std::path::Path;
 use std::sync::Arc;
 
 /// What the archive had when it was mounted.
@@ -84,10 +85,10 @@ impl Original {
         inodes.filter(|inode| !self.deleted.contains(inode))
     }
 
-    /// What every path in the archive starts with. GNU tar can't tell that an item is in a directory
+    /// What the archive has before a path inside it. GNU tar can't tell that an item is in a directory
     /// if only one of them has it.
-    pub fn path_start(&self) -> &'static str {
-        self.index.path_start()
+    pub fn path_start(&self, path: &Path) -> Arc<[u8]> {
+        self.index.path_start(path)
     }
 
     pub fn delete(&mut self, inode: Inode) {

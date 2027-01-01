@@ -15,6 +15,7 @@ use std::iter;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// An item as it was when saving it started.
 pub struct Unsaved {
@@ -22,7 +23,7 @@ pub struct Unsaved {
     pub version: Version,
     pub names_version: u64,
     pub path: PathBuf,
-    path_start: &'static str,
+    path_start: Arc<[u8]>,       // in the archive, like the ones of the links
     pub entry: Option<Location>, // the version that the archive has
     hidden: Vec<Location>,
     hidden_above: u64, // where the last older version of a directory that it's in ends
@@ -38,6 +39,7 @@ pub struct Unsaved {
 
 struct HardLink {
     path: PathBuf,
+    path_start: Arc<[u8]>,
     entry: Option<Location>,
 }
 
@@ -70,17 +72,20 @@ impl State {
         let item = self.items.get(&inode)?;
         let is_covered = self.detached.contains(&inode);
         let links = item.names.iter().skip(1).map(|name| {
+            let path = self.path_in(name.parent, &name.name)?;
             Some(HardLink {
-                path: self.path_in(name.parent, &name.name)?,
+                path_start: self.original.path_start(&path),
+                path,
                 entry: name.link.clone(),
             })
         });
+        let path = self.path(inode)?;
         Some(Unsaved {
             inode,
             version: item.current_version(),
             names_version: item.names_version,
-            path: self.path(inode)?,
-            path_start: self.original.path_start(),
+            path_start: self.original.path_start(&path),
+            path,
             entry: item.entry.clone(),
             hidden: item.hidden.clone(),
             hidden_above: self.end_of_hidden_above(inode),
@@ -449,7 +454,8 @@ impl Unsaved {
         old_header: Option<&OldHeader>,
         archive_file: &File,
     ) -> io::Result<Vec<u8>> {
-        let (path, target) = (self.archived(&link.path), self.archived(&self.path));
+        let path = archived(&link.path_start, &link.path);
+        let target = archived(&self.path_start, &self.path);
         let old = self.read_old_header(link.entry.as_ref(), archive_file)?;
         let item = &self.version.attributes;
         Ok(encode_hard_link(
@@ -462,14 +468,9 @@ impl Unsaved {
     }
 
     fn encode_header(&self, old_header: Option<&OldHeader>) -> io::Result<Vec<u8>> {
-        let path = self.archived(&self.path);
+        let path = archived(&self.path_start, &self.path);
         let is_content_new = self.staged.is_some();
         encode_header(path, &self.version.attributes, old_header, is_content_new)
-    }
-
-    /// A path as the archive has it.
-    fn archived(&self, path: &Path) -> Vec<u8> {
-        [self.path_start.as_bytes(), path.as_os_str().as_bytes()].concat()
     }
 
     fn old_header(&self, archive_file: &File) -> io::Result<Option<OldHeader>> {
@@ -513,6 +514,11 @@ impl Unsaved {
             _ => 0,
         }
     }
+}
+
+/// A path as the archive has it.
+fn archived(path_start: &[u8], path: &Path) -> Vec<u8> {
+    [path_start, path.as_os_str().as_bytes()].concat()
 }
 
 /// Whether at least half of a file stays as it was.

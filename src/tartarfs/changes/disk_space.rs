@@ -24,8 +24,8 @@ const LEFT_FREE: u64 = 4 * 1024 * 1024;
 /// The most that an entry usually takes in addition to its content, with a long name and records.
 const LARGEST_ENTRY_SIZE: u64 = 3 * 1024;
 
-/// How long a path can be so that a header has room for it, also after the `./` that some start with.
-const LONGEST_SHORT_PATH: usize = 97;
+/// How long a path can be so that a header has room for it, also with a slash at the end.
+const LONGEST_SHORT_PATH: usize = 99;
 
 /// How often to save everything for a change that there's no space for, as others can take what this
 /// frees.
@@ -309,7 +309,10 @@ impl State {
         }
         let is_long = |parent, name| {
             let path = self.path_in(parent, name);
-            path.is_some_and(|path| path.as_os_str().len() > LONGEST_SHORT_PATH)
+            path.is_some_and(|path| {
+                let start = self.original.path_start(&path);
+                start.len() + path.as_os_str().len() > LONGEST_SHORT_PATH
+            })
         };
         let is_being_saved = self.archive_end.is_none() && self.unsaved.contains(&inode);
         if !is_being_saved && !is_long(parent, name) && !is_long(new_parent, new_name) {

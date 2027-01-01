@@ -10,8 +10,10 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use tar::{Archive, Entry, EntryType};
 use tracing::debug;
 
@@ -53,6 +55,14 @@ struct Separators {
     of_directories: HashMap<Inode, Vec<Location>>,
 }
 
+/// What paths have before the names in them, like `/` or `./`.
+#[derive(Default)]
+struct PathStarts {
+    first: Option<Arc<[u8]>>,
+    of_root: Option<Arc<[u8]>>,
+    others: HashMap<OsString, Arc<[u8]>>, // by the first name, for the ones that differ
+}
+
 /// What a hard link points to.
 struct LinkTarget {
     inode: Inode,
@@ -74,7 +84,7 @@ pub struct Index {
     placeholders: HashMap<Inode, Location>, // that have an inode as nothing has replaced them yet
     postponed: HashSet<Inode>,              // whose entries tartarfs was going to erase
     separators: Separators,
-    path_start: Option<&'static str>,
+    path_starts: PathStarts,
     has_broken_links: bool,
     end: u64,
 }
@@ -97,7 +107,7 @@ impl Index {
             placeholders: HashMap::new(),
             postponed: HashSet::new(),
             separators: Separators::default(),
-            path_start: None,
+            path_starts: PathStarts::default(),
             has_broken_links: false,
             end: 0,
         };
@@ -148,10 +158,20 @@ impl Index {
         &self.comments
     }
 
-    /// What paths start with, going by the first one. It's `./` in archives of a whole directory.
-    pub fn path_start(&self) -> &'static str {
-        let has_root = self.entry(ROOT).is_some();
-        self.path_start.unwrap_or(if has_root { "./" } else { "" })
+    /// What the archive has before a path inside it, going by others with the same first name or else
+    /// by the first one. It's `./` in archives of a whole directory.
+    pub fn path_start(&self, path: &Path) -> Arc<[u8]> {
+        let PathStarts {
+            first,
+            of_root,
+            others,
+        } = &self.path_starts;
+        let first = first.as_ref().or(of_root.as_ref());
+        let start = match path.iter().next() {
+            Some(name) => others.get(name).or(first),
+            None => of_root.as_ref().or(first),
+        };
+        start.cloned().unwrap_or_default()
     }
 
     /// Whether there are hard links to something else than a file.
@@ -293,14 +313,11 @@ impl Index {
         debug!("Found archive item: {}", path.display());
 
         let names = names_inside_archive(&path);
+        self.add_path_start(&path, names.first().copied());
         let Some((name, ancestors)) = names.split_last() else {
             let item = ArchiveItem::from_entry(entry, archive_file)?;
             return self.add_directory(ROOT, item, location, entry, archive_file);
         };
-        self.path_start.get_or_insert(match path.starts_with(".") {
-            true => "./",
-            false => "",
-        });
 
         let target = match location.is_hard_link {
             true => Some(link_target(entry)?),
@@ -370,6 +387,24 @@ impl Index {
         }
         self.entries[inode.0 as usize - 1] = Some(location);
         Ok(())
+    }
+
+    fn add_path_start(&mut self, path: &Path, first_name: Option<&OsStr>) {
+        let start = path_start(path);
+        let Some(name) = first_name else {
+            let start = match start {
+                b"" => b"./"[..].into(),
+                start if start.ends_with(b"/") => start.into(),
+                start => [start, b"/"].concat().into(),
+            };
+            self.path_starts.of_root = Some(start);
+            return;
+        };
+        let first = self.path_starts.first.get_or_insert_with(|| start.into());
+        if **first != *start && self.child(ROOT, name).is_none() {
+            let others = &mut self.path_starts.others;
+            others.insert(name.to_owned(), start.into());
+        }
     }
 
     /// Set aside what tartarfs has left before another version of a file. If it has content, that was
@@ -617,6 +652,22 @@ fn end_of_entry(entry: &Entry<impl Read>, archive_file: &File) -> io::Result<u64
     };
     let end = end.unwrap_or(entry.raw_file_position());
     Ok(end.next_multiple_of(BLOCK_SIZE))
+}
+
+/// What a path has before the names that it's looked up by.
+fn path_start(path: &Path) -> &[u8] {
+    let path = path.as_os_str().as_bytes();
+    let mut position = 0;
+    let mut start = None;
+    for part in path.split(|byte| *byte == b'/') {
+        match part {
+            b".." => start = None,
+            b"" | b"." => {}
+            _ => start = start.or(Some(position)),
+        }
+        position += part.len() + 1;
+    }
+    &path[..start.unwrap_or(path.len())]
 }
 
 /// The path that the names of an item make up.

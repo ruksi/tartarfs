@@ -3,7 +3,7 @@ use super::entry::{encode_comment, MAX_COMMENT_SIZE};
 use crate::tartarfs::index::ERASED_LABEL;
 use crate::test_utils::{write_sparse_file, TestSetup};
 use crate::{Backlog, TartarFS};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CString, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -1109,6 +1109,44 @@ fn test_add_to_original_directories() -> io::Result<()> {
             PermissionsExt::from_mode(0o755),
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn test_keep_how_paths_start() -> io::Result<()> {
+    let source_dir = TempDir::new()?;
+    let folder = source_dir.path().join("folder");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("old.txt"), "old")?;
+    fs::write(source_dir.path().join("relative.txt"), "old")?;
+    let args = ["-P", "relative.txt", folder.to_str().unwrap()];
+    let archived = TestSetup::from_gnu_tar(source_dir.path(), &args)?;
+    let mounted = TestSetup::writable(&fs::read(&archived.archive_path)?)?;
+
+    let inside_mount = mounted.mount_path.join(folder.strip_prefix("/").unwrap());
+    fs::write(mounted.mount_path.join("relative.txt"), "changed")?;
+    fs::write(inside_mount.join("new.txt"), "new")?;
+    fs::write(inside_mount.join("old.txt"), "changed")?;
+    fs::hard_link(inside_mount.join("old.txt"), inside_mount.join("link.txt"))?;
+
+    let mounted = mounted.remount()?;
+    let mut paths = BTreeSet::new();
+    for entry in Archive::new(fs::File::open(&mounted.archive_path)?).entries()? {
+        let entry = entry?;
+        if !entry.header().entry_type().is_pax_global_extensions() {
+            let target = entry.link_name()?.map(|target| target.into_owned());
+            paths.insert((entry.path()?.into_owned(), target));
+        }
+    }
+    let path = |name: &str| folder.join(name);
+    let expected = [
+        (PathBuf::from("relative.txt"), None),
+        (folder.clone(), None),
+        (path("link.txt"), Some(path("old.txt"))),
+        (path("new.txt"), None),
+        (path("old.txt"), None),
+    ];
+    assert_eq!(paths, BTreeSet::from(expected));
     Ok(())
 }
 
