@@ -648,6 +648,25 @@ fn test_change_only_the_access_time() -> io::Result<()> {
 }
 
 #[test]
+fn test_give_files_only_to_our_own_groups() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("original/note.txt");
+    let groups = Command::new("id").arg("-G").output()?;
+    let groups = String::from_utf8_lossy(&groups.stdout);
+    let groups: Vec<u32> = groups.split_whitespace().flat_map(str::parse).collect();
+    let other = (0..).find(|group| !groups.contains(group));
+
+    for group in groups {
+        chown(&path, None, Some(group))?;
+        assert_eq!(fs::metadata(&path)?.gid(), group);
+    }
+    let given_away = chown(&path, None, other);
+
+    assert_eq!(given_away.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    Ok(())
+}
+
+#[test]
 fn test_permissions_of_other_owners_apply_to_us() -> io::Result<()> {
     let mut builder = Builder::new(Vec::new());
     for (path, mode) in [

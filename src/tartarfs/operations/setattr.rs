@@ -17,11 +17,7 @@ impl TartarFS {
     ) {
         debug!("setattr(inode={})", inode.0);
         let changed = self.changes().and_then(|changes| {
-            // `cp` tries this, and couldn't go on with a file that belongs to somebody else
-            let owner = self.attributes(inode).map(|attributes| attributes.uid);
-            if req.uid() != Some(0) && new.uid.is_some() && new.uid != owner {
-                return Err(Errno::EPERM);
-            }
+            self.check_new_owner(req, inode, &new)?;
             if size.is_some() && file.is_none() {
                 self.check_access(req, inode, AccessFlags::W_OK)?;
             }
