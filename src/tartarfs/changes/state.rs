@@ -163,11 +163,19 @@ impl State {
         if inode == ROOT {
             return Some(PathBuf::new());
         }
-        let (parent, name) = match self.items.get(&inode) {
-            Some(item) => item.names.first().map(|n| (n.parent, n.name.as_os_str()))?,
-            None => self.original.names(inode).next()?,
-        };
+        let (parent, name) = self.first_name(inode)?;
         self.path_in(parent, name)
+    }
+
+    /// The name that the archive has the content with, and the directory that it's in.
+    pub fn first_name(&self, inode: Inode) -> Option<(Inode, &OsStr)> {
+        match self.items.get(&inode) {
+            Some(item) => {
+                let first = item.names.first()?;
+                Some((first.parent, first.name.as_os_str()))
+            }
+            None => self.original.names(inode).next(),
+        }
     }
 
     pub fn path_in(&self, parent: Inode, name: &OsStr) -> Option<PathBuf> {

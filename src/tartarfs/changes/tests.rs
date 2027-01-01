@@ -2468,13 +2468,15 @@ fn test_write_in_parallel() -> io::Result<()> {
     Ok(())
 }
 
+const DISK_SIZE: u64 = 20_000_000;
+
+/// The free space on a made-up disk that has only the archive.
+fn free_space(archive_file: &fs::File) -> io::Result<u64> {
+    Ok(DISK_SIZE.saturating_sub(archive_file.metadata()?.blocks() * 512))
+}
+
 #[test]
 fn test_refuse_what_does_not_fit_on_the_disk() -> io::Result<()> {
-    const DISK_SIZE: u64 = 20_000_000;
-    fn free_space(archive_file: &fs::File) -> io::Result<u64> {
-        Ok(DISK_SIZE.saturating_sub(archive_file.metadata()?.blocks() * 512))
-    }
-
     for file_size in [4_000, 1_500_000] {
         let backlog = Backlog::with_free_space(free_space);
         let mounted = TestSetup::writable_with(&padded_archive()?, backlog)?;
@@ -2509,6 +2511,28 @@ fn test_refuse_what_does_not_fit_on_the_disk() -> io::Result<()> {
             let name = number.to_string();
             mounted.assert_is_file(&name, None, Some(&content(number)));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_refuse_to_move_a_folder_that_does_not_fit_on_the_disk() -> io::Result<()> {
+    let backlog = Backlog::with_free_space(free_space);
+    let mounted = TestSetup::writable_with(&padded_archive()?, backlog)?;
+    let path = |name: &str| mounted.mount_path.join(name);
+    let content = "x".repeat(3_000_000);
+    fs::create_dir(path("folder"))?;
+    for name in ["folder/1", "folder/2", "folder/3"] {
+        write_synced(path(name), &content)?;
+    }
+
+    // every file in it needs a new entry for a path that is too long for a header
+    let moved = fs::rename(path("folder"), path(&"long".repeat(50)));
+    assert_eq!(moved.unwrap_err().kind(), ErrorKind::StorageFull);
+    fs::rename(path("folder"), path("moved"))?;
+    let mounted = mounted.remount()?;
+    for name in ["moved/1", "moved/2", "moved/3"] {
+        mounted.assert_is_file(name, None, Some(&content));
     }
     Ok(())
 }

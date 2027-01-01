@@ -138,6 +138,11 @@ impl Need {
 
     /// For a change that also works on a full disk, as it's usually made in place.
     pub const NOTHING: Self = Need { most: 0, in_gap: 0 };
+
+    fn add(&mut self, other: Need) {
+        self.most += other.most;
+        self.in_gap += other.in_gap;
+    }
 }
 
 impl Changes {
@@ -287,8 +292,7 @@ impl State {
         })
     }
 
-    /// The space that moving an item takes, which is none unless its header has another size then, or
-    /// it's just being saved with the old path.
+    /// The space that moving an item takes, with everything that is in it.
     pub fn space_for_move(
         &self,
         (parent, name): (Inode, &OsStr),
@@ -307,23 +311,49 @@ impl State {
                 in_gap: u64::MAX,
             });
         }
-        let is_long = |parent, name| {
-            let path = self.path_in(parent, name);
-            path.is_some_and(|path| {
-                let start = self.original.path_start(&path);
-                start.len() + path.as_os_str().len() > LONGEST_SHORT_PATH
-            })
+        let length = |parent, name| {
+            let path = self.path_in(parent, name).ok_or(Errno::ENOENT)?;
+            let start = self.original.path_start(&path);
+            Ok::<_, Errno>(start.len() + path.as_os_str().len())
+        };
+        let longest = length(parent, name)?.max(length(new_parent, new_name)?);
+        let mut need = Need::NOTHING;
+        let mut moving = vec![(inode, parent, name, longest)];
+        while let Some((inode, parent, name, longest)) = moving.pop() {
+            need.add(self.space_for_new_path(inode, (parent, name), longest));
+            let children = self.children(inode);
+            moving.extend(children.map(|(name, child)| {
+                let longest = longest + 1 + name.len();
+                (child, inode, name, longest)
+            }));
+        }
+        Ok(need)
+    }
+
+    /// The space that giving an item another path takes, which is none unless its header has another
+    /// size then, it has hard links, or it's just being saved with the old path.
+    fn space_for_new_path(
+        &self,
+        inode: Inode,
+        name: (Inode, &OsStr),
+        longest: usize, // of the old and the new path
+    ) -> Need {
+        let Some(attributes) = self.attributes(inode) else {
+            return Need::NOTHING;
         };
         let is_being_saved = self.archive_end.is_none() && self.unsaved.contains(&inode);
-        if !is_being_saved && !is_long(parent, name) && !is_long(new_parent, new_name) {
-            return Ok(Need::NOTHING);
+        if longest <= LONGEST_SHORT_PATH && attributes.links == 1 && !is_being_saved {
+            return Need::NOTHING;
         }
-        let attributes = self.attributes(inode).ok_or(Errno::ENOENT)?;
-        let size = content_size(&attributes.content);
-        Ok(Need {
-            most: LARGEST_ENTRY_SIZE + size,
+        // the links point to the name that the archive has the content with
+        let size = match self.first_name(inode) == Some(name) || is_being_saved {
+            true => content_size(&attributes.content),
+            false => 0,
+        };
+        Need {
+            most: LARGEST_ENTRY_SIZE * u64::from(attributes.links) + size,
             in_gap: entry_size(size),
-        })
+        }
     }
 }
 
