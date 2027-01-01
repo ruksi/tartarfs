@@ -98,6 +98,8 @@ The [README](README.md) has what you need to know before using TartarFS. These a
   extract the tar file only see whole seconds of what you add or change.
 - Hard links whose file isn't in the tar file are left out, and you get a warning when you mount it. With `--write`, they
   are erased once you change something.
+- Files and folders with names of over 1024 bytes stay in the tar file, but you can't see them in the directory. You get
+  a warning when you mount it, and can't delete a folder that has one.
 - You can add pipes but not sockets, which tar files can't have. Adding devices needs root, as in any other directory.
 - Devices can't be opened in the directory, not even by root. They work once you extract them from the tar file.
 

@@ -26,6 +26,10 @@ pub const VOLUME_LABEL: u8 = b'V';
 /// How many symlinks can lead from one to another, which is as many as Linux follows.
 const MOST_SYMLINKS: usize = 40;
 
+/// The longest name that Linux takes from a FUSE filesystem, in bytes. It doesn't list a directory
+/// at all that has a longer one.
+pub const LONGEST_LISTED_NAME: usize = 1024;
+
 /// The name of deleted entries that are being erased.
 pub const ERASED_LABEL: &str = "erased by tartarfs";
 
@@ -86,6 +90,7 @@ pub struct Index {
     separators: Separators,
     path_starts: PathStarts,
     has_broken_links: bool,
+    has_unlisted_names: bool,
     end: u64,
 }
 
@@ -109,6 +114,7 @@ impl Index {
             separators: Separators::default(),
             path_starts: PathStarts::default(),
             has_broken_links: false,
+            has_unlisted_names: false,
             end: 0,
         };
         let mut archive = Archive::new(SkippingReader::new(archive_file));
@@ -177,6 +183,11 @@ impl Index {
     /// Whether there are hard links to something else than a file.
     pub fn has_broken_links(&self) -> bool {
         self.has_broken_links
+    }
+
+    /// Whether there are names that are too long to list.
+    pub fn has_unlisted_names(&self) -> bool {
+        self.has_unlisted_names
     }
 
     /// Where erasing entries was interrupted.
@@ -568,6 +579,7 @@ impl Index {
     }
 
     fn add_name(&mut self, parent: Inode, name: &OsStr, inode: Inode) {
+        self.has_unlisted_names |= name.len() > LONGEST_LISTED_NAME;
         let Content::Directory(children) = &mut self.get_mut(parent).content else {
             unreachable!("a parent is always a directory");
         };

@@ -351,18 +351,23 @@ fn open(mount: &Mount, backlog: Option<Arc<Backlog>>) -> io::Result<(&Place, Tar
     };
     let mut filesystem =
         opened.map_err(|e| describe(e, format!("cannot {action} {}", archive.display())))?;
-    if !filesystem.has_end_marker()? {
+    let warnings = [
         // some programs leave it out, so this can also be fine
-        let archive = archive.display();
-        print_status(&format!(
-            "warning: {archive} has no end marker, so a part of it can be missing"
-        ));
-    }
-    if filesystem.has_broken_links() {
-        let archive = archive.display();
-        print_status(&format!(
-            "warning: {archive} has hard links to files that aren't in it, so they are left out"
-        ));
+        (
+            !filesystem.has_end_marker()?,
+            "has no end marker, so a part of it can be missing",
+        ),
+        (
+            filesystem.has_broken_links(),
+            "has hard links to files that aren't in it, so they are left out",
+        ),
+        (
+            filesystem.has_unlisted_names(),
+            "has names of over 1024 bytes, which Linux can't show",
+        ),
+    ];
+    for (_, warning) in warnings.iter().filter(|(applies, _)| *applies) {
+        print_status(&format!("warning: {} {warning}", archive.display()));
     }
     let mut places = places.iter();
     let place = places.find(|place| filesystem.show_directory(&place.folder));

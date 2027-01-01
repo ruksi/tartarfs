@@ -148,6 +148,11 @@ impl TartarFS {
         self.index.has_broken_links()
     }
 
+    /// Whether the archive has names that are too long to show.
+    pub(crate) fn has_unlisted_names(&self) -> bool {
+        self.index.has_unlisted_names()
+    }
+
     /// Get how to mount it, with the name that programs like `df` show.
     pub(crate) fn mount_config(&self, name: &str) -> Config {
         let mut config = Config::default();
@@ -494,6 +499,23 @@ mod tests {
 
         assert_eq!(mounted.list(""), [name]);
         assert_eq!(fs::read(mounted.mount_path.join(name))?, b"latin-1");
+        Ok(())
+    }
+
+    #[test]
+    fn test_name_that_is_too_long_to_list() -> std::io::Result<()> {
+        let longest = "long".repeat(256);
+        let too_long = "long".repeat(257);
+        let names = [&longest, "note.txt", &too_long].map(OsString::from);
+        let mut header = Header::new_gnu();
+        header.set_size(0);
+        let mut builder = Builder::new(Vec::new());
+        for name in &names {
+            builder.append_data(&mut header, name, std::io::empty())?;
+        }
+        let mounted = TestSetup::from_archive(&builder.into_inner()?)?;
+
+        assert_eq!(mounted.list(""), names[..2]);
         Ok(())
     }
 
