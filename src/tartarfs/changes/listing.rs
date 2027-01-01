@@ -6,8 +6,9 @@ use std::ffi::OsStr;
 
 impl Changes {
     /// Get a handle to list a directory with.
-    pub fn open_directory(&self) -> u64 {
+    pub fn open_directory(&self, inode: Inode) -> u64 {
         let mut state = self.state_mut();
+        state.open(inode, false);
         state.last_listing += 1;
         let (listing, last_position) = (state.last_listing, state.last_position);
         // the kernel can have the start from an earlier listing, and only ask for the rest
@@ -15,8 +16,11 @@ impl Changes {
         listing
     }
 
-    pub fn close_directory(&self, listing: u64) {
-        self.state_mut().listings.remove(&listing);
+    pub fn close_directory(&self, inode: Inode, listing: u64) {
+        let mut state = self.state_mut();
+        state.listings.remove(&listing);
+        state.close(inode, false);
+        state.forget_if_deleted(inode);
     }
 
     /// Go through a directory after a position, until told to stop.

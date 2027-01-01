@@ -2529,6 +2529,21 @@ fn test_delete_an_open_file() -> io::Result<()> {
 }
 
 #[test]
+fn test_delete_an_open_directory() -> io::Result<()> {
+    let mounted = TestSetup::writable(&padded_archive()?)?;
+    let path = mounted.mount_path.join("original");
+    let directory = fs::File::open(&path)?;
+
+    fs::remove_dir_all(&path)?;
+    fs::File::open(&mounted.mount_path)?.sync_all()?;
+
+    assert_eq!(directory.metadata()?.nlink(), 0);
+    let size = end_of_entries(&mounted.archive_path)?;
+    assert_eq!(size, 0, "the archive still has the directory");
+    Ok(())
+}
+
+#[test]
 fn test_archive_without_deleted_files_that_are_open() -> io::Result<()> {
     let mounted = TestSetup::writable(&padded_archive()?)?;
     let path = |name: &str| mounted.mount_path.join(name);

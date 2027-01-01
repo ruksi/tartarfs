@@ -110,7 +110,7 @@ impl Changes {
                 items: HashMap::new(),
                 access_times: HashMap::new(),
                 children: HashMap::new(),
-                open_files: HashMap::new(),
+                open_items: HashMap::new(),
                 last_inode: Inode(index.len() as u64),
                 last_position: 0,
                 listings: HashMap::new(),
@@ -340,7 +340,7 @@ impl Changes {
 fn check_new_name(state: &State, parent: Inode, name: &OsStr) -> Result<(), Errno> {
     if name.len() > LONGEST_NAME {
         Err(Errno::ENAMETOOLONG)
-    } else if !state.is_directory(parent) {
+    } else if !state.is_directory(parent) || state.is_deleted(parent) {
         Err(Errno::ENOENT)
     } else if state.child(parent, name).is_some() {
         Err(Errno::EEXIST)

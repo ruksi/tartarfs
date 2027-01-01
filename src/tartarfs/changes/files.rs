@@ -270,14 +270,14 @@ fn without_setuid(mode: u16) -> u16 {
 }
 
 impl State {
-    fn open(&mut self, inode: Inode, is_for_writing: bool) {
-        let handles = self.open_files.entry(inode).or_default();
+    pub fn open(&mut self, inode: Inode, is_for_writing: bool) {
+        let handles = self.open_items.entry(inode).or_default();
         handles.count += 1;
         handles.for_writing += u32::from(is_for_writing);
     }
 
-    fn close(&mut self, inode: Inode, is_for_writing: bool) {
-        if let Entry::Occupied(mut handles) = self.open_files.entry(inode) {
+    pub fn close(&mut self, inode: Inode, is_for_writing: bool) {
+        if let Entry::Occupied(mut handles) = self.open_items.entry(inode) {
             handles.get_mut().count -= 1;
             handles.get_mut().for_writing -= u32::from(is_for_writing);
             if handles.get().count == 0 {
@@ -291,7 +291,7 @@ impl State {
         let inode = self.child(parent, name)?;
         let needs_archive = self.items.get(&inode).is_none_or(Item::needs_archive);
         let is_last_name = self.attributes(inode)?.links == 1;
-        if !needs_archive || !is_last_name || !self.open_files.contains_key(&inode) {
+        if !needs_archive || !is_last_name || !self.open_items.contains_key(&inode) {
             return None;
         }
         let source = self.source(inode).ok()?;
@@ -299,7 +299,7 @@ impl State {
     }
 
     pub fn is_open_for_writing(&self, inode: Inode) -> bool {
-        let handles = self.open_files.get(&inode);
+        let handles = self.open_items.get(&inode);
         handles.is_some_and(|handles| handles.for_writing > 0)
     }
 

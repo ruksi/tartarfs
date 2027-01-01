@@ -10,7 +10,7 @@ impl TartarFS {
             return reply.error(e);
         }
         let changes = self.changes.as_ref();
-        let listing = changes.map_or(0, |changes| changes.open_directory());
+        let listing = changes.map_or(0, |changes| changes.open_directory(inode));
         // the kernel forgets a listing by itself when something in the directory changes
         let flags = FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE;
         reply.opened(FileHandle(listing), flags);
@@ -25,7 +25,7 @@ impl TartarFS {
     ) {
         debug!("releasedir(inode={})", inode.0);
         if let Some(changes) = &self.changes {
-            changes.close_directory(listing.0);
+            changes.close_directory(inode, listing.0);
         }
         reply.ok();
     }

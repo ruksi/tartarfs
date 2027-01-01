@@ -20,7 +20,7 @@ pub struct State {
     pub items: HashMap<Inode, Item>,
     pub access_times: HashMap<Inode, SystemTime>, // that programs have set, and only last this long
     pub children: HashMap<Inode, ChangedChildren>,
-    pub open_files: HashMap<Inode, Handles>,
+    pub open_items: HashMap<Inode, Handles>,
     pub last_inode: Inode,
     pub last_position: u64, // of the names that have been added to directories
     pub listings: HashMap<u64, u64>, // the last position that each of them goes to
@@ -76,7 +76,7 @@ pub struct Name {
     pub link: Option<Location>, // the entry that the archive has for a name after the first one
 }
 
-/// How many times a file is open.
+/// How many times a file or directory is open.
 #[derive(Default)]
 pub struct Handles {
     pub count: u32,
@@ -126,6 +126,11 @@ impl State {
     pub fn is_directory(&self, inode: Inode) -> bool {
         self.attributes(inode)
             .is_some_and(|item| matches!(item.content, Content::Directory(_)))
+    }
+
+    /// Whether an item only exists for the programs that have it open.
+    pub fn is_deleted(&self, inode: Inode) -> bool {
+        self.items.get(&inode).is_some_and(Item::is_deleted)
     }
 
     /// The entry that the archive has for a directory at a path inside it.
@@ -342,7 +347,7 @@ impl State {
         if let Some(new) = self.item_mut(new_inode) {
             new.replaced.extend(link);
         }
-        let is_open = self.open_files.contains_key(&inode);
+        let is_open = self.open_items.contains_key(&inode);
         if let Some(old) = self
             .item_mut(inode)
             .filter(|old| old.is_deleted() && !(is_open && old.needs_archive()))
@@ -405,7 +410,6 @@ impl State {
         if is_deleted {
             self.unsaved.remove(&inode);
             self.count_space(inode);
-            self.children.remove(&inode);
         }
         link
     }
@@ -443,7 +447,7 @@ impl State {
         let Some(item) = self.items.get(&inode).filter(|item| item.is_deleted()) else {
             return;
         };
-        if !self.open_files.contains_key(&inode) {
+        if !self.open_items.contains_key(&inode) {
             self.forget(inode);
         } else if !item.needs_archive() {
             self.delete_entries(inode);
@@ -453,6 +457,7 @@ impl State {
     pub fn forget(&mut self, inode: Inode) {
         self.delete_entries(inode);
         self.access_times.remove(&inode);
+        self.children.remove(&inode);
         if self.items.remove(&inode).is_some() {
             self.original.delete(inode);
         }
@@ -537,7 +542,8 @@ impl Item {
 
     /// Whether some of the content is only in the archive.
     pub fn needs_archive(&self) -> bool {
-        self.entry.is_some() && !self.is_apart
+        let is_directory = matches!(self.attributes.content, Content::Directory(_));
+        self.entry.is_some() && !self.is_apart && !is_directory
     }
 
     fn position(&self, parent: Inode, name: &OsStr) -> Option<usize> {
